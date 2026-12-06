@@ -15,6 +15,17 @@ var DefaultRegistry = NewRegistry()
 
 // Registry stores registered ModelMeta definitions and resolves cross-model
 // relations, reverse accessors, and auto-created M2M through tables during Finalize.
+type pendingSignalOpKey struct {
+	signalPtr   any
+	receiverKey any
+	labelLower  string
+}
+
+type pendingSignalOp struct {
+	key pendingSignalOpKey
+	fn  func(*ModelMeta)
+}
+
 type Registry struct {
 	mu             sync.RWMutex
 	models         []*ModelMeta
@@ -23,6 +34,7 @@ type Registry struct {
 	byTable        map[string]*ModelMeta
 	finalized      bool
 	modelsNotReady bool
+	pendingOps     []pendingSignalOp
 	Config         *Config
 }
 
@@ -39,8 +51,11 @@ func NewRegistry() *Registry {
 // Register adds one or more ModelMeta definitions to the registry.
 func (r *Registry) Register(metas ...*ModelMeta) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
+	var newlyRegistered []*ModelMeta
+	var resolvedOps []struct {
+		fn   func(*ModelMeta)
+		meta *ModelMeta
+	}
 	for _, meta := range metas {
 		if meta == nil {
 			continue
@@ -48,6 +63,7 @@ func (r *Registry) Register(metas ...*ModelMeta) error {
 		meta.registry = r
 		meta.Normalize()
 		if meta.AppLabel == "" || meta.ObjectName == "" {
+			r.mu.Unlock()
 			return dberr.NewFieldError("ModelMeta must define AppLabel and ObjectName", nil)
 		}
 		label := meta.Label()
@@ -56,6 +72,7 @@ func (r *Registry) Register(metas ...*ModelMeta) error {
 			if existing == meta {
 				continue
 			}
+			r.mu.Unlock()
 			return dberr.NewFieldError(fmt.Sprintf("model %q already registered", label), nil)
 		}
 		r.models = append(r.models, meta)
@@ -65,8 +82,57 @@ func (r *Registry) Register(metas ...*ModelMeta) error {
 			r.byTable[meta.DBTable] = meta
 		}
 		r.finalized = false
+		newlyRegistered = append(newlyRegistered, meta)
+		if len(r.pendingOps) > 0 {
+			var remaining []pendingSignalOp
+			for _, op := range r.pendingOps {
+				if op.key.labelLower == labelLower {
+					resolvedOps = append(resolvedOps, struct {
+						fn   func(*ModelMeta)
+						meta *ModelMeta
+					}{fn: op.fn, meta: meta})
+				} else {
+					remaining = append(remaining, op)
+				}
+			}
+			r.pendingOps = remaining
+		}
+	}
+	r.mu.Unlock()
+
+	for _, item := range resolvedOps {
+		item.fn(item.meta)
+	}
+	for _, m := range newlyRegistered {
+		if ClassPrepared.HasListeners(m) {
+			_, _ = ClassPrepared.Send(m, ClassPreparedEvent{Sender: m})
+		}
 	}
 	return nil
+}
+
+func (r *Registry) addPendingSignalOp(key pendingSignalOpKey, fn func(*ModelMeta)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pendingOps = append(r.pendingOps, pendingSignalOp{key: key, fn: fn})
+}
+
+func (r *Registry) removePendingSignalOp(key pendingSignalOpKey) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := 0; i < len(r.pendingOps); i++ {
+		if r.pendingOps[i].key == key {
+			r.pendingOps = append(r.pendingOps[:i], r.pendingOps[i+1:]...)
+			i--
+		}
+	}
+}
+
+// PendingSignalOpsCount returns the number of unresolved lazy signal connections on r.
+func (r *Registry) PendingSignalOpsCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.pendingOps)
 }
 
 // GetModel retrieves a ModelMeta by appLabel and modelName (case-insensitive).

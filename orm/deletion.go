@@ -216,6 +216,9 @@ func DeleteBase(ctx context.Context, db *conn.DB, models []Model, opts ...Delete
 		return 0, map[string]int64{}, nil
 	}
 	c := NewCollector(db, opts...)
+	if c.Origin == nil && len(models) == 1 {
+		c.Origin = models[0]
+	}
 	if err := c.Collect(ctx, models...); err != nil {
 		return 0, nil, err
 	}
@@ -302,7 +305,7 @@ func (c *Collector) CollectQuery(ctx context.Context, q *Query) error {
 }
 
 func (c *Collector) hasSignalListeners(meta *ModelMeta) bool {
-	return c.PreDeleteHook != nil || c.PostDeleteHook != nil || hasRegisteredDeleteSignals(meta)
+	return c.PreDeleteHook != nil || c.PostDeleteHook != nil || hasRegisteredDeleteSignals(meta) || PreDelete.HasListeners(meta) || PostDelete.HasListeners(meta)
 }
 
 // CanFastDelete reports whether target (*ModelMeta, Model, *Query, or AnyQuerySet)
@@ -1018,7 +1021,8 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 				continue
 			}
 			receivers := matchingDeleteReceivers(preDeleteReceivers, meta)
-			if c.PreDeleteHook == nil && len(receivers) == 0 {
+			hasSig := PreDelete.HasListeners(meta)
+			if c.PreDeleteHook == nil && len(receivers) == 0 && !hasSig {
 				continue
 			}
 			for _, obj := range c.Data[meta] {
@@ -1029,6 +1033,18 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 				}
 				for _, fn := range receivers {
 					if err := fn(txCtx, meta, obj); err != nil {
+						return err
+					}
+				}
+				if hasSig {
+					if _, err := PreDelete.Send(meta, PreDeleteEvent{
+						Ctx:      txCtx,
+						DB:       c.DB,
+						Sender:   meta,
+						Instance: obj,
+						Origin:   c.Origin,
+						Using:    c.Using,
+					}); err != nil {
 						return err
 					}
 				}
@@ -1125,7 +1141,8 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 			}
 			if !meta.AutoCreated {
 				receivers := matchingDeleteReceivers(postDeleteReceivers, meta)
-				if c.PostDeleteHook != nil || len(receivers) > 0 {
+				hasSig := PostDelete.HasListeners(meta)
+				if c.PostDeleteHook != nil || len(receivers) > 0 || hasSig {
 					for _, obj := range instances {
 						if c.PostDeleteHook != nil {
 							if err := c.PostDeleteHook(txCtx, meta, obj); err != nil {
@@ -1134,6 +1151,18 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 						}
 						for _, fn := range receivers {
 							if err := fn(txCtx, meta, obj); err != nil {
+								return err
+							}
+						}
+						if hasSig {
+							if _, err := PostDelete.Send(meta, PostDeleteEvent{
+								Ctx:      txCtx,
+								DB:       c.DB,
+								Sender:   meta,
+								Instance: obj,
+								Origin:   c.Origin,
+								Using:    c.Using,
+							}); err != nil {
 								return err
 							}
 						}

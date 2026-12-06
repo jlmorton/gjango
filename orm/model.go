@@ -590,6 +590,19 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 			return err
 		}
 	}
+	if !originMeta.AutoCreated && PreSave.HasListeners(originMeta) {
+		if _, err := PreSave.Send(originMeta, PreSaveEvent{
+			Ctx:          ctx,
+			DB:           db,
+			Sender:       originMeta,
+			Instance:     model,
+			Raw:          cfg.raw,
+			Using:        using,
+			UpdateFields: append([]string(nil), state.UpdateFields...),
+		}); err != nil {
+			return err
+		}
+	}
 
 	var updated bool
 	runSave := func(txCtx context.Context) error {
@@ -634,6 +647,20 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 
 	if !originMeta.AutoCreated && originMeta.AfterSave != nil {
 		if err := originMeta.AfterSave(ctx, model, !updated); err != nil {
+			return err
+		}
+	}
+	if !originMeta.AutoCreated && PostSave.HasListeners(originMeta) {
+		if _, err := PostSave.Send(originMeta, PostSaveEvent{
+			Ctx:          ctx,
+			DB:           db,
+			Sender:       originMeta,
+			Instance:     model,
+			Created:      !updated,
+			Raw:          cfg.raw,
+			Using:        using,
+			UpdateFields: append([]string(nil), state.UpdateFields...),
+		}); err != nil {
 			return err
 		}
 	}
