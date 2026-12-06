@@ -2283,6 +2283,20 @@ func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *t
 	if err := dq.AddAnnotation("datefield", truncFunc); err != nil {
 		return nil, err
 	}
+	if isDatetime {
+		if ann, ok := dq.Annotations["datefield"]; ok {
+			srcs := ann.GetSourceExpressions()
+			if len(srcs) > 0 && srcs[0] != nil {
+				if outF, err := srcs[0].GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DateField" {
+					name := outF.Name()
+					if name == "" {
+						name = fieldName
+					}
+					return nil, dberr.NewFieldError(fmt.Sprintf("Cannot truncate DateField '%s' to DateTimeField", name), nil)
+				}
+			}
+		}
+	}
 	if err := dq.AddFilter(fieldName+LookupSep+"isnull", false); err != nil {
 		return nil, err
 	}

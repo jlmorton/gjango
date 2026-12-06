@@ -1500,94 +1500,194 @@ func (qs *QuerySet[T]) toModelQS() *QuerySet[Model] {
 	}
 }
 
-// Dates returns distinct truncated types.Date values for field, ordered by order ("ASC" or "DESC").
-func (qs *QuerySet[T]) Dates(ctx context.Context, field, kind, order string) ([]types.Date, error) {
+func (qs *QuerySet[T]) prepareDatesQuery(field, kind, order string) (*conn.DB, *Query, error) {
 	if qs.err != nil {
-		return nil, qs.err
+		return nil, nil, qs.err
 	}
 	switch kind {
 	case "year", "month", "week", "day":
 	default:
-		return nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', or 'day'.", nil)
+		return nil, nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', or 'day'.", nil)
 	}
 	if order == "" {
 		order = "ASC"
 	}
 	if !strings.EqualFold(order, "ASC") && !strings.EqualFold(order, "DESC") {
-		return nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
+		return nil, nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
 	}
 	db, err := qs.resolveDB()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dq, err := qs.query.Dates(field, kind, strings.ToUpper(order))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rows, err := executeRawSelect(ctx, db, dq)
-	if err != nil {
-		return nil, err
-	}
-	df := NewDateField("")
-	out := make([]types.Date, 0, len(rows))
-	for _, r := range rows {
-		if len(r) == 0 || r[0] == nil {
-			continue
-		}
-		conv, err := df.FromDBValue(r[0], nil, db.Backend())
-		if err != nil {
-			return nil, err
-		}
-		if d, ok := conv.(types.Date); ok {
-			out = append(out, d)
-		}
-	}
-	return out, nil
+	return db, dq, nil
 }
 
-// Datetimes returns distinct truncated time.Time values for field in tz, ordered by order ("ASC" or "DESC").
-func (qs *QuerySet[T]) Datetimes(ctx context.Context, field, kind, order string, tz *time.Location) ([]time.Time, error) {
+func (qs *QuerySet[T]) prepareDatetimesQuery(field, kind, order string, tz *time.Location) (*conn.DB, *Query, error) {
 	if qs.err != nil {
-		return nil, qs.err
+		return nil, nil, qs.err
 	}
 	switch kind {
 	case "year", "month", "week", "day", "hour", "minute", "second":
 	default:
-		return nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', 'day', 'hour', 'minute', or 'second'.", nil)
+		return nil, nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', 'day', 'hour', 'minute', or 'second'.", nil)
 	}
 	if order == "" {
 		order = "ASC"
 	}
 	if !strings.EqualFold(order, "ASC") && !strings.EqualFold(order, "DESC") {
-		return nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
+		return nil, nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
 	}
 	db, err := qs.resolveDB()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dq, err := qs.query.Datetimes(field, kind, strings.ToUpper(order), tz)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rows, err := executeRawSelect(ctx, db, dq)
-	if err != nil {
-		return nil, err
-	}
-	dtf := NewDateTimeField("")
-	out := make([]time.Time, 0, len(rows))
-	for _, r := range rows {
-		if len(r) == 0 || r[0] == nil {
-			continue
-		}
-		conv, err := dtf.FromDBValue(r[0], nil, db.Backend())
+	return db, dq, nil
+}
+
+// Dates returns distinct truncated types.Date values for field, ordered by order ("ASC" or "DESC").
+func (qs *QuerySet[T]) Dates(ctx context.Context, field, kind, order string) ([]types.Date, error) {
+	var out []types.Date
+	for d, err := range qs.DatesIterator(ctx, field, kind, order) {
 		if err != nil {
 			return nil, err
 		}
-		if t, ok := conv.(time.Time); ok {
-			out = append(out, t)
-		}
+		out = append(out, d)
+	}
+	if out == nil {
+		out = []types.Date{}
 	}
 	return out, nil
+}
+
+// DatesIterator returns a lazy iter.Seq2[types.Date, error] streaming distinct truncated types.Date values.
+func (qs *QuerySet[T]) DatesIterator(ctx context.Context, field, kind, order string) iter.Seq2[types.Date, error] {
+	return func(yield func(types.Date, error) bool) {
+		var zero types.Date
+		db, dq, err := qs.prepareDatesQuery(field, kind, order)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		df := NewDateField("")
+		streamSingleColumn(ctx, db, dq, func(raw any) error {
+			if raw == nil {
+				return nil
+			}
+			conv, err := df.FromDBValue(raw, nil, db.Backend())
+			if err != nil {
+				return err
+			}
+			if d, ok := conv.(types.Date); ok {
+				if !yield(d, nil) {
+					return errStopIteration
+				}
+			}
+			return nil
+		}, func(err error) {
+			yield(zero, err)
+		})
+	}
+}
+
+// Datetimes returns distinct truncated time.Time values for field in tz, ordered by order ("ASC" or "DESC").
+func (qs *QuerySet[T]) Datetimes(ctx context.Context, field, kind, order string, tz *time.Location) ([]time.Time, error) {
+	var out []time.Time
+	for dt, err := range qs.DatetimesIterator(ctx, field, kind, order, tz) {
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dt)
+	}
+	if out == nil {
+		out = []time.Time{}
+	}
+	return out, nil
+}
+
+// DatetimesIterator returns a lazy iter.Seq2[time.Time, error] streaming distinct truncated time.Time values.
+func (qs *QuerySet[T]) DatetimesIterator(ctx context.Context, field, kind, order string, tz *time.Location) iter.Seq2[time.Time, error] {
+	return func(yield func(time.Time, error) bool) {
+		var zero time.Time
+		db, dq, err := qs.prepareDatetimesQuery(field, kind, order, tz)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		dtf := NewDateTimeField("")
+		streamSingleColumn(ctx, db, dq, func(raw any) error {
+			if raw == nil {
+				return nil
+			}
+			conv, err := dtf.FromDBValue(raw, nil, db.Backend())
+			if err != nil {
+				return err
+			}
+			if t, ok := conv.(time.Time); ok {
+				if !yield(t, nil) {
+					return errStopIteration
+				}
+			}
+			return nil
+		}, func(err error) {
+			yield(zero, err)
+		})
+	}
+}
+
+var errStopIteration = errors.New("stop iteration")
+
+func streamSingleColumn(ctx context.Context, db *conn.DB, q *Query, onRow func(any) error, onErr func(error)) {
+	compiler := NewSQLCompiler(q, db.Backend())
+	sqlStr, args, err := compiler.AsSQL(true, true)
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return
+		}
+		onErr(err)
+		return
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, args...)
+	if err != nil {
+		onErr(err)
+		return
+	}
+	defer rows.Close()
+	cols := len(compiler.Select)
+	if cols == 0 {
+		sqlCols, _ := rows.Columns()
+		cols = len(sqlCols)
+	}
+	if cols == 0 {
+		return
+	}
+	for rows.Next() {
+		vals := make([]any, cols)
+		ptrs := make([]any, cols)
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			onErr(db.TranslateError(err))
+			return
+		}
+		if err := onRow(vals[0]); err != nil {
+			if err != errStopIteration {
+				onErr(err)
+			}
+			return
+		}
+	}
+	if err := rows.Err(); err != nil {
+		onErr(db.TranslateError(err))
+	}
 }
 
 // Create instantiates, populates, and force-inserts a new model row into the database.
