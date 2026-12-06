@@ -302,26 +302,50 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 	}
 	innerExpr := a.Expressions[0]
 
+	supportsFilter := b != nil && b.Features().SupportsAggregateFilterClause()
+
 	var filterSQL string
 	var filterParams []any
+	hasFilter := false
 	if a.FilterExpr != nil {
-		fs, fp, err := compiler.Compile(a.FilterExpr)
-		if err != nil {
-			if err == dberr.ErrEmptyResultSet {
-				if a.HasAggDefault && a.Default != nil {
-					return compiler.Compile(a.Default)
+		if supportsFilter {
+			probe := NewSQLCompiler(compiler.Query, b)
+			fs, _, err := probe.Compile(a.FilterExpr)
+			if err != nil {
+				if err == dberr.ErrEmptyResultSet {
+					if a.HasAggDefault && a.Default != nil {
+						return compiler.Compile(a.Default)
+					}
+					if a.Function == "COUNT" {
+						return "0", nil, nil
+					}
+					return "NULL", nil, nil
 				}
-				if a.Function == "COUNT" {
-					return "0", nil, nil
+				if err != dberr.ErrFullResultSet {
+					return "", nil, err
 				}
-				return "NULL", nil, nil
-			}
-			if err != dberr.ErrFullResultSet {
-				return "", nil, err
+			} else if fs != "" {
+				hasFilter = true
 			}
 		} else {
-			filterSQL = fs
-			filterParams = fp
+			fs, fp, err := compiler.Compile(a.FilterExpr)
+			if err != nil {
+				if err == dberr.ErrEmptyResultSet {
+					if a.HasAggDefault && a.Default != nil {
+						return compiler.Compile(a.Default)
+					}
+					if a.Function == "COUNT" {
+						return "0", nil, nil
+					}
+					return "NULL", nil, nil
+				}
+				if err != dberr.ErrFullResultSet {
+					return "", nil, err
+				}
+			} else {
+				filterSQL = fs
+				filterParams = fp
+			}
 		}
 	}
 
@@ -332,8 +356,6 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		}
 		distinctPrefix = "DISTINCT "
 	}
-
-	supportsFilter := b != nil && b.Features().SupportsAggregateFilterClause()
 
 	compileOrderBy := func() (string, []any, error) {
 		if len(a.OrderBy) == 0 {
@@ -422,9 +444,15 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 				params = append(params, obParams...)
 				aggSQL = fmt.Sprintf("STRING_AGG(%s%s, %s%s)", distinctPrefix, innerSQL, delimSQL, obSQL)
 			}
-			if filterSQL != "" {
-				aggSQL = fmt.Sprintf("%s FILTER (WHERE %s)", aggSQL, filterSQL)
-				params = append(params, filterParams...)
+			if hasFilter {
+				fs, fp, err := compiler.Compile(a.FilterExpr)
+				if err != nil {
+					return "", nil, err
+				}
+				if fs != "" {
+					aggSQL = fmt.Sprintf("%s FILTER (WHERE %s)", aggSQL, fs)
+					params = append(params, fp...)
+				}
 			}
 		}
 	} else if filterSQL != "" && !supportsFilter {
@@ -456,9 +484,15 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		}
 		params = append(params, obParams...)
 		aggSQL = fmt.Sprintf("%s(%s%s%s)", a.Function, distinctPrefix, innerSQL, obSQL)
-		if filterSQL != "" {
-			aggSQL = fmt.Sprintf("%s FILTER (WHERE %s)", aggSQL, filterSQL)
-			params = append(params, filterParams...)
+		if hasFilter {
+			fs, fp, err := compiler.Compile(a.FilterExpr)
+			if err != nil {
+				return "", nil, err
+			}
+			if fs != "" {
+				aggSQL = fmt.Sprintf("%s FILTER (WHERE %s)", aggSQL, fs)
+				params = append(params, fp...)
+			}
 		}
 	}
 

@@ -1104,6 +1104,9 @@ func (qs *QuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkSelectForUpdateTx(ctx, db, qs.query); err != nil {
+		return nil, err
+	}
 	models, extraRows, err := materializeQueryModels(ctx, db, qs.query)
 	if err != nil {
 		return nil, err
@@ -1415,6 +1418,9 @@ func (qs *QuerySet[T]) Exists(ctx context.Context) (bool, error) {
 	}
 	db, err := qs.resolveDB()
 	if err != nil {
+		return false, err
+	}
+	if err := checkSelectForUpdateTx(ctx, db, qs.query); err != nil {
 		return false, err
 	}
 	return queryExists(ctx, db, qs.query)
@@ -2003,6 +2009,10 @@ func (qs *QuerySet[T]) DatetimesIterator(ctx context.Context, field, kind, order
 var errStopIteration = errors.New("stop iteration")
 
 func streamSingleColumn(ctx context.Context, db *conn.DB, q *Query, onRow func(any) error, onErr func(error)) {
+	if err := checkSelectForUpdateTx(ctx, db, q); err != nil {
+		onErr(err)
+		return
+	}
 	compiler := NewSQLCompiler(q, db.Backend())
 	sqlStr, args, err := compiler.AsSQL(true, true)
 	if err != nil {
@@ -3043,6 +3053,10 @@ func (qs *QuerySet[T]) Iterator(ctx context.Context, chunkSize ...int) iter.Seq2
 			yield(zero, err)
 			return
 		}
+		if err := checkSelectForUpdateTx(ctx, db, qs.query); err != nil {
+			yield(zero, err)
+			return
+		}
 
 		b := db.Backend()
 		compiler := NewSQLCompiler(qs.query, b)
@@ -3059,10 +3073,10 @@ func (qs *QuerySet[T]) Iterator(ctx context.Context, chunkSize ...int) iter.Seq2
 			yield(zero, err)
 			return
 		}
-		defer rows.Close()
 
 		colCount := len(compiler.Select)
 		if colCount == 0 {
+			_ = rows.Close()
 			return
 		}
 		dbAlias := db.Alias()
@@ -3094,24 +3108,21 @@ func (qs *QuerySet[T]) Iterator(ctx context.Context, chunkSize ...int) iter.Seq2
 			return true
 		}
 
-		var chunk []Model
-		for rows.Next() {
+		scanRow := func() (Model, error) {
 			rawVals := make([]any, colCount)
 			ptrs := make([]any, colCount)
 			for i := range rawVals {
 				ptrs[i] = &rawVals[i]
 			}
 			if err := rows.Scan(ptrs...); err != nil {
-				yield(zero, db.TranslateError(err))
-				return
+				return nil, db.TranslateError(err)
 			}
 			inst, err := instantiateFromKlassInfo(compiler.KlassInfo, compiler.Select, rawVals, b, dbAlias, true)
 			if err != nil {
-				yield(zero, err)
-				return
+				return nil, err
 			}
 			if inst == nil {
-				continue
+				return nil, nil
 			}
 			state := inst.State()
 			for alias, idx := range compiler.Annotations {
@@ -3127,30 +3138,65 @@ func (qs *QuerySet[T]) Iterator(ctx context.Context, chunkSize ...int) iter.Seq2
 					state.SetAnnotation(alias, v)
 				}
 			}
-			if len(qs.prefetchLookups) > 0 {
-				chunk = append(chunk, inst)
-				if len(chunk) >= cs {
-					if !flushChunk(chunk) {
-						return
-					}
-					chunk = chunk[:0]
-				}
-			} else {
-				typed, err := castModel[T](inst)
+			return inst, nil
+		}
+
+		// When prefetching, buffer rows and close the cursor before running chunked
+		// prefetch queries so pinned single-connection transactions (e.g. PG TestCase) do not deadlock.
+		if len(qs.prefetchLookups) > 0 {
+			var allModels []Model
+			for rows.Next() {
+				inst, err := scanRow()
 				if err != nil {
+					_ = rows.Close()
 					yield(zero, err)
 					return
 				}
-				if !yield(typed, nil) {
+				if inst != nil {
+					allModels = append(allModels, inst)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				yield(zero, db.TranslateError(err))
+				return
+			}
+			_ = rows.Close()
+			for start := 0; start < len(allModels); start += cs {
+				end := start + cs
+				if end > len(allModels) {
+					end = len(allModels)
+				}
+				if !flushChunk(allModels[start:end]) {
 					return
 				}
+			}
+			return
+		}
+
+		defer rows.Close()
+		for rows.Next() {
+			inst, err := scanRow()
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if inst == nil {
+				continue
+			}
+			typed, err := castModel[T](inst)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if !yield(typed, nil) {
+				return
 			}
 		}
 		if err := rows.Err(); err != nil {
 			yield(zero, db.TranslateError(err))
 			return
 		}
-		flushChunk(chunk)
 	}
 }
 
@@ -3167,6 +3213,9 @@ func (qs *QuerySet[T]) Explain(ctx context.Context, opts ...ExplainOption) (stri
 	}
 	db, err := qs.resolveDB()
 	if err != nil {
+		return "", err
+	}
+	if err := checkSelectForUpdateTx(ctx, db, qs.query); err != nil {
 		return "", err
 	}
 	b := db.Backend()
@@ -3418,14 +3467,55 @@ func (v *ValuesQuerySet) Annotate(annotations map[string]Expression) *ValuesQuer
 	cp.base = cp.base.Annotate(annotations)
 	if cp.base.err == nil {
 		_ = cp.applyFields()
+		if q := cp.base.query; q != nil && q.GroupByAll {
+			if len(q.GroupBy) == 0 {
+				for i, sel := range q.Select {
+					if sel == nil || sel.ContainsAggregate() {
+						continue
+					}
+					if _, isCol := sel.(*Col); !isCol && i < len(q.ValuesSelect) && q.ValuesSelect[i] != "" {
+						q.GroupBy = append(q.GroupBy, NewRef(q.ValuesSelect[i], sel.Clone()))
+					} else {
+						q.GroupBy = append(q.GroupBy, sel.Clone())
+					}
+				}
+			}
+			inGroupBy := make(map[string]struct{})
+			for _, g := range q.GroupBy {
+				if r, ok := g.(*Ref); ok && r != nil {
+					inGroupBy[r.Refs] = struct{}{}
+				}
+			}
+			for _, k := range q.AnnotationOrder {
+				if q.AnnotationMask != nil && !q.AnnotationMask[k] {
+					continue
+				}
+				if containsString(q.ValuesSelect, k) {
+					continue
+				}
+				if _, exists := inGroupBy[k]; exists {
+					continue
+				}
+				ann := q.Annotations[k]
+				if ann != nil && !ann.ContainsAggregate() && len(collectGroupByExprs(ann, q, false)) > 0 {
+					q.GroupBy = append(q.GroupBy, NewRef(k, ann))
+					inGroupBy[k] = struct{}{}
+				}
+			}
+		}
 	}
 	return cp
 }
 func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 	cp := v.clone()
 	if cp.base.query != nil && len(cp.base.query.GroupBy) == 0 {
-		for _, sel := range cp.base.query.Select {
-			if sel != nil && !sel.ContainsAggregate() {
+		for i, sel := range cp.base.query.Select {
+			if sel == nil || sel.ContainsAggregate() {
+				continue
+			}
+			if _, isCol := sel.(*Col); !isCol && i < len(cp.base.query.ValuesSelect) && cp.base.query.ValuesSelect[i] != "" {
+				cp.base.query.GroupBy = append(cp.base.query.GroupBy, NewRef(cp.base.query.ValuesSelect[i], sel.Clone()))
+			} else {
 				cp.base.query.GroupBy = append(cp.base.query.GroupBy, sel.Clone())
 			}
 		}
@@ -3476,6 +3566,9 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 	}
 	db, err := v.base.resolveDB()
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkSelectForUpdateTx(ctx, db, v.base.query); err != nil {
 		return nil, nil, err
 	}
 	b := db.Backend()
@@ -3814,7 +3907,24 @@ func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 
 // --- Internal Helpers ---
 
+func checkSelectForUpdateTx(ctx context.Context, db *conn.DB, q *Query) error {
+	if q == nil || !q.SelectForUpdate || db == nil {
+		return nil
+	}
+	f := db.Features()
+	if f == nil || !f.SupportsSelectForUpdate() {
+		return nil
+	}
+	if f.SupportsTransactions() && conn.GetAutocommit(ctx, db) {
+		return dberr.NewTransactionManagementError("select_for_update cannot be used outside of a transaction.", nil)
+	}
+	return nil
+}
+
 func executeRawSelect(ctx context.Context, db *conn.DB, q *Query) ([][]any, error) {
+	if err := checkSelectForUpdateTx(ctx, db, q); err != nil {
+		return nil, err
+	}
 	compiler := NewSQLCompiler(q, db.Backend())
 	sqlStr, args, err := compiler.AsSQL(true, true)
 	if err != nil {
