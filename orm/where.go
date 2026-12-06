@@ -58,7 +58,7 @@ func (w *WhereNode) Add(child Expression, conn types.Connector) {
 	if conn == "" {
 		conn = types.AND
 	}
-	if sub, ok := child.(*WhereNode); ok && !sub.Negated && sub.Connector == conn && len(sub.Children) > 0 && (w.Connector == conn || len(w.Children) == 0) {
+	if sub, ok := child.(*WhereNode); ok && !sub.Negated && (sub.Connector == conn || len(sub.Children) == 1) && len(sub.Children) > 0 && (w.Connector == conn || len(w.Children) == 0) {
 		w.Connector = conn
 		w.Children = append(w.Children, sub.Children...)
 		return
@@ -170,6 +170,10 @@ func (w *WhereNode) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		return emulated.AsSQL(compiler, b)
 	}
 
+	savedParamCount := 0
+	if compiler != nil {
+		savedParamCount = compiler.ParamCount
+	}
 	var result []string
 	var resultParams []any
 	var fullNeeded, emptyNeeded int
@@ -180,6 +184,10 @@ func (w *WhereNode) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 	}
 
 	for _, child := range w.Children {
+		childParamCount := 0
+		if compiler != nil {
+			childParamCount = compiler.ParamCount
+		}
 		sqlStr, params, err := compiler.Compile(child)
 		switch err {
 		case nil:
@@ -187,23 +195,41 @@ func (w *WhereNode) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 				result = append(result, sqlStr)
 				resultParams = append(resultParams, params...)
 			} else {
+				if compiler != nil {
+					compiler.ParamCount = childParamCount
+				}
 				fullNeeded--
 			}
 		case dberr.ErrEmptyResultSet:
+			if compiler != nil {
+				compiler.ParamCount = childParamCount
+			}
 			emptyNeeded--
 		case dberr.ErrFullResultSet:
+			if compiler != nil {
+				compiler.ParamCount = childParamCount
+			}
 			fullNeeded--
 		default:
+			if compiler != nil {
+				compiler.ParamCount = childParamCount
+			}
 			return "", nil, err
 		}
 
 		if emptyNeeded == 0 {
+			if compiler != nil {
+				compiler.ParamCount = savedParamCount
+			}
 			if w.Negated {
 				return "", nil, dberr.ErrFullResultSet
 			}
 			return "", nil, dberr.ErrEmptyResultSet
 		}
 		if fullNeeded == 0 {
+			if compiler != nil {
+				compiler.ParamCount = savedParamCount
+			}
 			if w.Negated {
 				return "", nil, dberr.ErrEmptyResultSet
 			}
@@ -214,6 +240,9 @@ func (w *WhereNode) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 	conn := " " + w.Connector.String() + " "
 	sqlString := strings.Join(result, conn)
 	if sqlString == "" {
+		if compiler != nil {
+			compiler.ParamCount = savedParamCount
+		}
 		return "", nil, dberr.ErrFullResultSet
 	}
 	if w.Negated {
@@ -302,7 +331,10 @@ type NothingNode struct {
 func (n *NothingNode) ResolveExpression(*Query, bool, map[string]struct{}, bool, bool) (Expression, error) {
 	return n, nil
 }
-func (n *NothingNode) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
+func (n *NothingNode) AsSQL(c *SQLCompiler, _ backend.Backend) (string, []any, error) {
+	if c != nil && c.IgnoreEmptyElision {
+		return "0 = 1", nil, nil
+	}
 	return "", nil, dberr.ErrEmptyResultSet
 }
 func (n *NothingNode) RelabeledClone(map[string]string) Expression { return n }

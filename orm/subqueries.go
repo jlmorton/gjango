@@ -118,6 +118,11 @@ func (uq *UpdateQuery) AddUpdateValues(values map[string]any) error {
 		if !field.IsConcrete() || field.IsManyToMany() {
 			return dberr.NewFieldError(fmt.Sprintf("Cannot update model field %q (only non-relations and foreign keys permitted).", field.Name()), nil)
 		}
+		if field.IsRelation() {
+			if m, ok := val.(Model); ok && !isNilModel(m) && !isModelPKSet(m, m.ModelMeta()) {
+				return dberr.NewFieldError(fmt.Sprintf("Unsaved model instance %v cannot be used in an ORM query.", m), nil)
+			}
+		}
 		owner := field.ModelMeta()
 		if owner != nil {
 			owner = owner.GetConcreteModel()

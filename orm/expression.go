@@ -47,7 +47,9 @@ func (b *BaseExpression) ContainsAggregate() bool            { return false }
 func (b *BaseExpression) ContainsOverClause() bool           { return false }
 func (b *BaseExpression) ContainsColumnReferences() bool     { return false }
 func (b *BaseExpression) IsSummary() bool                    { return false }
-func (b *BaseExpression) Conditional() bool                  { return false }
+func (b *BaseExpression) Conditional() bool {
+	return b != nil && b.OutputField != nil && b.OutputField.InternalType() == "BooleanField"
+}
 func (b *BaseExpression) GetGroupByCols() []*Col             { return nil }
 func (b *BaseExpression) AllowedDefault() bool               { return false }
 func (b *BaseExpression) SelectFormat(_ *SQLCompiler, sql string, params []any) (string, []any) {
@@ -250,26 +252,50 @@ func (v *Value) ResolveExpression(q *Query, allowJoins bool, reuse map[string]st
 	return &cp, nil
 }
 
+func pgNullSQL(f Field, b backend.Backend) string {
+	if b == nil || b.Vendor() != "postgresql" || f == nil {
+		return "NULL"
+	}
+	switch f.InternalType() {
+	case "DateField":
+		return "NULL::date"
+	case "DateTimeField":
+		return "NULL::timestamptz"
+	case "TimeField":
+		return "NULL::time"
+	case "DurationField":
+		return "NULL::interval"
+	case "DecimalField":
+		return "NULL::numeric"
+	case "UUIDField":
+		return "NULL::uuid"
+	case "IntegerField", "AutoField", "PositiveIntegerField":
+		return "NULL::integer"
+	case "BigIntegerField", "BigAutoField", "PositiveBigIntegerField":
+		return "NULL::bigint"
+	case "SmallIntegerField", "SmallAutoField", "PositiveSmallIntegerField":
+		return "NULL::smallint"
+	case "BooleanField":
+		return "NULL::boolean"
+	case "FloatField":
+		return "NULL::double precision"
+	case "JSONField":
+		return "NULL::jsonb"
+	case "ForeignKey", "OneToOneField":
+		if dbType := f.DBType(b); dbType != "" {
+			if idx := strings.IndexByte(dbType, '('); idx >= 0 {
+				dbType = dbType[:idx]
+			}
+			return "NULL::" + dbType
+		}
+	}
+	return "NULL"
+}
+
 func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	val := v.Val
-	if val == nil && (v.OutputField == nil || v.OutputField.InternalType() != "JSONField") {
-		if b != nil && b.Vendor() == "postgresql" && v.OutputField != nil {
-			switch v.OutputField.InternalType() {
-			case "DateField":
-				return "NULL::date", nil, nil
-			case "DateTimeField":
-				return "NULL::timestamptz", nil, nil
-			case "TimeField":
-				return "NULL::time", nil, nil
-			case "DurationField":
-				return "NULL::interval", nil, nil
-			case "DecimalField":
-				return "NULL::numeric", nil, nil
-			case "UUIDField":
-				return "NULL::uuid", nil, nil
-			}
-		}
-		return "NULL", nil, nil
+	if val == nil && (v.OutputField == nil || v.OutputField.InternalType() != "JSONField" || v.ForSave) {
+		return pgNullSQL(v.OutputField, b), nil, nil
 	}
 	outField := v.OutputField
 	if outField == nil {
@@ -291,26 +317,10 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 		}
 	}
 	if val == nil {
-		if outField != nil && outField.InternalType() == "JSONField" {
+		if outField != nil && outField.InternalType() == "JSONField" && !v.ForSave {
 			val = "null"
 		} else {
-			if b != nil && b.Vendor() == "postgresql" && v.OutputField != nil {
-				switch v.OutputField.InternalType() {
-				case "DateField":
-					return "NULL::date", nil, nil
-				case "DateTimeField":
-					return "NULL::timestamptz", nil, nil
-				case "TimeField":
-					return "NULL::time", nil, nil
-				case "DurationField":
-					return "NULL::interval", nil, nil
-				case "DecimalField":
-					return "NULL::numeric", nil, nil
-				case "UUIDField":
-					return "NULL::uuid", nil, nil
-				}
-			}
-			return "NULL", nil, nil
+			return pgNullSQL(v.OutputField, b), nil, nil
 		}
 	}
 	var castSuffix string
@@ -2136,6 +2146,45 @@ func (s *Subquery) Conditional() bool {
 	return false
 }
 
+func subqueryHasOuterAliasCollision(sub *Query, outer *Query) bool {
+	if sub == nil || outer == nil {
+		return false
+	}
+	for a := range sub.AliasMap {
+		if _, col := outer.AliasMap[a]; col {
+			return true
+		}
+		if _, col := outer.ExternalAliases[a]; col {
+			return true
+		}
+	}
+	for _, cq := range sub.CombinedQueries {
+		if subqueryHasOuterAliasCollision(cq, outer) {
+			return true
+		}
+	}
+	return false
+}
+
+func subqueryHasChangeCollision(sub *Query, changeMap map[string]string) bool {
+	if sub == nil || len(changeMap) == 0 {
+		return false
+	}
+	for oldA, newA := range changeMap {
+		if _, isInternal := sub.AliasMap[newA]; isInternal {
+			if _, renamedSelf := changeMap[newA]; !renamedSelf || oldA != newA {
+				return true
+			}
+		}
+	}
+	for _, cq := range sub.CombinedQueries {
+		if subqueryHasChangeCollision(cq, changeMap) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	if s.Query == nil {
 		return nil, dberr.NewFieldError("Subquery has nil Query", nil)
@@ -2147,23 +2196,12 @@ func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[st
 	if outer != nil {
 		needsBump := sub.AliasPrefix == "" || sub.AliasPrefix == "T"
 		if !needsBump {
-			for a := range sub.AliasMap {
-				if _, col := outer.AliasMap[a]; col {
-					needsBump = true
-					break
-				}
-				if _, col := outer.ExternalAliases[a]; col {
-					needsBump = true
-					break
-				}
-			}
+			needsBump = subqueryHasOuterAliasCollision(sub, outer)
 		}
 		if needsBump {
 			sub.BumpPrefix(outer)
 		} else {
-			for outerAlias := range outer.AliasMap {
-				sub.ExternalAliases[outerAlias] = true
-			}
+			sub.addExternalAliasesFrom(outer)
 		}
 	}
 	// Resolve any pending OuterRef filters/expressions inside sub.
@@ -2201,15 +2239,7 @@ func (s *Subquery) RelabeledClone(changeMap map[string]string) Expression {
 		sub := s.Query.Clone()
 		// If changeMap introduces an alias that collides with an internal alias of sub,
 		// bump sub's own prefix first so external references aren't mixed with internal aliases.
-		collides := false
-		for oldA, newA := range changeMap {
-			if _, isInternal := sub.AliasMap[newA]; isInternal {
-				if _, renamedSelf := changeMap[newA]; !renamedSelf || oldA != newA {
-					collides = true
-					break
-				}
-			}
-		}
+		collides := subqueryHasChangeCollision(sub, changeMap)
 		if collides {
 			nextPrefix := "V"
 			if sub.AliasPrefix == "V" || (sub.AliasPrefix != "" && sub.AliasPrefix != "U" && sub.AliasPrefix != "T") {

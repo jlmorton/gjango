@@ -437,6 +437,9 @@ func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Su
 		}
 	}
 	cloned := subq.Clone()
+	if lookupName == "in" && !cloned.IsSliced() && len(cloned.DistinctFields) == 0 && !cloned.SelectForUpdate {
+		cloned.ClearOrdering(true, true)
+	}
 	if (lookupName == "exact" || lookupName == "in") && cloned.DefaultCols && !cloned.ValuesMode && len(cloned.Select) == 0 {
 		if cloned.Model != nil && cloned.Model.PK != nil {
 			cloned.Select = []Expression{cloned.Model.PK.GetCol(cloned.GetInitialAlias())}
@@ -1228,6 +1231,63 @@ func (l *InLookup) Not() *WhereNode {
 	return NewWhereNodeWith([]Expression{l}, types.AND, true)
 }
 
+func compileInSubquerySQL(sq *Subquery, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if sq == nil || sq.Query == nil {
+		return sq.AsSQL(compiler, b)
+	}
+	subCompiler := NewSQLCompiler(sq.Query, b)
+	subCompiler.ParamOffset = compiler.ParamCount
+	subCompiler.ParamCount = compiler.ParamCount
+	sqlStr, params, err := subCompiler.AsSQL(true, false)
+	if err != nil {
+		return "", nil, err
+	}
+	hasHidden := false
+	visibleCount := 0
+	var visibleCol string
+	for _, si := range subCompiler.Select {
+		if si.Hidden {
+			hasHidden = true
+			continue
+		}
+		visibleCount++
+		if si.ColAlias != "" {
+			visibleCol = si.ColAlias
+		} else if si.Target != nil {
+			visibleCol = si.Target.Column()
+		}
+	}
+	if hasHidden && visibleCount == 1 && len(subCompiler.Select) > 1 {
+		if visibleCol == "" {
+			aliased := NewSQLCompiler(sq.Query, b)
+			aliased.ParamOffset = compiler.ParamCount
+			aliased.ParamCount = compiler.ParamCount
+			aliased.ForceAllColAliases = true
+			var aErr error
+			sqlStr, params, aErr = aliased.AsSQL(true, true)
+			if aErr != nil {
+				return "", nil, aErr
+			}
+			for _, si := range aliased.Select {
+				if !si.Hidden {
+					visibleCol = si.ColAlias
+					break
+				}
+			}
+			compiler.ParamCount = aliased.ParamCount
+		} else {
+			compiler.ParamCount = subCompiler.ParamCount
+		}
+		return fmt.Sprintf("(SELECT %s FROM (%s) AS __sub)", b.Operations().QuoteName(visibleCol), sqlStr), params, nil
+	}
+	compiler.ParamCount = subCompiler.ParamCount
+	tmpl := sq.Template
+	if tmpl == "" {
+		tmpl = "(%(subquery)s)"
+	}
+	return strings.ReplaceAll(tmpl, "%(subquery)s", sqlStr), params, nil
+}
+
 func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	bilateral := bilateralTransformsFor(l.Lhs)
 	rhs := l.Rhs
@@ -1264,7 +1324,7 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		if err != nil {
 			return "", nil, err
 		}
-		subSQL, subParams, err := sub.AsSQL(compiler, b)
+		subSQL, subParams, err := compileInSubquerySQL(sub, compiler, b)
 		if err != nil {
 			return "", nil, err
 		}
@@ -1279,12 +1339,24 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		if err != nil {
 			return "", nil, err
 		}
-		subSQL, subParams, err := sq.AsSQL(compiler, b)
+		subSQL, subParams, err := compileInSubquerySQL(sq, compiler, b)
 		if err != nil {
 			return "", nil, err
 		}
 		params = append(params, subParams...)
 		return fmt.Sprintf("%s IN %s", lhsSQL, subSQL), params, nil
+	}
+	if rhsExpr, ok := rhs.(Expression); ok {
+		lhsSQL, params, err := l.processLHS(compiler, b)
+		if err != nil {
+			return "", nil, err
+		}
+		rhsSQL, rhsParams, err := compiler.Compile(rhsExpr)
+		if err != nil {
+			return "", nil, err
+		}
+		params = append(params, rhsParams...)
+		return fmt.Sprintf("%s IN (%s)", lhsSQL, rhsSQL), params, nil
 	}
 
 	items, ok := sliceToAny(l.Rhs)
@@ -2624,7 +2696,10 @@ func (l *TupleLookup) validateAndPrep(outer *Query) {
 			return
 		}
 		cloned := subq.Clone()
-		if l.Name == "in" && l.FromRelation && !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
+		if !cloned.IsSliced() && len(cloned.DistinctFields) == 0 && !cloned.SelectForUpdate {
+			cloned.ClearOrdering(true, true)
+		}
+		if l.FromRelation && !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
 			l.TargetMeta != nil && cloned.Model != nil &&
 			cloned.Model.GetConcreteModel() == l.TargetMeta.GetConcreteModel() && len(l.TargetFields) == nLHS {
 			sel := make([]Expression, nLHS)

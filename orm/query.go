@@ -416,21 +416,16 @@ func (q *Query) CountActiveTables() int {
 // when nullable or when parent is already LOUTER.
 func (q *Query) PromoteJoins(aliases []string) {
 	queue := append([]string(nil), aliases...)
-	seen := make(map[string]struct{})
 	for len(queue) > 0 {
 		alias := queue[0]
 		queue = queue[1:]
-		if _, ok := seen[alias]; ok {
-			continue
-		}
-		seen[alias] = struct{}{}
 
 		entry, ok := q.AliasMap[alias]
 		if !ok || entry.GetJoinType() == "" {
 			continue
 		}
 		j, ok := entry.(*Join)
-		if !ok {
+		if !ok || j.JoinType == types.LOUTER {
 			continue
 		}
 		parentLouter := false
@@ -439,7 +434,7 @@ func (q *Query) PromoteJoins(aliases []string) {
 				parentLouter = true
 			}
 		}
-		if (j.Nullable || parentLouter) && j.JoinType != types.LOUTER {
+		if j.Nullable || parentLouter {
 			q.AliasMap[alias] = j.Promote()
 			for _, candidateAlias := range q.AliasOrder {
 				if cand, ok := q.AliasMap[candidateAlias]; ok && cand.GetParentAlias() == alias {
@@ -484,7 +479,20 @@ func (q *Query) ResetRefcounts(toCounts map[string]int) {
 }
 
 // ChangeAliases renames aliases across AliasMap, Where, Select, Annotations, OrderBy, GroupBy.
+// ChangeAliases renames aliases throughout q and any combined queries according to changeMap.
 func (q *Query) ChangeAliases(changeMap map[string]string) {
+	if len(changeMap) == 0 {
+		return
+	}
+	q.changeAliasesSelf(changeMap)
+	for _, cq := range q.CombinedQueries {
+		if cq != nil {
+			cq.ChangeAliases(changeMap)
+		}
+	}
+}
+
+func (q *Query) changeAliasesSelf(changeMap map[string]string) {
 	if len(changeMap) == 0 {
 		return
 	}
@@ -548,6 +556,17 @@ func (q *Query) ChangeAliases(changeMap map[string]string) {
 	for i, g := range q.GroupBy {
 		q.GroupBy[i] = g.RelabeledClone(changeMap)
 	}
+	if len(q.ExternalAliases) > 0 {
+		newExt := make(map[string]bool, len(q.ExternalAliases))
+		for a, v := range q.ExternalAliases {
+			if mapped, ok := changeMap[a]; ok {
+				newExt[mapped] = v
+			} else {
+				newExt[a] = v
+			}
+		}
+		q.ExternalAliases = newExt
+	}
 }
 
 // BumpPrefix re-prefixes aliases in q to avoid colliding with outerQuery (e.g. "U0", "U1").
@@ -566,8 +585,18 @@ func (q *Query) BumpPrefix(outerQuery *Query, exclude ...map[string]struct{}) {
 		prefix = outerQuery.AliasPrefix + "U"
 	}
 	q.bumpPrefixWithName(prefix, excl)
+	q.addExternalAliasesFrom(outerQuery)
+}
+
+func (q *Query) addExternalAliasesFrom(outerQuery *Query) {
+	if q == nil || outerQuery == nil {
+		return
+	}
 	for outerAlias := range outerQuery.AliasMap {
 		q.ExternalAliases[outerAlias] = true
+	}
+	for _, cq := range q.CombinedQueries {
+		cq.addExternalAliasesFrom(outerQuery)
 	}
 }
 
@@ -582,7 +611,12 @@ func (q *Query) bumpPrefixWithName(prefix string, excl map[string]struct{}) {
 		}
 		changeMap[oldAlias] = fmt.Sprintf("%s%d", prefix, i)
 	}
-	q.ChangeAliases(changeMap)
+	q.changeAliasesSelf(changeMap)
+	for _, cq := range q.CombinedQueries {
+		if cq != nil {
+			cq.bumpPrefixWithName(prefix, excl)
+		}
+	}
 }
 
 // Combine merges rhs's WHERE clause, joins, annotations, and ordering into q using conn
@@ -670,7 +704,11 @@ func (q *Query) Combine(rhs *Query, conn types.Connector) error {
 		if len(changeMap) > 0 {
 			w = w.RelabeledClone(changeMap).(*WhereNode)
 		}
-		q.Where.Add(w, conn)
+		if conn == types.OR && (len(q.Where.Children) == 0 || len(w.Children) == 0) {
+			q.Where = NewWhereNode()
+		} else {
+			q.Where.Add(w, conn)
+		}
 	}
 
 	for _, k := range rhsClone.AnnotationOrder {
@@ -754,6 +792,18 @@ func (q *Query) ResolveDeferredOuterRefs() error {
 			q.OrderBy[i] = res
 		}
 	}
+	for _, cq := range q.CombinedQueries {
+		if cq == nil {
+			continue
+		}
+		cq.OuterQuery = q.OuterQuery
+		for a, v := range q.ExternalAliases {
+			cq.ExternalAliases[a] = v
+		}
+		if err := cq.ResolveDeferredOuterRefs(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -799,10 +849,38 @@ func (q *Query) SolveLookupType(arg string, summarize bool) (lookups []string, p
 	return []string{}, split, nil, nil
 }
 
+// GetFieldNamesFromOpts returns the set of field/relation query names on opts (or empty set if opts is nil).
+func GetFieldNamesFromOpts(opts *ModelMeta) map[string]struct{} {
+	out := make(map[string]struct{})
+	if opts == nil {
+		return out
+	}
+	for _, f := range opts.Fields {
+		if f != nil {
+			out[f.Name()] = struct{}{}
+		}
+	}
+	for _, rel := range opts.RelatedObjects {
+		if rel != nil && !rel.IsHidden() {
+			out[rel.QueryName()] = struct{}{}
+		}
+	}
+	return out
+}
+
 // NamesToPath walks names (e.g. ["author", "name"]) across ModelMeta relations.
 func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, failOnMissing bool) (path []PathInfo, finalField Field, targets []Field, rest []string, err error) {
+	if len(names) > 0 && q != nil {
+		if ann, ok := q.Annotations[names[0]]; ok && ann != nil {
+			outF, _ := ann.GetOutputField()
+			return nil, outF, []Field{outF}, names[1:], nil
+		}
+	}
 	if opts == nil {
-		return nil, nil, nil, nil, dberr.NewFieldError("Query has nil ModelMeta", nil)
+		if len(names) > 0 && failOnMissing {
+			return nil, nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("Cannot resolve keyword '%s' into field.", names[0]), nil)
+		}
+		return nil, nil, nil, names, nil
 	}
 	curOpts := opts
 	var namesWithPath []NamePath
@@ -1347,10 +1425,15 @@ func (q *Query) buildLookupWithField(lookups []string, lhs Expression, initialFi
 		if len(bilateralTransformsFor(curLHS)) > 0 && isSubqueryRHS(rhs) {
 			return nil, dberr.NewNotSupportedError("Bilateral transformations on nested querysets are not implemented.", nil)
 		}
-		if sqRhs, okSub, err := resolveSubqueryRHS(q, lookupName, rhs); err != nil {
+		if sqRhs, okSub, err := resolveSubqueryRHS(q, lookupName, stepField, isRevRel, curLHS, rhs); err != nil {
 			return nil, err
 		} else if okSub {
 			rhs = sqRhs
+		}
+		if stepField != nil && stepField.IsRelation() {
+			if err := validateSavedRelationRHS(lookupName, rhs); err != nil {
+				return nil, err
+			}
 		}
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
@@ -1381,6 +1464,11 @@ func (q *Query) buildLookupWithField(lookups []string, lhs Expression, initialFi
 		if !okExact || ctor == nil {
 			return nil, unsupportedLookupError(curLHS, nil, []string{"exact"}, "exact", false)
 		}
+		if stepField != nil && stepField.IsRelation() {
+			if err := validateSavedRelationRHS(lookupName, rhs); err != nil {
+				return nil, err
+			}
+		}
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
 			if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); ok && canNone.CanUseNoneAsRHS() {
@@ -1393,7 +1481,85 @@ func (q *Query) buildLookupWithField(lookups []string, lhs Expression, initialFi
 	return nil, unsupportedLookupError(curLHS, stepField, []string{lookupName}, lookupName, isRevRel && isFirstStep)
 }
 
-func resolveSubqueryRHS(q *Query, lookupName string, rhs any) (Expression, bool, error) {
+func checkRelLookupCompatibility(model, targetOpts *ModelMeta, field Field) bool {
+	if model == nil || targetOpts == nil {
+		return true
+	}
+	check := func(opts *ModelMeta) bool {
+		if opts == nil {
+			return true
+		}
+		return model.GetConcreteModel() == opts.GetConcreteModel() ||
+			isMetaSubclass(model.GetConcreteModel(), opts.GetConcreteModel()) ||
+			isMetaSubclass(opts, model)
+	}
+	return check(targetOpts) || (field != nil && field.IsPrimaryKey() && check(field.ModelMeta()))
+}
+
+func checkQueryObjectType(val any, opts *ModelMeta, field Field) error {
+	m, ok := val.(Model)
+	if !ok || isNilModel(m) || m.ModelMeta() == nil {
+		return nil
+	}
+	if !checkRelLookupCompatibility(m.ModelMeta(), opts, field) {
+		return dberr.NewFieldError(fmt.Sprintf("Cannot query %q: Must be %q instance.", Str(m), opts.ObjectName), nil)
+	}
+	return nil
+}
+
+func checkRelatedObjects(field Field, val any, opts *ModelMeta) error {
+	if field == nil || !field.IsRelation() || opts == nil {
+		return nil
+	}
+	var subq *Query
+	switch v := val.(type) {
+	case *Query:
+		subq = v
+	case interface{ RawQuery() *Query }:
+		if errP, hasErr := val.(interface{ Err() error }); hasErr && errP.Err() != nil {
+			return errP.Err()
+		}
+		subq = v.RawQuery()
+	}
+	if subq != nil {
+		if !subq.ValuesMode && len(subq.ValuesSelect) == 0 && subq.Model != nil && !checkRelLookupCompatibility(subq.Model, opts, field) {
+			return dberr.NewFieldError(fmt.Sprintf("Cannot use QuerySet for %q: Use a QuerySet for %q.", subq.Model.ObjectName, opts.ObjectName), nil)
+		}
+		return nil
+	}
+	if m, ok := val.(Model); ok && !isNilModel(m) {
+		return checkQueryObjectType(m, opts, field)
+	}
+	if items, ok := sliceToAny(val); ok {
+		for _, it := range items {
+			if err := checkQueryObjectType(it, opts, field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateSavedRelationRHS(lookupName string, rhs any) error {
+	if lookupName == "exact" || lookupName == "isnull" {
+		if m, ok := rhs.(Model); ok && !isNilModel(m) && !isModelPKSet(m, m.ModelMeta()) {
+			return dberr.NewFieldError("Model instances passed to related filters must be saved.", nil)
+		}
+		return nil
+	}
+	if lookupName == "in" {
+		if items, ok := sliceToAny(rhs); ok {
+			for _, it := range items {
+				if m, ok := it.(Model); ok && !isNilModel(m) && !isModelPKSet(m, m.ModelMeta()) {
+					return dberr.NewFieldError("Model instances passed to related filters must be saved.", nil)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func resolveSubqueryRHS(q *Query, lookupName string, stepField Field, isRevRel bool, lhs Expression, rhs any) (Expression, bool, error) {
 	if lookupName != "exact" && lookupName != "in" {
 		return nil, false, nil
 	}
@@ -1408,6 +1574,26 @@ func resolveSubqueryRHS(q *Query, lookupName string, rhs any) (Expression, bool,
 		subq = v.RawQuery()
 	default:
 		return nil, false, nil
+	}
+	if subq != nil && len(subq.Select) == 0 && len(subq.ValuesSelect) == 0 && subq.DefaultCols && subq.GetMeta() != nil {
+		var fk *ForeignKey
+		if !isRevRel && stepField != nil {
+			fk, _ = asFK(stepField)
+		}
+		if fk == nil {
+			if col, ok := lhs.(*Col); ok && col.Target != nil && !isRevRel {
+				fk, _ = asFK(col.Target)
+			}
+		}
+		if fk != nil && fk.ToField != "" && fk.TargetMeta != nil && fk.TargetMeta.GetConcreteModel() == subq.GetMeta().GetConcreteModel() {
+			cloned := subq.Clone()
+			cloned.ClearSelectClause()
+			cloned.DefaultCols = false
+			if err := cloned.AddFields([]string{fk.ToField}, false); err != nil {
+				return nil, false, err
+			}
+			subq = cloned
+		}
 	}
 	sq, err := prepareSubqueryForLookup(lookupName, subq, q)
 	if err != nil {
@@ -1664,6 +1850,27 @@ func (q *Query) AddFilter(path string, val any) error {
 	return q.AddQ(Q(Predicate{Path: path, Value: val}))
 }
 
+// BuildWhere builds a WhereNode for filterExpr without permitting joins (matching Django's Query.build_where).
+func (q *Query) BuildWhere(filterExpr QItem) (*WhereNode, error) {
+	if expr, ok := filterExpr.(Expression); ok && expr != nil {
+		if !expr.Conditional() {
+			return nil, dberr.NewFieldError("Cannot filter against a non-conditional expression.", nil)
+		}
+	}
+	clause, _, err := q.buildFilterItem(filterExpr, false, false, nil, false, false, false, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if clause != nil && len(clause.Children) == 1 {
+		switch ch := clause.Children[0].(type) {
+		case Lookup, *WhereNode, *Exists, *NegatedExpression, *RawSQL:
+		default:
+			clause.Children[0] = newBuiltinLookup("exact", ch, true)
+		}
+	}
+	return clause, nil
+}
+
 func (q *Query) buildFilterQ(
 	qObj *QNode,
 	branchNegated bool,
@@ -1703,7 +1910,7 @@ func (q *Query) buildFilterQ(
 			return nil, nil, err
 		}
 		jp.AddVotes(neededInner)
-		if childClause != nil && (len(childClause.Children) > 0 || childClause.Negated) {
+		if childClause != nil && len(childClause.Children) > 0 {
 			targetClause.Add(childClause, conn)
 		}
 	}
@@ -1866,6 +2073,11 @@ func (q *Query) buildFilterPredicate(
 
 	if len(targets) == 0 {
 		return nil, nil, dberr.NewFieldError(fmt.Sprintf("filter %q resolved to no target columns", pred.Path), nil)
+	}
+	if joinInfo.FinalField != nil && joinInfo.FinalField.IsRelation() {
+		if err := checkRelatedObjects(joinInfo.FinalField, val, joinInfo.Opts); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	colAlias := targetAlias
@@ -2036,7 +2248,7 @@ func (q *Query) TrimStartFields(namesWithPath []NamePath) (string, bool, []Field
 		prefixParts = append(prefixParts, np.Name)
 		rem -= len(np.Path)
 	}
-	if rem == 0 && len(prefixParts) == 0 && multiStep.JoinField != nil {
+	if rem == 0 && multiStep.JoinField != nil {
 		if frf := multiStep.JoinField.ForeignRelatedFields(); len(frf) > 0 && frf[0] != nil {
 			prefixParts = append(prefixParts, frf[0].Name())
 		}
@@ -2156,8 +2368,18 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 	inner.FilteredRelations = q.FilteredRelations
 
 	rhs := pred.Value
-	if fExpr, ok := rhs.(*FExpr); ok {
-		rhs = OuterRef(fExpr.Name)
+	switch v := rhs.(type) {
+	case *OuterRefExpr:
+		rhs = OuterRef(v)
+	case *ResolvedOuterRef:
+		cp := *v
+		if cp.Level <= 0 {
+			cp.Level = 1
+		}
+		cp.Level++
+		rhs = &cp
+	case *FExpr:
+		rhs = OuterRef(v.Name)
 	}
 	if err := inner.AddFilter(pred.Path, rhs); err != nil {
 		return nil, nil, err
@@ -2185,33 +2407,86 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 	}
 
 	if len(inner.Select) > 0 {
-		outerAlias := q.GetInitialAlias()
-		if len(outerFields) == 0 && len(namesWithPath) > 0 && len(namesWithPath[0].Path) > 0 {
-			pairs := namesWithPath[0].Path[0].JoinField.GetJoiningFields(!namesWithPath[0].Path[0].Direct)
-			for _, p := range pairs {
-				if p[0] != nil {
-					outerFields = append(outerFields, p[0])
+		exactCtor, _ := lookupRegistryLookup("exact")
+		firstCol, isFirstCol := inner.Select[0].(*Col)
+		reusable := false
+		if isFirstCol && canReuse != nil {
+			_, reusable = canReuse[firstCol.Alias]
+		}
+		if reusable && firstCol.Target != nil && firstCol.Target.ModelMeta() != nil && firstCol.Target.ModelMeta().PK != nil {
+			origAlias := firstCol.Alias
+			pk := firstCol.Target.ModelMeta().PK
+			inner.BumpPrefix(q)
+			bumpedAlias := origAlias
+			if len(inner.Select) > 0 {
+				if bumpedCol, ok := inner.Select[0].(*Col); ok {
+					bumpedAlias = bumpedCol.Alias
 				}
 			}
-		}
-		if len(outerFields) == 0 && q.Model != nil && q.Model.PK != nil {
-			outerFields = []Field{q.Model.PK}
-		}
-		exactCtor, _ := lookupRegistryLookup("exact")
-		for idx, selExpr := range inner.Select {
-			innerCol, ok := selExpr.(*Col)
-			if !ok {
-				continue
+			inner.Where.Add(exactCtor(pk.GetCol(bumpedAlias), &outerColRef{Col: pk.GetCol(origAlias)}), types.AND)
+			if inner.ExternalAliases == nil {
+				inner.ExternalAliases = make(map[string]bool)
 			}
-			var outerField Field
-			if idx < len(outerFields) {
-				outerField = outerFields[idx]
-			} else if len(outerFields) > 0 {
-				outerField = outerFields[0]
+			inner.ExternalAliases[origAlias] = true
+		} else {
+			outerAlias := q.GetInitialAlias()
+			if trimmedPrefix != "" && strings.Contains(trimmedPrefix, LookupSep) {
+				existingOuterInner := make(map[string]struct{})
+				for a, entry := range q.AliasMap {
+					if entry.GetJoinType() == types.INNER && q.AliasRefcount[a] > 0 {
+						existingOuterInner[a] = struct{}{}
+					}
+				}
+				if ji, jErr := q.SetupJoins(strings.Split(trimmedPrefix, LookupSep), q.GetMeta(), outerAlias, canReuse, true); jErr == nil && ji != nil {
+					tFields, tAlias, jList := q.TrimJoins(ji.Targets, ji.Joins, ji.Path)
+					if len(tFields) > 0 {
+						outerAlias = tAlias
+						outerFields = tFields
+					}
+					if len(jList) > 1 {
+						var toPromote []string
+						for _, a := range jList[1:] {
+							if _, wasInner := existingOuterInner[a]; !wasInner {
+								toPromote = append(toPromote, a)
+							}
+						}
+						if len(toPromote) > 0 {
+							q.PromoteJoins(toPromote)
+						}
+					}
+				}
 			}
-			if outerField != nil {
-				outerCol := &outerColRef{Col: outerField.GetCol(outerAlias)}
-				inner.Where.Add(exactCtor(innerCol, outerCol), types.AND)
+			if len(outerFields) == 0 && len(namesWithPath) > 0 && len(namesWithPath[0].Path) > 0 {
+				pairs := namesWithPath[0].Path[0].JoinField.GetJoiningFields(!namesWithPath[0].Path[0].Direct)
+				for _, p := range pairs {
+					if p[0] != nil {
+						outerFields = append(outerFields, p[0])
+					}
+				}
+			}
+			if len(outerFields) == 0 && q.Model != nil && q.Model.PK != nil {
+				outerFields = []Field{q.Model.PK}
+			}
+			inner.BumpPrefix(q)
+			if inner.ExternalAliases == nil {
+				inner.ExternalAliases = make(map[string]bool)
+			}
+			inner.ExternalAliases[outerAlias] = true
+			for idx, selExpr := range inner.Select {
+				innerCol, ok := selExpr.(*Col)
+				if !ok {
+					continue
+				}
+				var outerField Field
+				if idx < len(outerFields) {
+					outerField = outerFields[idx]
+				} else if len(outerFields) > 0 {
+					outerField = outerFields[0]
+				}
+				if outerField != nil {
+					outerCol := &outerColRef{Col: outerField.GetCol(outerAlias)}
+					inner.Where.Add(exactCtor(innerCol, outerCol), types.AND)
+				}
 			}
 		}
 	}
@@ -2239,8 +2514,18 @@ type outerColRef struct {
 func (o *outerColRef) ResolveExpression(*Query, bool, map[string]struct{}, bool, bool) (Expression, error) {
 	return o, nil
 }
-func (o *outerColRef) RelabeledClone(map[string]string) Expression { return o }
-func (o *outerColRef) Clone() Expression                          { return &outerColRef{Col: o.Col} }
+func (o *outerColRef) RelabeledClone(changeMap map[string]string) Expression {
+	if o == nil || o.Col == nil {
+		return o
+	}
+	return &outerColRef{BaseExpression: o.BaseExpression, Col: o.Col.RelabeledClone(changeMap).(*Col)}
+}
+func (o *outerColRef) Clone() Expression {
+	if o == nil || o.Col == nil {
+		return &outerColRef{}
+	}
+	return &outerColRef{BaseExpression: o.BaseExpression, Col: o.Col.Clone().(*Col)}
+}
 func (o *outerColRef) GetOutputField() (Field, error)             { return o.Col.GetOutputField() }
 func (o *outerColRef) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	return o.Col.AsSQL(compiler, b)
@@ -2704,6 +2989,12 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 			q.ValuesFieldGroups = append(q.ValuesFieldGroups, ValuesFieldGroup{Name: name, Width: 1})
 			continue
 		}
+		existingInner := make(map[string]struct{})
+		for a, entry := range q.AliasMap {
+			if entry.GetJoinType() == types.INNER && q.AliasRefcount[a] > 0 {
+				existingInner[a] = struct{}{}
+			}
+		}
 		parts := strings.Split(name, LookupSep)
 		joinInfo, err := q.SetupJoins(parts, q.GetMeta(), alias, nil, allowM2M)
 		if err != nil {
@@ -2718,7 +3009,15 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 		}
 		targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
 		if len(joinList) > 1 {
-			q.PromoteJoins(joinList[1:])
+			var toPromote []string
+			for _, a := range joinList[1:] {
+				if _, wasInner := existingInner[a]; !wasInner {
+					toPromote = append(toPromote, a)
+				}
+			}
+			if len(toPromote) > 0 {
+				q.PromoteJoins(toPromote)
+			}
 		}
 		for _, t := range targets {
 			if t != nil && t.InternalType() == "JSONField" && len(parts) > 1 {
@@ -2859,25 +3158,24 @@ func (q *Query) Datetimes(fieldName, kind, order string, tz *time.Location) (*Qu
 	return q.datesQuery(fieldName, kind, order, true, tz)
 }
 
-func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *time.Location) (*Query, error) {
-	dq := q.Clone()
-	dq.ClearSelectClause()
-	dq.ClearOrdering(true, true)
-	dq.Distinct = true
-
-	truncFunc := &Func{
-		BaseExpression: BaseExpression{OutputField: NewDateField("")},
-		Function:       "TRUNC",
-		Expressions:    []Expression{F(fieldName)},
-	}
+func newDateTruncFunc(expr Expression, kind string, isDatetime bool, tzName string) *Func {
+	outField := Field(NewDateField(""))
 	if isDatetime {
-		truncFunc.OutputField = NewDateTimeField("")
+		outField = NewDateTimeField("")
 	}
-	tzName := ""
-	if tz != nil {
-		tzName = tz.String()
-	} else if dq.Config != nil {
-		tzName = dq.Config.TZName()
+	dtStr := "false"
+	if isDatetime {
+		dtStr = "true"
+	}
+	truncFunc := &Func{
+		BaseExpression: BaseExpression{OutputField: outField},
+		Function:       "TRUNC",
+		Expressions:    []Expression{expr},
+		Extra: map[string]string{
+			"_trunc_kind":     kind,
+			"_trunc_tz":       tzName,
+			"_trunc_datetime": dtStr,
+		},
 	}
 	truncFunc.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 		innerSQL, innerParams, err := compiler.Compile(fn.Expressions[0])
@@ -2904,23 +3202,46 @@ func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *t
 		outSQL = compiler.RewriteOperationPlaceholders(outSQL, len(outParams)-len(innerParams))
 		return outSQL, outParams, nil
 	}
+	return truncFunc
+}
+
+func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *time.Location) (*Query, error) {
+	dq := q.Clone()
+	dq.ClearSelectClause()
+	dq.ClearOrdering(true, true)
+	dq.Distinct = true
+
+	tzName := ""
+	if tz != nil {
+		tzName = tz.String()
+	} else if dq.Config != nil {
+		tzName = dq.Config.TZName()
+	}
+	resolvedFieldExpr, err := F(fieldName).ResolveExpression(dq, true, nil, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if outF, fErr := resolvedFieldExpr.GetOutputField(); fErr == nil && outF != nil {
+		name := outF.Name()
+		if name == "" {
+			name = fieldName
+		}
+		it := outF.InternalType()
+		if isDatetime {
+			if it == "DateField" {
+				return nil, dberr.NewFieldError(fmt.Sprintf("Cannot truncate DateField '%s' to DateTimeField", name), nil)
+			}
+			if it != "DateTimeField" {
+				return nil, dberr.NewFieldError(fmt.Sprintf("'%s' isn't a DateField, TimeField, or DateTimeField.", name), nil)
+			}
+		} else if it != "DateField" && it != "DateTimeField" {
+			return nil, dberr.NewFieldError(fmt.Sprintf("'%s' isn't a DateField, TimeField, or DateTimeField.", name), nil)
+		}
+	}
+	truncFunc := newDateTruncFunc(F(fieldName), kind, isDatetime, tzName)
 
 	if err := dq.AddAnnotation("datefield", truncFunc); err != nil {
 		return nil, err
-	}
-	if isDatetime {
-		if ann, ok := dq.Annotations["datefield"]; ok {
-			srcs := ann.GetSourceExpressions()
-			if len(srcs) > 0 && srcs[0] != nil {
-				if outF, err := srcs[0].GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DateField" {
-					name := outF.Name()
-					if name == "" {
-						name = fieldName
-					}
-					return nil, dberr.NewFieldError(fmt.Sprintf("Cannot truncate DateField '%s' to DateTimeField", name), nil)
-				}
-			}
-		}
 	}
 	if err := dq.AddFilter(fieldName+LookupSep+"isnull", false); err != nil {
 		return nil, err

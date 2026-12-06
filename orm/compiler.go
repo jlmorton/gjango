@@ -26,6 +26,7 @@ type SelectItem struct {
 // OrderByItem represents a compiled ORDER BY term.
 type OrderByItem struct {
 	Expr       Expression
+	RawExpr    Expression
 	SQL        string
 	Params     []any
 	Descending bool
@@ -56,6 +57,8 @@ type SQLCompiler struct {
 	KlassInfo          *KlassInfo
 	Annotations        map[string]int
 	ElideEmpty         bool
+	IgnoreEmptyElision bool
+	ForceAllColAliases bool
 	WhereNode          *WhereNode
 	HavingNode         *WhereNode
 	QualifyNode        *WhereNode
@@ -70,6 +73,23 @@ func NewSQLCompiler(q *Query, b backend.Backend) *SQLCompiler {
 		Query:   q,
 		Backend: b,
 	}
+}
+
+// String returns Django's SQLCompiler repr string.
+func (c *SQLCompiler) String() string {
+	modelName := "<nil>"
+	if c != nil && c.Query != nil && c.Query.Model != nil {
+		modelName = c.Query.Model.ObjectName
+	}
+	vendor := ""
+	alias := "default"
+	if c != nil && c.Backend != nil {
+		vendor = c.Backend.Vendor()
+	}
+	if c != nil && c.Query != nil && c.Query.UsingAlias != "" {
+		alias = c.Query.UsingAlias
+	}
+	return fmt.Sprintf("<SQLCompiler model=%s connection=<DatabaseWrapper vendor='%s' alias='%s'> using='%s'>", modelName, vendor, alias, alias)
 }
 
 // NextPlaceholder increments ParamCount and returns the backend's 1-based placeholder.
@@ -325,11 +345,39 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 		})
 	}
 
+	if withColAliases && c.ForceAllColAliases {
+		used := make(map[string]struct{}, len(items))
+		for _, it := range items {
+			if it.ColAlias != "" {
+				used[it.ColAlias] = struct{}{}
+			}
+		}
+		colIdx := 1
+		for i := range items {
+			if items[i].ColAlias != "" {
+				continue
+			}
+			for {
+				cand := fmt.Sprintf("col%d", colIdx)
+				colIdx++
+				if _, exists := used[cand]; !exists {
+					items[i].ColAlias = cand
+					used[cand] = struct{}{}
+					break
+				}
+			}
+		}
+	}
+
 	c.ColCount = len(items)
 	return items, klassInfo, annIdx, nil
 }
 
 func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, prefix string) ([]*Col, *KlassInfo) {
+	return c.getDefaultColsFromParent(meta, alias, prefix, nil)
+}
+
+func (c *SQLCompiler) getDefaultColsFromParent(meta *ModelMeta, alias string, prefix string, fromParent *ModelMeta) ([]*Col, *KlassInfo) {
 	q := c.Query
 	var cols []*Col
 	var indices []int
@@ -379,10 +427,13 @@ func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, prefix strin
 			}
 		}
 
-		// If field belongs to an ancestor model in MTI, join parent table if needed.
+		// If field belongs to an ancestor model in MTI, skip if already loaded via fromParent, else join parent table.
 		colAlias := localAlias
 		concreteMeta := meta.GetConcreteModel()
 		if f.ModelMeta() != nil && f.ModelMeta() != concreteMeta {
+			if fromParent != nil && isMetaSubclass(fromParent.GetConcreteModel(), f.ModelMeta().GetConcreteModel()) {
+				continue
+			}
 			path := concreteMeta.GetPathToParent(f.ModelMeta())
 			curAlias := localAlias
 			for _, step := range path {
@@ -492,9 +543,9 @@ func (c *SQLCompiler) appendSelectRelated(
 		return strings.Join(choices, ", ")
 	}
 
-	appendCols := func(targetMeta *ModelMeta, targetAlias string, nextPrefix string) ([]*Col, *KlassInfo) {
+	appendColsFromParent := func(targetMeta *ModelMeta, targetAlias string, nextPrefix string, fromParent *ModelMeta) ([]*Col, *KlassInfo) {
 		startIdx := len(*items)
-		cols, childKI := c.getDefaultCols(targetMeta, targetAlias, nextPrefix)
+		cols, childKI := c.getDefaultColsFromParent(targetMeta, targetAlias, nextPrefix, fromParent)
 		childKI.SelectFields = make([]int, len(cols))
 		for i, col := range cols {
 			childKI.SelectFields[i] = startIdx + i
@@ -514,6 +565,9 @@ func (c *SQLCompiler) appendSelectRelated(
 			})
 		}
 		return cols, childKI
+	}
+	appendCols := func(targetMeta *ModelMeta, targetAlias string, nextPrefix string) ([]*Col, *KlassInfo) {
+		return appendColsFromParent(targetMeta, targetAlias, nextPrefix, nil)
 	}
 
 	fieldsFound := make(map[string]bool, len(meta.Fields)+len(meta.RelatedObjects))
@@ -665,7 +719,11 @@ func (c *SQLCompiler) appendSelectRelated(
 			}
 			targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
 			nextPrefix := prefix + relQueryName + LookupSep
-			_, childKI := appendCols(rel.RelatedModel(), targetAlias, nextPrefix)
+			var fromParent *ModelMeta
+			if meta != nil && rel.RelatedModel() != nil && isMetaSubclass(rel.RelatedModel().GetConcreteModel(), meta.GetConcreteModel()) {
+				fromParent = meta
+			}
+			_, childKI := appendColsFromParent(rel.RelatedModel(), targetAlias, nextPrefix, fromParent)
 			childKI.Field = rel.Field()
 			childKI.Reverse = true
 			childKI.ReverseRel = rel
@@ -775,6 +833,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 		result = append(result, item)
 	}
 
+	probe := NewSQLCompiler(c.Query, c.Backend)
 	if isExtraOrderBy {
 		qn := c.Backend.Operations().QuoteName
 		for _, item := range rawOrdering {
@@ -793,30 +852,36 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if q.Reversed {
 				desc = !desc
 			}
-			dir := "ASC"
-			if desc {
-				dir = "DESC"
-			}
-			var colSQL string
-			if _, isExtra := q.ExtraSelect[name]; isExtra {
-				colSQL = qn(name)
-			} else if dot := strings.IndexByte(name, '.'); dot > 0 {
-				colSQL = qn(name[:dot]) + "." + qn(name[dot+1:])
+			var raw *RawSQL
+			if es, isExtra := q.ExtraSelect[name]; isExtra && q.ValuesMode && !containsString(q.ValuesSelect, name) && !q.Distinct {
+				raw = NewRawSQL(es.SQL, es.Params)
 			} else {
-				colSQL = qn(name)
+				var colSQL string
+				if isExtra {
+					colSQL = qn(name)
+				} else if dot := strings.IndexByte(name, '.'); dot > 0 {
+					colSQL = qn(name[:dot]) + "." + qn(name[dot+1:])
+				} else {
+					colSQL = qn(name)
+				}
+				raw = NewRawSQL(colSQL, nil)
 			}
-			raw := NewRawSQL(colSQL, nil)
 			ob := NewOrderBy(raw, desc)
+			sqlStr, params, err := probe.Compile(ob)
+			if err != nil {
+				return nil, err
+			}
 			appendItem(OrderByItem{
 				Expr:       ob,
-				SQL:        fmt.Sprintf("%s %s", colSQL, dir),
+				RawExpr:    F(name),
+				SQL:        sqlStr,
+				Params:     params,
 				Descending: desc,
 			})
 		}
 		return result, nil
 	}
 
-	probe := NewSQLCompiler(c.Query, c.Backend)
 	for _, item := range rawOrdering {
 		switch v := item.(type) {
 		case string:
@@ -855,6 +920,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				}
 				appendItem(OrderByItem{
 					Expr:       ob,
+					RawExpr:    F(fieldPath),
 					SQL:        sqlStr,
 					Params:     params,
 					Descending: desc,
@@ -896,6 +962,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 					}
 					appendItem(OrderByItem{
 						Expr:       ob,
+						RawExpr:    F(fieldPath),
 						SQL:        sqlStr,
 						Params:     params,
 						Descending: desc,
@@ -921,6 +988,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				}
 				appendItem(OrderByItem{
 					Expr:       ob,
+					RawExpr:    F(fieldPath),
 					SQL:        sqlStr,
 					Params:     params,
 					Descending: desc,
@@ -946,6 +1014,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				}
 				appendItem(OrderByItem{
 					Expr:       ob,
+					RawExpr:    F(fieldPath),
 					SQL:        sqlStr,
 					Params:     params,
 					Descending: ob.Descending,
@@ -996,6 +1065,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			}
 			appendItem(OrderByItem{
 				Expr:       obRes,
+				RawExpr:    v.Expr,
 				SQL:        sqlStr,
 				Params:     params,
 				Descending: obRes.Descending,
@@ -1037,6 +1107,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			}
 			appendItem(OrderByItem{
 				Expr:       ob,
+				RawExpr:    v,
 				SQL:        sqlStr,
 				Params:     params,
 				Descending: q.Reversed,
@@ -1087,10 +1158,28 @@ func (c *SQLCompiler) findOrderingName(
 		return []*OrderBy{nil}, nil
 	}
 
+	existingInner := make(map[string]struct{})
+	for a, entry := range q.AliasMap {
+		if entry.GetJoinType() == types.INNER && q.AliasRefcount[a] > 0 {
+			existingInner[a] = struct{}{}
+		}
+	}
 	parts := strings.Split(name, LookupSep)
 	joinInfo, err := q.SetupJoins(parts, opts, alias, nil, true)
 	if err != nil {
 		return nil, err
+	}
+
+	promoteNew := func(joins []string) {
+		var toPromote []string
+		for _, a := range joins {
+			if _, wasInner := existingInner[a]; !wasInner {
+				toPromote = append(toPromote, a)
+			}
+		}
+		if len(toPromote) > 0 {
+			q.PromoteJoins(toPromote)
+		}
 	}
 
 	// If ordering directly by a relation field name (e.g. "author", not "author_id" or "pk"),
@@ -1099,29 +1188,30 @@ func (c *SQLCompiler) findOrderingName(
 		if rf, ok := joinInfo.FinalField.(RelatedField); ok && parts[len(parts)-1] == rf.Name() {
 			targetMeta := rf.TargetModelMeta()
 			if targetMeta != nil && (len(targetMeta.OrderingExprs) > 0 || len(targetMeta.Ordering) > 0) {
-				seenKey := fmt.Sprintf("%p:%s:%s", targetMeta, alias, rf.Name())
-				if _, already := seen[seenKey]; !already {
-					nextSeen := make(map[string]struct{}, len(seen)+1)
-					for k := range seen {
-						nextSeen[k] = struct{}{}
-					}
-					nextSeen[seenKey] = struct{}{}
-					targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
-					// Promote relation joins to LEFT OUTER if nullable so NULL FKs aren't dropped.
-					if len(joinInfo.Joins) > 1 {
-						q.PromoteJoins(joinInfo.Joins[1:])
-					}
-					var out []*OrderBy
-					if len(targetMeta.Ordering) > 0 {
-						for _, subOrd := range targetMeta.Ordering {
-							subItems, err := c.findOrderingName(subOrd, targetMeta, targetAlias, defaultAsc, nextSeen)
-							if err != nil {
-								return nil, err
-							}
-							out = append(out, subItems...)
+				seenKey := fmt.Sprintf("%p:%s", opts, rf.Name())
+				if _, already := seen[seenKey]; already {
+					return nil, dberr.NewFieldError("Infinite loop caused by ordering.", nil)
+				}
+				nextSeen := make(map[string]struct{}, len(seen)+1)
+				for k := range seen {
+					nextSeen[k] = struct{}{}
+				}
+				nextSeen[seenKey] = struct{}{}
+				targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
+				// Promote relation joins to LEFT OUTER if nullable so NULL FKs aren't dropped.
+				if len(joinInfo.Joins) > 1 {
+					promoteNew(joinInfo.Joins[1:])
+				}
+				var out []*OrderBy
+				if len(targetMeta.Ordering) > 0 {
+					for _, subOrd := range targetMeta.Ordering {
+						subItems, err := c.findOrderingName(subOrd, targetMeta, targetAlias, defaultAsc, nextSeen)
+						if err != nil {
+							return nil, err
 						}
-						return out, nil
+						out = append(out, subItems...)
 					}
+					return out, nil
 				}
 			}
 		}
@@ -1129,7 +1219,7 @@ func (c *SQLCompiler) findOrderingName(
 
 	targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
 	if len(joinList) > 1 {
-		q.PromoteJoins(joinList[1:])
+		promoteNew(joinList[1:])
 	}
 	if len(targets) == 0 {
 		return nil, dberr.NewFieldError(fmt.Sprintf("ordering %q resolved to no target columns", name), nil)
@@ -1599,9 +1689,20 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		return c.compileCombinedQuery(withLimits)
 	}
 
-	if q.IsEmpty() {
+	if q.IsEmpty() && !c.IgnoreEmptyElision {
 		return "", nil, dberr.ErrEmptyResultSet
 	}
+
+	q.GetInitialAlias()
+	refcountsBefore := make(map[string]int, len(q.AliasRefcount))
+	for a, cnt := range q.AliasRefcount {
+		refcountsBefore[a] = cnt
+	}
+	defer func() {
+		for a := range q.AliasRefcount {
+			q.AliasRefcount[a] = refcountsBefore[a]
+		}
+	}()
 
 	selItems, orderBy, groupBy, err := c.PreSQLSetup(withColAliases)
 	if err != nil {
@@ -1738,6 +1839,8 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		if err == nil && whereSQL != "" {
 			result = append(result, "WHERE", whereSQL)
 			params = append(params, whereParams...)
+		} else if err == dberr.ErrEmptyResultSet && c.IgnoreEmptyElision {
+			result = append(result, "WHERE", "0 = 1")
 		} else if err != nil && err != dberr.ErrFullResultSet {
 			return "", nil, err
 		}
@@ -2319,6 +2422,106 @@ func (c *SQLCompiler) compileQualifySQL(
 	return sqlStr, params, nil
 }
 
+func propagateValuesToSubquery(subQ *Query, fields []string) error {
+	if subQ == nil || subQ.ValuesMode {
+		return nil
+	}
+	if subQ.Combinator != "" && len(subQ.CombinedQueries) > 0 {
+		subQ.ValuesMode = true
+		subQ.ValuesSelect = append([]string(nil), fields...)
+		for _, child := range subQ.CombinedQueries {
+			if err := propagateValuesToSubquery(child, fields); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if len(fields) > 0 && len(subQ.Annotations) > 0 {
+		mask := make(map[string]bool)
+		for _, f := range fields {
+			parts := strings.Split(f, LookupSep)
+			for i := len(parts); i >= 1; i-- {
+				cand := strings.Join(parts[:i], LookupSep)
+				if _, ok := subQ.Annotations[cand]; ok {
+					mask[cand] = true
+					break
+				}
+			}
+		}
+		subQ.AnnotationMask = mask
+	}
+	subQ.clearSelectFields()
+	return subQ.AddFields(fields, true)
+}
+
+func firstLeafSelect(pq *Query, b backend.Backend) ([]SelectItem, *KlassInfo, map[string]int, error) {
+	if pq == nil {
+		return nil, nil, nil, nil
+	}
+	if pq.Combinator != "" && len(pq.CombinedQueries) > 0 {
+		return firstLeafSelect(pq.CombinedQueries[0], b)
+	}
+	sc := NewSQLCompiler(pq, b)
+	sc.ForceAllColAliases = true
+	return sc.GetSelect(true)
+}
+
+func addCombinedOrderByAnnotation(pq *Query, colAlias string, rawExpr Expression) error {
+	if pq == nil {
+		return nil
+	}
+	if pq.Combinator != "" && len(pq.CombinedQueries) > 0 {
+		for _, child := range pq.CombinedQueries {
+			if err := addCombinedOrderByAnnotation(child, colAlias, rawExpr); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var resolved Expression
+	var err error
+	if fExpr, ok := rawExpr.(*FExpr); ok {
+		if es, isExtra := pq.ExtraSelect[fExpr.Name]; isExtra {
+			resolved = NewRawSQL(es.SQL, es.Params)
+		}
+	}
+	if resolved == nil {
+		resolved, err = rawExpr.ResolveExpression(pq, true, nil, false, false)
+		if err != nil {
+			return err
+		}
+	}
+	if pq.Annotations == nil {
+		pq.Annotations = make(map[string]Expression)
+	}
+	pq.Annotations[colAlias] = resolved
+	if !containsString(pq.AnnotationOrder, colAlias) {
+		pq.AnnotationOrder = append(pq.AnnotationOrder, colAlias)
+	}
+	if pq.AnnotationMask != nil {
+		pq.AnnotationMask[colAlias] = true
+	}
+	return nil
+}
+
+func wrapCombinedPartSQL(sqlStr string, pq *Query, parent *Query, useParens, supportsSliceOrder bool) string {
+	if pq.Combinator != "" {
+		if !useParens {
+			sqlStr = "SELECT * FROM (" + sqlStr + ")"
+		} else if parent.Subquery || !supportsSliceOrder {
+			sqlStr = "(" + sqlStr + ")"
+		}
+	} else if parent.Subquery && supportsSliceOrder {
+		sqlStr = "(" + sqlStr + ")"
+	} else if pq.IsSliced() && !supportsSliceOrder {
+		sqlStr = "SELECT * FROM (" + sqlStr + ")"
+	}
+	if !parent.Subquery && supportsSliceOrder {
+		sqlStr = "(" + sqlStr + ")"
+	}
+	return sqlStr
+}
+
 func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, error) {
 	q := c.Query
 	op := strings.ToUpper(q.Combinator)
@@ -2330,25 +2533,143 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 	if q.CombinatorAll {
 		op += " ALL"
 	}
+
+	supportsSliceOrder := c.Backend != nil && c.Backend.Features().SupportsSlicingOrderingInCompound()
+	useParens := c.Backend != nil && c.Backend.Features().SupportsParenthesesInCompound()
+
+	origHasSelectFields := make([]bool, len(q.CombinedQueries))
+	partQueries := make([]*Query, len(q.CombinedQueries))
+	for idx, sub := range q.CombinedQueries {
+		origHasSelectFields[idx] = sub.ValuesMode
+		subQ := sub.Clone()
+		if q.ValuesMode && !subQ.ValuesMode && len(q.ValuesSelect) > 0 {
+			if err := propagateValuesToSubquery(subQ, q.ValuesSelect); err != nil {
+				return "", nil, err
+			}
+		}
+		if !supportsSliceOrder {
+			if subQ.IsSliced() {
+				return "", nil, dberr.NewDatabaseError("LIMIT/OFFSET not allowed in subqueries of compound statements.", nil)
+			}
+			if len(subQ.OrderBy) == 0 && len(subQ.ExtraOrderBy) == 0 {
+				subQ.DefaultOrdering = false
+			}
+			scCheck := NewSQLCompiler(subQ, c.Backend)
+			if subOB, err := scCheck.GetOrderBy(); err != nil {
+				return "", nil, err
+			} else if len(subOB) > 0 {
+				return "", nil, dberr.NewDatabaseError("ORDER BY not allowed in subqueries of compound statements.", nil)
+			}
+		}
+		partQueries[idx] = subQ
+	}
+
+	if len(partQueries) > 0 {
+		sel0, klass0, ann0, err := firstLeafSelect(partQueries[0], c.Backend)
+		if err != nil {
+			return "", nil, err
+		}
+		c.Select = sel0
+		c.KlassInfo = klass0
+		c.Annotations = ann0
+		c.ColCount = len(sel0)
+	}
+
+	ob, err := c.GetOrderBy()
+	if err != nil {
+		return "", nil, err
+	}
+	for oi := range ob {
+		o := &ob[oi]
+		if o.Expr == nil {
+			continue
+		}
+		obExpr, isOB := o.Expr.(*OrderBy)
+		if !isOB {
+			continue
+		}
+		src := obExpr.Expr
+		rawSrc := o.RawExpr
+		if rawSrc == nil {
+			rawSrc = src
+		}
+		var rawFName string
+		if fExpr, isF := rawSrc.(*FExpr); isF {
+			rawFName = fExpr.Name
+		}
+
+		srcFP, hasFP := c.exprFingerprint(src)
+		matchedAlias := ""
+		for _, si := range c.Select {
+			if si.Hidden {
+				continue
+			}
+			// Match exact annotation alias or selected expression.
+			isMatch := false
+			if rawFName != "" && si.ColAlias == rawFName {
+				isMatch = true
+			} else if hasFP && si.Expr != nil {
+				if siFP, ok := c.exprFingerprint(si.Expr); ok && siFP == srcFP {
+					isMatch = true
+				}
+			}
+			if !isMatch {
+				continue
+			}
+			// When values() is used, annotations can only be ordered by their exact alias.
+			if q.ValuesMode && si.ColAlias != "" {
+				_, inSelAnn := c.Annotations[si.ColAlias]
+				_, inQueryAnn := q.Annotations[si.ColAlias]
+				if (inSelAnn || inQueryAnn) && rawFName != si.ColAlias {
+					continue
+				}
+			}
+			matchedAlias = si.ColAlias
+			break
+		}
+
+		if matchedAlias != "" {
+			obCopy := *obExpr
+			obCopy.Expr = NewRef(matchedAlias, src)
+			o.Expr = &obCopy
+		} else {
+			colAlias := fmt.Sprintf("__orderbycol%d", len(c.Select)+1)
+			for idx, pq := range partQueries {
+				if origHasSelectFields[idx] {
+					return "", nil, dberr.NewDatabaseError("ORDER BY term does not match any column in the result set.", nil)
+				}
+				if err := addCombinedOrderByAnnotation(pq, colAlias, rawSrc); err != nil {
+					return "", nil, err
+				}
+			}
+			c.Select = append(c.Select, SelectItem{
+				Expr:     src,
+				ColAlias: colAlias,
+				Hidden:   true,
+			})
+			c.ColCount = len(c.Select)
+			obCopy := *obExpr
+			obCopy.Expr = NewRef(colAlias, src)
+			o.Expr = &obCopy
+		}
+	}
+
 	var parts []string
 	var params []any
+	var emptyQuery *Query
 	var firstCompiler *SQLCompiler
-	useParens := c.Backend != nil && c.Backend.Features().SupportsParenthesesInCompound()
-	for idx, sub := range q.CombinedQueries {
-		subQ := sub.Clone()
-		supportsSliceOrder := c.Backend != nil && c.Backend.Features().SupportsSlicingOrderingInCompound()
-		if !subQ.IsSliced() && !supportsSliceOrder {
-			subQ.ClearOrdering(true, true)
-		}
+	for idx, subQ := range partQueries {
 		sc := NewSQLCompiler(subQ, c.Backend)
 		sc.ParamOffset = c.ParamCount
 		sc.ParamCount = c.ParamCount
-		sqlStr, p, err := sc.AsSQL(true, idx == 0)
+		sc.ForceAllColAliases = len(parts) == 0
+		sqlStr, p, err := sc.AsSQL(true, len(parts) == 0)
 		if err == dberr.ErrEmptyResultSet {
+			emptyQuery = subQ
 			if op == "INTERSECT" || op == "INTERSECT ALL" {
 				return "", nil, dberr.ErrEmptyResultSet
 			}
-			if (op == "EXCEPT" || op == "EXCEPT ALL") && idx == 0 {
+			if (op == "EXCEPT" || op == "EXCEPT ALL") && len(parts) == 0 && idx == 0 {
 				return "", nil, dberr.ErrEmptyResultSet
 			}
 			continue
@@ -2360,55 +2681,44 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 			firstCompiler = sc
 		}
 		c.ParamCount = sc.ParamCount
-		if useParens {
-			parts = append(parts, "("+sqlStr+")")
-		} else if subQ.IsSliced() && !supportsSliceOrder {
-			parts = append(parts, "SELECT * FROM ("+sqlStr+")")
-		} else {
-			parts = append(parts, sqlStr)
-		}
+		parts = append(parts, wrapCombinedPartSQL(sqlStr, subQ, q, useParens, supportsSliceOrder))
 		params = append(params, p...)
 	}
 	if len(parts) == 0 {
 		return "", nil, dberr.ErrEmptyResultSet
 	}
-	if firstCompiler != nil {
-		c.Select = firstCompiler.Select
-		c.KlassInfo = firstCompiler.KlassInfo
-		c.Annotations = firstCompiler.Annotations
-		c.ColCount = firstCompiler.ColCount
+	if len(parts) == 1 && (op == "UNION" || op == "UNION ALL") && (q.HighMark != nil || q.LowMark > 0) && emptyQuery != nil {
+		sc := NewSQLCompiler(emptyQuery, c.Backend)
+		sc.ParamOffset = c.ParamCount
+		sc.ParamCount = c.ParamCount
+		sc.IgnoreEmptyElision = true
+		sqlStr, p, err := sc.AsSQL(true, false)
+		if err != nil {
+			return "", nil, err
+		}
+		c.ParamCount = sc.ParamCount
+		parts = append(parts, wrapCombinedPartSQL(sqlStr, emptyQuery, q, useParens, supportsSliceOrder))
+		params = append(params, p...)
 	}
+	if firstCompiler != nil && c.KlassInfo == nil {
+		c.KlassInfo = firstCompiler.KlassInfo
+	}
+
 	combined := strings.Join(parts, " "+op+" ")
-	if ob, err := c.GetOrderBy(); err != nil {
-		return "", nil, err
-	} else if len(ob) > 0 {
+	if len(ob) > 0 {
 		obSQLs := make([]string, 0, len(ob))
 		for _, o := range ob {
 			var s string
 			var p []any
-			// Compound queries cannot reference table-qualified columns in trailing ORDER BY on SQLite/standard SQL.
-			if (c.Backend == nil || c.Backend.Vendor() == "sqlite") && o.Expr != nil {
-				if obExpr, ok := o.Expr.(*OrderBy); ok {
-					if col, ok := obExpr.Expr.(*Col); ok && col.Target != nil {
-						dir := "ASC"
-						if obExpr.Descending {
-							dir = "DESC"
-						}
-						s = c.Backend.Operations().QuoteName(col.Target.Column()) + " " + dir
-					}
+			if o.Expr != nil {
+				var err error
+				s, p, err = c.Compile(o.Expr)
+				if err != nil {
+					return "", nil, err
 				}
-			}
-			if s == "" {
-				if o.Expr != nil {
-					var err error
-					s, p, err = c.Compile(o.Expr)
-					if err != nil {
-						return "", nil, err
-					}
-				} else {
-					s = o.SQL
-					p = o.Params
-				}
+			} else {
+				s = o.SQL
+				p = o.Params
 			}
 			obSQLs = append(obSQLs, s)
 			params = append(params, p...)
