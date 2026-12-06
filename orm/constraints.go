@@ -1306,6 +1306,12 @@ func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...stri
 		if f.IsBlank() || f.IsNull() || isAutoFieldOrParentLink(f) {
 			continue
 		}
+		if f.HasDBDefault() && instance.State().Adding && instance.State().IsFieldUnset(f.Attname()) {
+			val, err := instance.GetFieldValue(f.Attname())
+			if err == nil && isGoZeroValue(val) {
+				continue
+			}
+		}
 		val, err := instance.GetFieldValue(f.Attname())
 		if err != nil {
 			continue

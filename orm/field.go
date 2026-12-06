@@ -3,6 +3,7 @@ package orm
 import (
 	"database/sql/driver"
 	"reflect"
+	"strings"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/types"
@@ -75,6 +76,7 @@ type BaseField struct {
 	DefaultFunc   func() any
 	HasDBDefaultVal bool
 	DBDefault     string
+	DBDefaultExpr Expression
 	DBCollation   string
 	DBComment     string
 	Choices       []Choice
@@ -175,6 +177,14 @@ func WithDBDefault(sqlExpr string) FieldOption {
 	}
 }
 
+// WithDBDefaultExpr configures a backend-compiled Expression as the column's DEFAULT.
+func WithDBDefaultExpr(expr Expression) FieldOption {
+	return func(f *BaseField) {
+		f.DBDefaultExpr = expr
+		f.HasDBDefaultVal = expr != nil
+	}
+}
+
 func WithCollation(collation string) FieldOption {
 	return func(f *BaseField) { f.DBCollation = collation }
 }
@@ -270,8 +280,24 @@ func (f *BaseField) GetDefault() any {
 	return f.Default
 }
 
-func (f *BaseField) HasDBDefault() bool   { return f.HasDBDefaultVal }
+func (f *BaseField) HasDBDefault() bool   { return f.HasDBDefaultVal || f.DBDefaultExpr != nil }
 func (f *BaseField) DBDefaultSQL() string { return f.DBDefault }
+
+// DBDefaultSQLForBackend returns the compiled DB default SQL for b.
+func (f *BaseField) DBDefaultSQLForBackend(b backend.Backend) (string, error) {
+	if f.DBDefaultExpr != nil {
+		compiled, err := compileDDLExpr(b, f.Meta, f.DBDefaultExpr)
+		if err != nil {
+			return "", err
+		}
+		compiled = strings.TrimSpace(compiled)
+		if compiled == "" {
+			return "", nil
+		}
+		return "(" + compiled + ")", nil
+	}
+	return f.DBDefault, nil
+}
 
 func (f *BaseField) GetPKValueOnSave(model Model) any {
 	if f.HasDefault() {
@@ -298,8 +324,12 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 		Collation:     f.DBCollation,
 		Comment:       f.DBComment,
 	}
-	if f.HasDBDefaultVal {
-		spec.DBDefaultSQL = f.DBDefault
+	if f.HasDBDefaultVal || f.DBDefaultExpr != nil {
+		if sqlStr, err := f.DBDefaultSQLForBackend(b); err == nil {
+			spec.DBDefaultSQL = sqlStr
+		} else {
+			spec.DBDefaultSQL = f.DBDefault
+		}
 	} else if f.HasDefault() {
 		defVal := f.GetDefault()
 		if b != nil {

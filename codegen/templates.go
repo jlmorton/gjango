@@ -123,6 +123,9 @@ func New{{ .StructName }}() *{{ .StructName }} {
 		_ = m.SetFieldValue({{ printf "%q" .Attname }}, fn())
 	}
 {{- end }}
+{{- range .DBDefaultUnsetAttnames }}
+	m.State().MarkFieldUnset({{ printf "%q" . }})
+{{- end }}
 	return m
 }
 
@@ -175,6 +178,9 @@ func (m *{{ .StructName }}) GetFieldValue(attname string) (any, error) {
 
 // SetFieldValue assigns val to the field identified by attname without reflection.
 func (m *{{ .StructName }}) SetFieldValue(attname string, val any) error {
+	if m.State().UnsetFields != nil {
+		m.State().ClearFieldUnset(attname)
+	}
 	switch attname {
 {{- range .StructFields }}
 	case {{ range $i, $c := .SwitchCases }}{{ if $i }}, {{ end }}{{ printf "%q" $c }}{{ end }}:

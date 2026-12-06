@@ -273,6 +273,18 @@ func (l *BuiltinLookup) ContainsOverClause() bool  { return l.Lhs != nil && l.Lh
 func (l *BuiltinLookup) ContainsColumnReferences() bool {
 	return (l.Lhs != nil && l.Lhs.ContainsColumnReferences()) || (l.RhsIsExpr && l.Rhs.(Expression).ContainsColumnReferences())
 }
+func (l *BuiltinLookup) AllowedDefault() bool {
+	if !IsAllowedDefault(l.Lhs) {
+		return false
+	}
+	if l.RhsIsExpr {
+		if rhsExpr, ok := l.Rhs.(Expression); ok {
+			return IsAllowedDefault(rhsExpr)
+		}
+		return false
+	}
+	return true
+}
 func (l *BuiltinLookup) GetSourceExpressions() []Expression {
 	if l.RhsIsExpr {
 		return []Expression{l.Lhs, l.Rhs.(Expression)}

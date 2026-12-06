@@ -630,6 +630,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 	state.DB = using
 	state.Adding = false
 	state.ClearPendingExprs()
+	state.ClearUnsetFields()
 
 	if !originMeta.AutoCreated && originMeta.AfterSave != nil {
 		if err := originMeta.AfterSave(ctx, model, !updated); err != nil {

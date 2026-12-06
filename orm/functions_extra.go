@@ -105,6 +105,7 @@ func Greatest(exprs ...any) *Func {
 // Collate returns a SQL <expr> COLLATE <collation> expression.
 func Collate(expr any, collation string) *Func {
 	f := NewFunc("COLLATE", expr)
+	f.DisallowedDefault = true
 	if collation == "" || !collationRe.MatchString(collation) {
 		f.Err = dberr.NewFieldError(fmt.Sprintf("Invalid collation name: %q.", collation), nil)
 		return f

@@ -133,6 +133,7 @@ type modelData struct {
 	ConstraintExprs      []string
 	StaticInitFields     []staticInitData
 	CallableInitFields   []callableInitData
+	DBDefaultUnsetAttnames []string
 	CustomFieldClasses   []customFieldClassData
 	HasCustomFieldClasses bool
 	IsCompositePK        bool
@@ -911,6 +912,9 @@ func buildModelData(
 					InitExpr: initExpr,
 				})
 			}
+		}
+		if f.HasDBDefault && !f.HasDefault && !f.DefaultIsCallable {
+			md.DBDefaultUnsetAttnames = append(md.DBDefaultUnsetAttnames, att)
 		}
 
 		// FieldRef handle(s).

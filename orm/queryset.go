@@ -2094,6 +2094,23 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 		}
 		inst.State().MarkFieldUnset(pkf.Attname())
 	}
+	for _, f := range qs.meta.ConcreteFields {
+		if !f.HasDBDefault() || f.HasDefault() {
+			continue
+		}
+		if f.IsPrimaryKey() {
+			if _, hasPK := attrs["pk"]; hasPK {
+				continue
+			}
+		}
+		if _, hasName := attrs[f.Name()]; hasName {
+			continue
+		}
+		if _, hasAtt := attrs[f.Attname()]; hasAtt {
+			continue
+		}
+		inst.State().MarkFieldUnset(f.Attname())
+	}
 	if err := Save(ctx, db, inst, WithForceInsert(), WithUsing(db.Alias())); err != nil {
 		return zero, err
 	}
@@ -2130,6 +2147,9 @@ func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
 			val = fn()
 		}
 		if k == "pk" {
+			if meta.PK != nil {
+				inst.State().ClearFieldUnset(meta.PK.Attname())
+			}
 			if expr, ok := val.(Expression); ok {
 				if meta.PK != nil {
 					inst.State().SetPendingExpr(meta.PK.Attname(), expr)
@@ -2151,6 +2171,7 @@ func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
 			}
 			return err
 		}
+		inst.State().ClearFieldUnset(f.Attname())
 		if f.IsManyToMany() {
 			return dberr.NewFieldError(fmt.Sprintf("Direct assignment to the forward side of a many-to-many set is prohibited. Use %s.Set() instead.", f.Name()), nil)
 		}

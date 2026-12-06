@@ -2256,16 +2256,36 @@ func (c *SQLInsertCompiler) prepareValue(field Field, val any) (any, error) {
 }
 
 func (c *SQLInsertCompiler) preSaveVal(field Field, obj Model) (any, error) {
-	if obj.State().IsFieldUnset(field.Attname()) {
-		return nil, nil
-	}
 	if pending, ok := obj.State().GetPendingExpr(field.Name(), field.Attname()); ok {
 		return pending, nil
 	}
+	var rawVal any
+	var err error
 	if c.InsertQuery.Raw {
-		return obj.GetFieldValue(field.Attname())
+		rawVal, err = obj.GetFieldValue(field.Attname())
+	} else {
+		rawVal, err = field.PreSave(obj, true)
 	}
-	return field.PreSave(obj, true)
+	if err != nil {
+		return nil, err
+	}
+	if obj.State().IsFieldUnset(field.Attname()) {
+		unset := false
+		if rawVal == nil {
+			unset = true
+		} else if empty, isNullWrap := isNullWrapperEmpty(rawVal); isNullWrap {
+			unset = empty
+		} else if isGoZeroValue(rawVal) {
+			unset = true
+		}
+		if unset {
+			if field.HasDBDefault() {
+				return NewDatabaseDefault(field), nil
+			}
+			return nil, nil
+		}
+	}
+	return rawVal, nil
 }
 
 func (c *SQLInsertCompiler) fieldAsSQL(field Field, val any) (string, []any, error) {
