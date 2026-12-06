@@ -385,6 +385,17 @@ func OuterRef(nameOrOuter any) *OuterRefExpr {
 	}
 }
 
+func resolveOuterRefTarget(targetQ *Query, name string, allowJoins bool, reuse map[string]struct{}, summarize bool) (Expression, error) {
+	res, err := targetQ.ResolveRef(name, allowJoins, reuse, summarize)
+	if err != nil {
+		return nil, err
+	}
+	if res != nil && res.ContainsOverClause() {
+		return nil, dberr.NewNotSupportedError(fmt.Sprintf("Referencing outer query window expression is not supported: %s.", name), nil)
+	}
+	return res, nil
+}
+
 func (o *OuterRefExpr) ContainsColumnReferences() bool { return true }
 func (o *OuterRefExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	lvl := o.Level
@@ -396,7 +407,7 @@ func (o *OuterRefExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[st
 		targetQ = targetQ.OuterQuery
 	}
 	if targetQ != nil {
-		return targetQ.ResolveRef(o.Name, allowJoins, reuse, summarize)
+		return resolveOuterRefTarget(targetQ, o.Name, allowJoins, reuse, summarize)
 	}
 	return &ResolvedOuterRef{Name: o.Name, Level: lvl}, nil
 }
@@ -421,12 +432,12 @@ func (r *ResolvedOuterRef) ResolveExpression(q *Query, allowJoins bool, reuse ma
 			targetQ = targetQ.OuterQuery
 		}
 		if targetQ != nil {
-			return targetQ.ResolveRef(r.Name, allowJoins, reuse, summarize)
+			return resolveOuterRefTarget(targetQ, r.Name, allowJoins, reuse, summarize)
 		}
 		return r.Clone(), nil
 	}
 	if q != nil && q.OuterQuery != nil {
-		return q.OuterQuery.ResolveRef(r.Name, allowJoins, reuse, summarize)
+		return resolveOuterRefTarget(q.OuterQuery, r.Name, allowJoins, reuse, summarize)
 	}
 	if q != nil {
 		return q.ResolveRef(r.Name, allowJoins, reuse, summarize)

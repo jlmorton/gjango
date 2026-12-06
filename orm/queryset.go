@@ -2876,10 +2876,25 @@ func newValuesQuerySet(base *QuerySet[Model], fields ...string) *ValuesQuerySet 
 	if v.base.err != nil {
 		return v
 	}
+	v.maskAnnotationsForValues(fields)
 	if err := v.applyFields(); err != nil {
 		v.base.err = err
 	}
 	return v
+}
+
+func (v *ValuesQuerySet) maskAnnotationsForValues(fields []string) {
+	if len(fields) == 0 || v.base == nil || v.base.query == nil {
+		return
+	}
+	q := v.base.query
+	mask := make(map[string]bool)
+	for _, f := range fields {
+		if _, ok := q.Annotations[f]; ok {
+			mask[f] = true
+		}
+	}
+	q.AnnotationMask = mask
 }
 
 func (v *ValuesQuerySet) applyFields() error {
@@ -3017,6 +3032,7 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 	}
 	cp.fields = append([]string(nil), fields...)
 	if cp.base.err == nil {
+		cp.maskAnnotationsForValues(fields)
 		if err := cp.applyFields(); err != nil {
 			cp.base.err = err
 		}

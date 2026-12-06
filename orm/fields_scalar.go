@@ -1243,7 +1243,14 @@ func (f *JSONField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSp
 }
 func (f *JSONField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
 func (f *JSONField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *JSONField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *JSONField) GetTransform(name string) (TransformConstructor, bool) {
+	if tc, ok := f.defaultTransform(name); ok {
+		return tc, true
+	}
+	return func(lhs Expression) *Transform {
+		return KeyTransform(name, lhs)
+	}, true
+}
 func (f *JSONField) Clone() Field                                      { cp := *f; return &cp }
 
 // GenericIPAddressField represents Django's GenericIPAddressField.

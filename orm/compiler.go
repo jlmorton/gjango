@@ -1415,18 +1415,21 @@ func NewSQLInsertCompiler(iq *InsertQuery, b backend.Backend) *SQLInsertCompiler
 
 func (c *SQLInsertCompiler) prepareValue(field Field, val any) (any, error) {
 	if expr, ok := val.(Expression); ok {
+		if expr.ContainsOverClause() {
+			return nil, dberr.NewFieldError(fmt.Sprintf("Window expressions are not allowed in insert (%s)", field.Name()), nil)
+		}
 		res, err := expr.ResolveExpression(c.Query, false, nil, false, true)
 		if err != nil {
 			return nil, err
+		}
+		if res.ContainsOverClause() {
+			return nil, dberr.NewFieldError(fmt.Sprintf("Window expressions are not allowed in insert (%s)", field.Name()), nil)
 		}
 		if res.ContainsColumnReferences() {
 			return nil, dberr.NewFieldError(fmt.Sprintf("Failed to insert expression on %s: F() expressions can only be used to update, not to insert.", field.Name()), nil)
 		}
 		if res.ContainsAggregate() {
 			return nil, dberr.NewFieldError(fmt.Sprintf("Aggregate functions are not allowed in insert (%s)", field.Name()), nil)
-		}
-		if res.ContainsOverClause() {
-			return nil, dberr.NewFieldError(fmt.Sprintf("Window expressions are not allowed in insert (%s)", field.Name()), nil)
 		}
 		return res, nil
 	}

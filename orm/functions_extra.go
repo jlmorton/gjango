@@ -805,3 +805,82 @@ func TruncDay(expr any, opts ...TruncOption) *Func     { return Trunc(expr, "day
 func TruncHour(expr any, opts ...TruncOption) *Func    { return Trunc(expr, "hour", opts...) }
 func TruncMinute(expr any, opts ...TruncOption) *Func  { return Trunc(expr, "minute", opts...) }
 func TruncSecond(expr any, opts ...TruncOption) *Func  { return Trunc(expr, "second", opts...) }
+
+// KeyTransform extracts a JSON key or array index from a JSONField expression.
+func KeyTransform(key string, expr any) *Transform {
+	return newJSONKeyTransform(key, expr, false)
+}
+
+// KeyTextTransform extracts a JSON key or array index as text from a JSONField expression.
+func KeyTextTransform(key string, expr any) *Transform {
+	return newJSONKeyTransform(key, expr, true)
+}
+
+func newJSONKeyTransform(key string, expr any, asText bool) *Transform {
+	outField := Field(NewJSONField(""))
+	if asText {
+		outField = NewTextField("")
+	}
+	tr := &Transform{
+		BaseExpression: BaseExpression{OutputField: outField},
+		LookupName:     "json_key:" + key,
+		Lhs:            argToExpr(expr),
+	}
+	tr.CustomSQL = func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+		if b != nil && !b.Features().SupportsJSONField() {
+			return "", nil, dberr.NewNotSupportedError("JSONFields are not supported on this database backend.", nil)
+		}
+		keys := []string{strings.TrimPrefix(t.LookupName, "json_key:")}
+		cur := t.Lhs
+		for {
+			prev, ok := cur.(*Transform)
+			if !ok || !strings.HasPrefix(prev.LookupName, "json_key:") {
+				break
+			}
+			keys = append([]string{strings.TrimPrefix(prev.LookupName, "json_key:")}, keys...)
+			cur = prev.Lhs
+		}
+		lhsSQL, params, err := compiler.Compile(cur)
+		if err != nil {
+			return "", nil, err
+		}
+		jsonPath := compileJSONPath(keys)
+		if b != nil && b.Vendor() == "postgresql" {
+			op := "->"
+			if asText {
+				op = "->>"
+			}
+			if len(keys) > 1 {
+				op = "#>"
+				if asText {
+					op = "#>>"
+				}
+				ph := compiler.NextPlaceholder()
+				return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, keys), nil
+			}
+			ph := compiler.NextPlaceholder()
+			return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, keys[0]), nil
+		}
+		if b != nil && b.Vendor() == "mysql" && asText {
+			ph := compiler.NextPlaceholder()
+			return fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(%s, %s))", lhsSQL, ph), append(params, jsonPath), nil
+		}
+		ph := compiler.NextPlaceholder()
+		if asText && (b == nil || b.Vendor() == "sqlite") {
+			return fmt.Sprintf("CAST(JSON_EXTRACT(%s, %s) AS TEXT)", lhsSQL, ph), append(params, jsonPath), nil
+		}
+		return fmt.Sprintf("JSON_EXTRACT(%s, %s)", lhsSQL, ph), append(params, jsonPath), nil
+	}
+	return tr
+}
+
+func compileJSONPath(keys []string) string {
+	var sb strings.Builder
+	sb.WriteByte('$')
+	for _, k := range keys {
+		sb.WriteString(`."`)
+		sb.WriteString(strings.ReplaceAll(k, `"`, `\"`))
+		sb.WriteByte('"')
+	}
+	return sb.String()
+}
