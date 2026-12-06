@@ -1,0 +1,372 @@
+package postgresql
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// Compile-time interface satisfaction check.
+var _ backend.Introspection = (*PostgresIntrospection)(nil)
+
+// PostgresIntrospection implements backend.Introspection for PostgreSQL via pg_catalog.
+type PostgresIntrospection struct {
+	exec backend.Executor
+}
+
+// NewIntrospection returns a PostgresIntrospection bound to exec.
+func NewIntrospection(exec backend.Executor) *PostgresIntrospection {
+	return &PostgresIntrospection{exec: exec}
+}
+
+// oidToFieldType maps PostgreSQL built-in type OIDs to Django internal field types,
+// matching Django 5.2's postgresql/introspection.py.
+var oidToFieldType = map[uint32]string{
+	16:   "BooleanField",
+	17:   "BinaryField",
+	20:   "BigIntegerField",
+	21:   "SmallIntegerField",
+	23:   "IntegerField",
+	25:   "TextField",
+	114:  "JSONField",
+	700:  "FloatField",
+	701:  "FloatField",
+	869:  "GenericIPAddressField",
+	1042: "CharField",
+	1043: "CharField",
+	1082: "DateField",
+	1083: "TimeField",
+	1114: "DateTimeField",
+	1184: "DateTimeField",
+	1186: "DurationField",
+	1266: "TimeField",
+	1700: "DecimalField",
+	2950: "UUIDField",
+	3802: "JSONField",
+}
+
+var typeNameToFieldType = map[string]string{
+	"bool":        "BooleanField",
+	"bytea":       "BinaryField",
+	"int8":        "BigIntegerField",
+	"int2":        "SmallIntegerField",
+	"int4":        "IntegerField",
+	"text":        "TextField",
+	"json":        "JSONField",
+	"jsonb":       "JSONField",
+	"float4":      "FloatField",
+	"float8":      "FloatField",
+	"inet":        "GenericIPAddressField",
+	"bpchar":      "CharField",
+	"varchar":     "CharField",
+	"date":        "DateField",
+	"time":        "TimeField",
+	"timestamp":   "DateTimeField",
+	"timestamptz": "DateTimeField",
+	"interval":    "DurationField",
+	"timetz":      "TimeField",
+	"numeric":     "DecimalField",
+	"uuid":        "UUIDField",
+}
+
+func mapPostgresFieldType(typeOID uint32, typeName string, isIdentity bool, dflt string) string {
+	fieldType, ok := oidToFieldType[typeOID]
+	if !ok {
+		fieldType, ok = typeNameToFieldType[strings.ToLower(typeName)]
+		if !ok {
+			fieldType = "TextField"
+		}
+	}
+	if isIdentity || strings.Contains(dflt, "nextval(") {
+		switch fieldType {
+		case "IntegerField":
+			return "AutoField"
+		case "BigIntegerField":
+			return "BigAutoField"
+		case "SmallIntegerField":
+			return "SmallAutoField"
+		}
+	}
+	return fieldType
+}
+
+// TableNames returns visible user tables (and views if includeViews is true) sorted alphabetically.
+func (i *PostgresIntrospection) TableNames(ctx context.Context, includeViews bool) ([]string, error) {
+	relKinds := "('f', 'p', 'r')"
+	if includeViews {
+		relKinds = "('f', 'm', 'p', 'r', 'v')"
+	}
+	query := fmt.Sprintf(`
+		SELECT c.relname
+		FROM pg_catalog.pg_class c
+		LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN %s
+			AND n.nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema')
+			AND pg_catalog.pg_table_is_visible(c.oid)
+		ORDER BY c.relname
+	`, relKinds)
+
+	rows, err := i.exec.QueryContext(ctx, query)
+	if err != nil {
+		return nil, translatePostgresError(err)
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, translatePostgresError(err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translatePostgresError(err)
+	}
+	return names, nil
+}
+
+// TableDescription returns ColumnInfo descriptors for each column in tableName.
+func (i *PostgresIntrospection) TableDescription(ctx context.Context, tableName string) ([]backend.ColumnInfo, error) {
+	const query = `
+		SELECT
+			a.attname AS column_name,
+			pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type,
+			t.oid AS type_oid,
+			t.typname AS type_name,
+			a.atttypmod AS type_mod,
+			a.attlen AS internal_size,
+			NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS is_nullable,
+			pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS column_default,
+			CASE WHEN co.collname = 'default' OR co.collname IS NULL THEN '' ELSE co.collname END AS collation,
+			a.attidentity != '' AS is_identity
+		FROM pg_catalog.pg_attribute a
+		LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+		LEFT JOIN pg_catalog.pg_collation co ON a.attcollation = co.oid
+		JOIN pg_catalog.pg_type t ON a.atttypid = t.oid
+		JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+		JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+		WHERE c.relkind IN ('f', 'm', 'p', 'r', 'v')
+			AND c.relname = $1
+			AND n.nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema')
+			AND pg_catalog.pg_table_is_visible(c.oid)
+			AND a.attnum > 0
+			AND NOT a.attisdropped
+		ORDER BY a.attnum
+	`
+
+	rows, err := i.exec.QueryContext(ctx, query, tableName)
+	if err != nil {
+		return nil, translatePostgresError(err)
+	}
+	defer rows.Close()
+
+	var cols []backend.ColumnInfo
+	for rows.Next() {
+		var (
+			name       string
+			fmtType    string
+			typeOID    uint32
+			typeName   string
+			typeMod    int
+			internalSz int
+			nullable   bool
+			colDefault sql.NullString
+			collation  string
+			isIdentity bool
+		)
+		if err := rows.Scan(&name, &fmtType, &typeOID, &typeName, &typeMod, &internalSz, &nullable, &colDefault, &collation, &isIdentity); err != nil {
+			return nil, translatePostgresError(err)
+		}
+
+		var displaySize, precision, scale int
+		outInternal := internalSz
+		if outInternal < 0 {
+			outInternal = 0
+		}
+		if typeMod > 4 {
+			switch typeOID {
+			case 1042, 1043: // bpchar, varchar
+				displaySize = typeMod - 4
+				outInternal = typeMod - 4
+			case 1700: // numeric
+				mod := typeMod - 4
+				precision = (mod >> 16) & 0xffff
+				scale = mod & 0xffff
+			}
+		}
+
+		dflt := types.None[string]()
+		if colDefault.Valid {
+			dflt = types.Some(colDefault.String)
+		}
+
+		cols = append(cols, backend.ColumnInfo{
+			Name:         name,
+			TypeName:     fmtType,
+			FieldType:    mapPostgresFieldType(typeOID, typeName, isIdentity, colDefault.String),
+			DisplaySize:  displaySize,
+			InternalSize: outInternal,
+			Precision:    precision,
+			Scale:        scale,
+			Nullable:     nullable,
+			Default:      dflt,
+			Collation:    collation,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translatePostgresError(err)
+	}
+	if len(cols) == 0 {
+		return nil, dberr.NewDatabaseError(fmt.Sprintf("table %q does not exist", tableName), nil)
+	}
+	return cols, nil
+}
+
+// Constraints returns constraints and standalone indexes on tableName keyed by name.
+func (i *PostgresIntrospection) Constraints(ctx context.Context, tableName string) (map[string]backend.ConstraintInfo, error) {
+	const conQuery = `
+		SELECT
+			c.conname,
+			c.contype::text,
+			COALESCE(a.attname, ''),
+			COALESCE(fkc.relname, ''),
+			COALESCE(fka.attname, '')
+		FROM pg_catalog.pg_constraint c
+		JOIN pg_catalog.pg_class cl ON c.conrelid = cl.oid
+		LEFT JOIN LATERAL unnest(c.conkey) WITH ORDINALITY cols(colid, arridx) ON true
+		LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = cols.colid
+		LEFT JOIN pg_catalog.pg_class fkc ON c.confrelid = fkc.oid
+		LEFT JOIN pg_catalog.pg_attribute fka ON fka.attrelid = c.confrelid AND fka.attnum = c.confkey[1]
+		WHERE cl.relname = $1
+			AND pg_catalog.pg_table_is_visible(cl.oid)
+		ORDER BY c.conname, cols.arridx
+	`
+
+	rows, err := i.exec.QueryContext(ctx, conQuery, tableName)
+	if err != nil {
+		return nil, translatePostgresError(err)
+	}
+	defer rows.Close()
+
+	constraints := make(map[string]backend.ConstraintInfo)
+	for rows.Next() {
+		var name, kind, colName, fkTable, fkCol string
+		if err := rows.Scan(&name, &kind, &colName, &fkTable, &fkCol); err != nil {
+			return nil, translatePostgresError(err)
+		}
+		ci, exists := constraints[name]
+		if !exists {
+			ci = backend.ConstraintInfo{
+				Name:       name,
+				PrimaryKey: kind == "p",
+				Unique:     kind == "p" || kind == "u",
+				Check:      kind == "c",
+			}
+			if kind == "f" && fkTable != "" {
+				ci.ForeignKey = &backend.ForeignKeyTarget{
+					Table:  fkTable,
+					Column: fkCol,
+				}
+			}
+		}
+		if colName != "" {
+			ci.Columns = append(ci.Columns, colName)
+		}
+		constraints[name] = ci
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translatePostgresError(err)
+	}
+
+	indexes, err := i.Indexes(ctx, tableName)
+	if err != nil {
+		return nil, err
+	}
+	for idxName, idxInfo := range indexes {
+		if _, exists := constraints[idxName]; exists {
+			continue
+		}
+		constraints[idxName] = backend.ConstraintInfo{
+			Name:       idxName,
+			Columns:    idxInfo.Columns,
+			PrimaryKey: idxInfo.PrimaryKey,
+			Unique:     idxInfo.Unique,
+			Index:      true,
+			Orders:     idxInfo.Orders,
+			Type:       idxInfo.Type,
+		}
+	}
+
+	return constraints, nil
+}
+
+// Indexes returns all indexes on tableName keyed by index name.
+func (i *PostgresIntrospection) Indexes(ctx context.Context, tableName string) (map[string]backend.IndexInfo, error) {
+	const idxQuery = `
+		SELECT
+			c2.relname AS indexname,
+			i.indisunique,
+			i.indisprimary,
+			am.amname,
+			COALESCE(attr.attname, ''),
+			CASE WHEN am.amname = 'btree' THEN
+				CASE (COALESCE(koi.option, 0) & 1) WHEN 1 THEN 'DESC' ELSE 'ASC' END
+			ELSE '' END AS ordering
+		FROM pg_catalog.pg_index i
+		JOIN pg_catalog.pg_class c ON i.indrelid = c.oid
+		JOIN pg_catalog.pg_class c2 ON i.indexrelid = c2.oid
+		JOIN pg_catalog.pg_am am ON c2.relam = am.oid
+		LEFT JOIN LATERAL unnest(i.indkey, i.indoption) WITH ORDINALITY koi(key, option, arridx) ON true
+		LEFT JOIN pg_catalog.pg_attribute attr ON attr.attrelid = c.oid AND attr.attnum = koi.key AND koi.key > 0
+		WHERE c.relname = $1
+			AND pg_catalog.pg_table_is_visible(c.oid)
+		ORDER BY c2.relname, koi.arridx
+	`
+
+	rows, err := i.exec.QueryContext(ctx, idxQuery, tableName)
+	if err != nil {
+		return nil, translatePostgresError(err)
+	}
+	defer rows.Close()
+
+	result := make(map[string]backend.IndexInfo)
+	for rows.Next() {
+		var (
+			idxName   string
+			unique    bool
+			primary   bool
+			amName    string
+			colName   string
+			ordering  string
+		)
+		if err := rows.Scan(&idxName, &unique, &primary, &amName, &colName, &ordering); err != nil {
+			return nil, translatePostgresError(err)
+		}
+		info, exists := result[idxName]
+		if !exists {
+			info = backend.IndexInfo{
+				Name:       idxName,
+				Unique:     unique,
+				PrimaryKey: primary,
+				Type:       amName,
+			}
+		}
+		if colName != "" {
+			info.Columns = append(info.Columns, colName)
+			if ordering != "" {
+				info.Orders = append(info.Orders, ordering)
+			}
+		}
+		result[idxName] = info
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translatePostgresError(err)
+	}
+	return result, nil
+}
