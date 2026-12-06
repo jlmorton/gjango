@@ -1088,3 +1088,195 @@ func evaluatePredicateOnInstance(
 	}
 	return one == 1, nil
 }
+
+// ValidateUnique validates unique fields and UniqueTogether tuples on instance's ModelMeta
+// and all of its concrete ancestors, matching Django's Model.validate_unique().
+func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ...string) error {
+	if instance == nil || instance.ModelMeta() == nil {
+		return nil
+	}
+	if db == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	exclSet := make(map[string]struct{}, len(exclude))
+	for _, e := range exclude {
+		exclSet[e] = struct{}{}
+	}
+	meta := instance.ModelMeta()
+	modelsToCheck := append([]*ModelMeta{meta}, meta.GetParentList()...)
+	seenModels := make(map[*ModelMeta]struct{}, len(modelsToCheck))
+
+	for _, m := range modelsToCheck {
+		if m == nil || m.Abstract {
+			continue
+		}
+		if _, seen := seenModels[m]; seen {
+			continue
+		}
+		seenModels[m] = struct{}{}
+
+		// 1. Single-field unique checks.
+		for _, f := range m.LocalConcreteFields {
+			if !f.IsUnique() || f.IsPrimaryKey() {
+				continue
+			}
+			if _, excluded := exclSet[f.Name()]; excluded {
+				continue
+			}
+			val, err := instance.GetFieldValue(f.Attname())
+			if err != nil {
+				continue
+			}
+			if isEmptyValueForUnique(val, db) {
+				continue
+			}
+			qs := NewQuerySet[Model](db, m).Filter(KV{f.Name(): val})
+			if !instance.State().Adding && isModelPKSet(instance, m) {
+				if pkVal, pkErr := instance.GetFieldValue(m.PK.Attname()); pkErr == nil {
+					qs = qs.Exclude(KV{"pk": pkVal})
+				}
+			}
+			exists, err := qs.Exists(ctx)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return dberr.NewValidationError(
+					fmt.Sprintf("%s with this %s already exists.", humanizeModelName(m), humanizeFieldName(f.Name())),
+					"unique",
+					nil,
+				)
+			}
+		}
+
+		// 2. unique_together checks.
+		for _, ut := range m.UniqueTogether {
+			if len(ut) == 0 {
+				continue
+			}
+			filters := make(KV, len(ut))
+			fieldLabels := make([]string, 0, len(ut))
+			skip := false
+			for _, fname := range ut {
+				if _, excluded := exclSet[fname]; excluded {
+					skip = true
+					break
+				}
+				f, err := m.GetField(fname)
+				if err != nil {
+					skip = true
+					break
+				}
+				val, err := instance.GetFieldValue(f.Attname())
+				if err != nil || isEmptyValueForUnique(val, db) {
+					skip = true
+					break
+				}
+				filters[f.Name()] = val
+				fieldLabels = append(fieldLabels, humanizeFieldName(f.Name()))
+			}
+			if skip || len(filters) == 0 {
+				continue
+			}
+			qs := NewQuerySet[Model](db, m).Filter(filters)
+			if !instance.State().Adding && isModelPKSet(instance, m) {
+				if pkVal, pkErr := instance.GetFieldValue(m.PK.Attname()); pkErr == nil {
+					qs = qs.Exclude(KV{"pk": pkVal})
+				}
+			}
+			exists, err := qs.Exists(ctx)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return dberr.NewValidationError(
+					fmt.Sprintf("%s with this %s already exists.", humanizeModelName(m), strings.Join(fieldLabels, " and ")),
+					"unique_together",
+					nil,
+				)
+			}
+		}
+	}
+	return nil
+}
+
+// FullClean performs blank/null field validation followed by ValidateUnique and ValidateConstraints.
+func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...string) error {
+	if instance == nil || instance.ModelMeta() == nil {
+		return nil
+	}
+	exclSet := make(map[string]struct{}, len(exclude))
+	for _, e := range exclude {
+		exclSet[e] = struct{}{}
+	}
+	meta := instance.ModelMeta()
+	for _, f := range meta.ConcreteFields {
+		if _, excluded := exclSet[f.Name()]; excluded {
+			continue
+		}
+		if f.IsBlank() || f.IsNull() || isAutoFieldOrParentLink(f) {
+			continue
+		}
+		val, err := instance.GetFieldValue(f.Attname())
+		if err != nil {
+			continue
+		}
+		if val == nil {
+			return dberr.NewValidationError(fmt.Sprintf("%s: This field cannot be null.", f.Name()), "null", nil)
+		}
+		if empty, isNullWrap := isNullWrapperEmpty(val); isNullWrap && empty {
+			return dberr.NewValidationError(fmt.Sprintf("%s: This field cannot be null.", f.Name()), "null", nil)
+		}
+		if s, ok := val.(string); ok && s == "" {
+			return dberr.NewValidationError(fmt.Sprintf("%s: This field cannot be blank.", f.Name()), "blank", nil)
+		}
+	}
+	if err := ValidateUnique(ctx, db, instance, exclude...); err != nil {
+		return err
+	}
+	return ValidateConstraints(ctx, db, instance, exclude...)
+}
+
+func isEmptyValueForUnique(val any, db *conn.DB) bool {
+	if val == nil {
+		return true
+	}
+	if empty, isNullWrap := isNullWrapperEmpty(val); isNullWrap && empty {
+		return true
+	}
+	if db != nil && db.Features() != nil && db.Features().InterpretsEmptyStringsAsNulls() {
+		if s, ok := val.(string); ok && s == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func humanizeModelName(m *ModelMeta) string {
+	name := m.ObjectName
+	if name == "" {
+		name = m.ModelName
+	}
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if i > 0 && c >= 'A' && c <= 'Z' {
+			b.WriteByte(' ')
+			b.WriteByte(c + ('a' - 'A'))
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func humanizeFieldName(name string) string {
+	s := strings.ReplaceAll(name, "_", " ")
+	if s == "" {
+		return ""
+	}
+	if s[0] >= 'a' && s[0] <= 'z' {
+		return string(s[0]-('a'-'A')) + s[1:]
+	}
+	return s
+}

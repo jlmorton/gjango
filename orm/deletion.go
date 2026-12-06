@@ -1346,6 +1346,8 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 		}
 	}
 
+	populateParentCaches(inst, meta, loadedAtts, dbAlias)
+
 	for _, childKI := range ki.RelatedKlasses {
 		childObj, err := instantiateFromKlassInfo(childKI, sel, row, b, dbAlias, false)
 		if err != nil {
@@ -1453,4 +1455,58 @@ func newModelForMeta(meta *ModelMeta) Model {
 		return meta.New()
 	}
 	return NewDynamicModel(meta)
+}
+
+func populateParentCaches(inst Model, meta *ModelMeta, loadedAtts map[string]struct{}, dbAlias string) {
+	if inst == nil || meta == nil || len(meta.Parents) == 0 {
+		return
+	}
+	instState := inst.State()
+	for parent, link := range meta.Parents {
+		if parent == nil || link == nil {
+			continue
+		}
+		if _, cached := instState.GetCachedField(link.Name()); cached {
+			continue
+		}
+		if _, linkLoaded := loadedAtts[link.Attname()]; !linkLoaded {
+			continue
+		}
+		linkVal, err := inst.GetFieldValue(link.Attname())
+		if err != nil {
+			continue
+		}
+		if _, isNil, _ := unwrapValue(linkVal); isNil {
+			continue
+		}
+		allLocalLoaded := true
+		for _, f := range parent.LocalConcreteFields {
+			if _, loaded := loadedAtts[f.Attname()]; !loaded {
+				allLocalLoaded = false
+				break
+			}
+		}
+		if !allLocalLoaded {
+			continue
+		}
+		parentObj := newModelForMeta(parent)
+		parentState := parentObj.State()
+		parentState.Adding = false
+		parentState.DB = dbAlias
+		for _, f := range parent.ConcreteFields {
+			if _, loaded := loadedAtts[f.Attname()]; loaded {
+				if val, err := inst.GetFieldValue(f.Attname()); err == nil {
+					_ = parentObj.SetFieldValue(f.Attname(), val)
+				}
+			} else {
+				parentState.MarkDeferred(f.Attname())
+			}
+		}
+		instState.SetCachedField(link.Name(), parentObj)
+		instState.SetCachedFKVal(link.Name(), linkVal)
+		if link.RemoteRel != nil && !link.RemoteRel.IsHidden() {
+			parentState.SetCachedField(link.RemoteRel.AccessorName(), inst)
+		}
+		populateParentCaches(parentObj, parent, loadedAtts, dbAlias)
+	}
 }

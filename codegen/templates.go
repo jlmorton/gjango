@@ -188,6 +188,13 @@ func (m *{{ .StructName }}) SetFieldValue(attname string, val any) error {
 				if relErr != nil {
 					return relErr
 				}
+				if unwrapped, isNil, uerr := orm.UnwrapValue(relVal); uerr == nil {
+					if isNil {
+						relVal = nil
+					} else {
+						relVal = unwrapped
+					}
+				}
 				val = relVal
 				{{- else }}
 				val = mod.PK()
@@ -285,6 +292,14 @@ func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .TargetType }}) {
 		var zero {{ .IDBaseGoType }}
 		m.{{ .IDFieldGoName }} = zero
 		{{- end }}
+		{{- range .SyncedPKFields }}
+		{{- if .IsNull }}
+		m.{{ .GoName }} = types.None[{{ .BaseGoType }}]()
+		{{- else }}
+		var zero{{ .GoName }} {{ .BaseGoType }}
+		m.{{ .GoName }} = zero{{ .GoName }}
+		{{- end }}
+		{{- end }}
 		m.State().SetCachedField({{ printf "%q" .FieldName }}, nil)
 		m.State().DeleteCachedFKVal({{ printf "%q" .FieldName }})
 		return
@@ -301,6 +316,10 @@ func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .TargetType }}) {
 		{{- else }}
 	m.{{ .IDFieldGoName }} = obj.{{ .TargetFieldGoName }}
 		{{- end }}
+	{{- end }}
+	{{- $idField := .IDFieldGoName }}
+	{{- range .SyncedPKFields }}
+	m.{{ .GoName }} = m.{{ $idField }}
 	{{- end }}
 	m.State().SetCachedField({{ printf "%q" .FieldName }}, obj)
 	m.State().SetCachedFKVal({{ printf "%q" .FieldName }}, m.{{ .IDFieldGoName }})
@@ -331,6 +350,20 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 	{{- else }}
 	idVal := m.{{ .IDFieldGoName }}
 	{{- end }}
+	if cached, ok := orm.GetCachedAncestorField(m, {{ printf "%q" .FieldName }}, {{ printf "%q" .Attname }}); ok {
+		if cached == nil {
+			m.State().SetCachedField({{ printf "%q" .FieldName }}, nil)
+			return nil, nil
+		}
+		if typed, ok := cached.(*{{ .TargetType }}); ok {
+			m.State().SetCachedField({{ printf "%q" .FieldName }}, typed)
+			m.State().SetCachedFKVal({{ printf "%q" .FieldName }}, m.{{ .IDFieldGoName }})
+			{{- if and .IsO2O .ReverseAccessor }}
+			typed.State().SetCachedField({{ printf "%q" .ReverseAccessor }}, m)
+			{{- end }}
+			return typed, nil
+		}
+	}
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}

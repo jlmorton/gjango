@@ -74,6 +74,7 @@ type Query struct {
 	OuterQuery         *Query
 	BaseTable          string
 	UsingAlias         string
+	FilterIsSticky     bool
 }
 
 // NewQuery creates a new Query rooted at model meta.
@@ -201,6 +202,20 @@ func (q *Query) Clone() *Query {
 		cp.CombinedQueries[i] = cq.Clone()
 	}
 	return &cp
+}
+
+// Chain returns a cloned Query ready for a chained QuerySet operation, clearing
+// UsedAliases unless FilterIsSticky is set.
+func (q *Query) Chain() *Query {
+	if q == nil {
+		return nil
+	}
+	obj := q.Clone()
+	if !obj.FilterIsSticky {
+		obj.UsedAliases = make(map[string]struct{})
+	}
+	obj.FilterIsSticky = false
+	return obj
 }
 
 func cloneSelectRelatedMap(m map[string]any) map[string]any {
@@ -777,16 +792,16 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 		case Field:
 			if rf, ok := v.(RelatedField); ok {
 				if v.ModelMeta() != nil && v.ModelMeta() != curOpts.GetConcreteModel() {
-					stepPath = append(stepPath, curOpts.GetPathToParent(v.ModelMeta())...)
+					stepPath = append(stepPath, curOpts.GetConcreteModel().GetPathToParent(v.ModelMeta())...)
 				}
 				stepPath = append(stepPath, rf.GetPathInfo(nil)...)
 				finalField = v
 				targets = rf.ForeignRelatedFields()
 			} else {
 				// Scalar concrete field
-				if v.ModelMeta() != nil && v.ModelMeta() != curOpts {
+				if v.ModelMeta() != nil && v.ModelMeta() != curOpts.GetConcreteModel() {
 					// Inherited field on ancestor model: traverse ancestor path.
-					parentPath := curOpts.GetPathToParent(v.ModelMeta())
+					parentPath := curOpts.GetConcreteModel().GetPathToParent(v.ModelMeta())
 					path = append(path, parentPath...)
 				}
 				finalField = v
@@ -801,8 +816,8 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 				return path, finalField, targets, rest, nil
 			}
 		case ReverseRelation:
-			if v.Model() != nil && v.Model() != curOpts.GetConcreteModel() {
-				stepPath = append(stepPath, curOpts.GetPathToParent(v.Model())...)
+			if v.Model() != nil && v.Model().GetConcreteModel() != nil && v.Model().GetConcreteModel() != curOpts.GetConcreteModel() {
+				stepPath = append(stepPath, curOpts.GetConcreteModel().GetPathToParent(v.Model().GetConcreteModel())...)
 			}
 			stepPath = append(stepPath, v.GetPathInfo(nil)...)
 			finalField = v.Field()
@@ -1413,15 +1428,17 @@ func (q *Query) AddQWithReuse(qObj *QNode, reuseAll bool) error {
 			existingInner[alias] = struct{}{}
 		}
 	}
-	canReuse := make(map[string]struct{}, len(q.UsedAliases)+len(q.AliasMap))
+	if q.UsedAliases == nil {
+		q.UsedAliases = make(map[string]struct{})
+	}
+	var canReuse map[string]struct{}
 	if reuseAll {
+		canReuse = make(map[string]struct{}, len(q.UsedAliases)+len(q.AliasMap))
 		for a := range q.AliasMap {
 			canReuse[a] = struct{}{}
 		}
 	} else {
-		for a := range q.UsedAliases {
-			canReuse[a] = struct{}{}
-		}
+		canReuse = q.UsedAliases
 	}
 	clause, _, err := q.buildFilterQ(qObj, false, false, canReuse, true, true, true, false, true)
 	if err != nil {

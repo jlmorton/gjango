@@ -183,8 +183,15 @@ type customFieldClassData struct {
 	FieldClass string
 }
 
+type parentLinkSyncField struct {
+	GoName     string
+	BaseGoType string
+	IsNull     bool
+}
+
 type fkHelperData struct {
 	FieldName         string
+	Attname           string
 	CachedMethod      string
 	SetMethod         string
 	GetMethod         string
@@ -198,6 +205,7 @@ type fkHelperData struct {
 	ToFieldName       string
 	IsO2O             bool
 	ReverseAccessor   string
+	SyncedPKFields    []parentLinkSyncField
 }
 
 type m2mHelperData struct {
@@ -1090,8 +1098,56 @@ func buildForwardRelHelpers(
 			}
 		}
 
+		var syncedPKFields []parentLinkSyncField
+		if f.Relation.ParentLink {
+			seenSync := map[string]bool{idSF.GoName: true}
+			curRM := targetRM
+			curSF := targetSF
+			for curRM != nil && curSF != nil {
+				if childSF, ok := rm.StructFieldsByAtt[curSF.Attname]; ok && !seenSync[childSF.GoName] && childSF.BaseGoType == idSF.BaseGoType && childSF.IsNull == idSF.IsNull {
+					seenSync[childSF.GoName] = true
+					syncedPKFields = append(syncedPKFields, parentLinkSyncField{
+						GoName:     childSF.GoName,
+						BaseGoType: childSF.BaseGoType,
+						IsNull:     childSF.IsNull,
+					})
+				}
+				var curIRField *ir.FieldIR
+				for j := range curRM.IR.Fields {
+					if curRM.IR.Fields[j].Name == curSF.IRName || curRM.IR.Fields[j].Attname == curSF.Attname {
+						curIRField = &curRM.IR.Fields[j]
+						break
+					}
+				}
+				if curIRField == nil || curIRField.Relation == nil || !curIRField.Relation.ParentLink {
+					break
+				}
+				nextKey := strings.ToLower(curIRField.Relation.TargetApp + "." + curIRField.Relation.TargetModel)
+				nextRM, ok := allByLabel[nextKey]
+				if !ok || nextRM == curRM {
+					break
+				}
+				nextToField := ""
+				if len(curIRField.Relation.ToFields) > 0 && curIRField.Relation.ToFields[0] != "" {
+					nextToField = curIRField.Relation.ToFields[0]
+				} else if nextRM.IR.PKField != "" {
+					nextToField = nextRM.IR.PKField
+				}
+				nextSF := nextRM.StructFieldsByName[nextToField]
+				if nextSF == nil {
+					nextSF = nextRM.StructFieldsByAtt[nextToField]
+				}
+				if nextSF == nil {
+					nextSF = nextRM.Data.PKGoField
+				}
+				curRM = nextRM
+				curSF = nextSF
+			}
+		}
+
 		md.FKHelpers = append(md.FKHelpers, fkHelperData{
 			FieldName:         f.Name,
+			Attname:           att,
 			CachedMethod:      cachedMethod,
 			SetMethod:         setMethod,
 			GetMethod:         getMethod,
@@ -1105,6 +1161,7 @@ func buildForwardRelHelpers(
 			ToFieldName:       lookupKey,
 			IsO2O:             isO2O,
 			ReverseAccessor:   revAccessor,
+			SyncedPKFields:    syncedPKFields,
 		})
 	}
 }

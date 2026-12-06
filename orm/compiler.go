@@ -284,8 +284,9 @@ func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, prefix strin
 
 		// If field belongs to an ancestor model in MTI, join parent table if needed.
 		colAlias := localAlias
-		if f.ModelMeta() != nil && f.ModelMeta() != meta.GetConcreteModel() {
-			path := meta.GetPathToParent(f.ModelMeta())
+		concreteMeta := meta.GetConcreteModel()
+		if f.ModelMeta() != nil && f.ModelMeta() != concreteMeta {
+			path := concreteMeta.GetPathToParent(f.ModelMeta())
 			curAlias := localAlias
 			for _, step := range path {
 				join := &Join{
@@ -447,10 +448,59 @@ func (c *SQLCompiler) appendSelectRelated(
 	}
 
 	if restricted {
-		for _, rel := range meta.RelatedObjects {
-			if !rel.IsOneToOne() || rel.IsMultiple() || rel.IsHidden() {
-				continue
+		var o2oRels []ReverseRelation
+		seenO2O := make(map[string]struct{})
+		collectO2O := func(m *ModelMeta, skipParentLinks bool) {
+			if m == nil {
+				return
 			}
+			for _, rel := range m.RelatedObjects {
+				if !rel.IsOneToOne() || rel.IsMultiple() || rel.IsHidden() {
+					continue
+				}
+				if skipParentLinks {
+					if fk, ok := asFK(rel.Field()); ok && fk.ParentLink {
+						continue
+					}
+				}
+				relQueryName := rel.QueryName()
+				if relQueryName == "" {
+					relQueryName = rel.AccessorName()
+				}
+				if relQueryName == "" {
+					continue
+				}
+				if _, dup := seenO2O[relQueryName]; dup {
+					continue
+				}
+				seenO2O[relQueryName] = struct{}{}
+				o2oRels = append(o2oRels, rel)
+			}
+		}
+		collectO2O(meta, false)
+		concreteMeta := meta.GetConcreteModel()
+		if concreteMeta != nil && concreteMeta != meta {
+			collectO2O(concreteMeta, false)
+		}
+		if concreteMeta != nil {
+			for _, p := range concreteMeta.GetParentList() {
+				if p != nil && !p.Abstract {
+					collectO2O(p, true)
+				}
+			}
+		}
+		sort.Slice(o2oRels, func(i, j int) bool {
+			qi := o2oRels[i].QueryName()
+			if qi == "" {
+				qi = o2oRels[i].AccessorName()
+			}
+			qj := o2oRels[j].QueryName()
+			if qj == "" {
+				qj = o2oRels[j].AccessorName()
+			}
+			return qi < qj
+		})
+		for _, rel := range o2oRels {
 			relQueryName := rel.QueryName()
 			if relQueryName == "" {
 				relQueryName = rel.AccessorName()

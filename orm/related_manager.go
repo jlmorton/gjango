@@ -460,6 +460,16 @@ func NewM2MManager(db *conn.DB, instance Model, name string) (*ManyRelatedManage
 			return NewReverseManyRelatedManager(db, instance, r)
 		}
 	}
+	for _, p := range meta.GetParentList() {
+		if p == nil {
+			continue
+		}
+		for _, r := range p.ReverseManyToMany {
+			if r.AccessorName() == name || r.QueryName() == name {
+				return NewReverseManyRelatedManager(db, instance, r)
+			}
+		}
+	}
 	return nil, dberr.NewFieldDoesNotExistError(meta.ObjectName, name, "", nil)
 }
 
@@ -570,7 +580,7 @@ func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 		qs.prefetchDone = true
 		return qs
 	}
-	return qs.Filter(m.coreFilters)
+	return qs.nextIsSticky().Filter(m.coreFilters)
 }
 
 func (m *ManyRelatedManager) All() *QuerySet[Model]                  { return m.GetQuerySet() }
@@ -723,6 +733,27 @@ func (m *ManyRelatedManager) extractTargetIDs(targetField *ForeignKey, objs []an
 	return ids, nil
 }
 
+func (m *ManyRelatedManager) dbAlias() string {
+	if m.db != nil {
+		return m.db.Alias()
+	}
+	return ""
+}
+
+func (m *ManyRelatedManager) newM2MEvent(ctx context.Context, action string, pkSet []any) M2MChangedEvent {
+	return M2MChangedEvent{
+		Ctx:      ctx,
+		DB:       m.db,
+		Sender:   m.through,
+		Instance: m.instance,
+		Action:   action,
+		Reverse:  m.reverse,
+		Model:    m.targetModel,
+		PKSet:    pkSet,
+		Using:    m.dbAlias(),
+	}
+}
+
 func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *ForeignKey, srcVal any, throughDefaults KV, objs []any) error {
 	targetIDs, err := m.extractTargetIDs(tgtFK, objs)
 	if err != nil {
@@ -734,9 +765,11 @@ func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *Foreign
 
 	resolvedDefaults := resolveCallablesKV(throughDefaults)
 	canIgnore := m.through.AutoCreated && m.db != nil && m.db.Features() != nil && m.db.Features().SupportsIgnoreConflicts() && len(resolvedDefaults) == 0
+	mustSendSignals := hasM2MChangedListeners(m.through) && m.sourceFieldName == srcFK.Name()
+	canFastAdd := canIgnore && !mustSendSignals
 
 	var toInsert []any
-	if canIgnore {
+	if canFastAdd {
 		toInsert = targetIDs
 	} else {
 		existingVals, err := NewQuerySet[Model](m.db, m.through).
@@ -756,31 +789,62 @@ func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *Foreign
 			}
 		}
 	}
-	if len(toInsert) == 0 {
-		return nil
+
+	if mustSendSignals {
+		if err := sendM2MChanged(m.newM2MEvent(ctx, "pre_add", toInsert)); err != nil {
+			return err
+		}
 	}
 
-	rows := make([]Model, 0, len(toInsert))
-	for _, tid := range toInsert {
-		row := newModelForMeta(m.through)
-		if err := applyModelAttrs(row, m.through, resolvedDefaults); err != nil {
+	if len(toInsert) > 0 {
+		if !m.through.AutoCreated {
+			for _, f := range m.through.LocalConcreteFields {
+				if f == srcFK || f == tgtFK || f.IsPrimaryKey() || f.IsAutoCreated() || f.IsNull() || f.HasDefault() || f.HasDBDefault() {
+					continue
+				}
+				if _, ok := GetRegisteredDefault(m.through.Label(), f.Name()); ok {
+					continue
+				}
+				if _, ok := GetRegisteredDefault(m.through.LabelLower(), f.Name()); ok {
+					continue
+				}
+				if _, ok := resolvedDefaults[f.Name()]; ok {
+					continue
+				}
+				if _, ok := resolvedDefaults[f.Attname()]; ok {
+					continue
+				}
+				return dberr.NewIntegrityError(fmt.Sprintf("NOT NULL constraint failed: %s.%s", m.through.DBTable, f.Column()), nil)
+			}
+		}
+		rows := make([]Model, 0, len(toInsert))
+		for _, tid := range toInsert {
+			row := newModelForMeta(m.through)
+			if err := applyModelAttrs(row, m.through, resolvedDefaults); err != nil {
+				return err
+			}
+			if err := row.SetFieldValue(srcFK.Attname(), srcVal); err != nil {
+				return err
+			}
+			if err := row.SetFieldValue(tgtFK.Attname(), tid); err != nil {
+				return err
+			}
+			rows = append(rows, row)
+		}
+
+		var opts []BulkCreateOption
+		if canIgnore {
+			opts = append(opts, WithIgnoreConflicts())
+		}
+		if _, err := NewQuerySet[Model](m.db, m.through).BulkCreate(ctx, rows, opts...); err != nil {
 			return err
 		}
-		if err := row.SetFieldValue(srcFK.Attname(), srcVal); err != nil {
-			return err
-		}
-		if err := row.SetFieldValue(tgtFK.Attname(), tid); err != nil {
-			return err
-		}
-		rows = append(rows, row)
 	}
 
-	var opts []BulkCreateOption
-	if canIgnore {
-		opts = append(opts, WithIgnoreConflicts())
+	if mustSendSignals {
+		return sendM2MChanged(m.newM2MEvent(ctx, "post_add", toInsert))
 	}
-	_, err = NewQuerySet[Model](m.db, m.through).BulkCreate(ctx, rows, opts...)
-	return err
+	return nil
 }
 
 func (m *ManyRelatedManager) buildRemoveFilters(removedIDs []any) *QNode {
@@ -815,17 +879,45 @@ func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	filters := m.buildRemoveFilters(ids)
-	_, _, err = NewQuerySet[Model](m.db, m.through).Filter(filters).Delete(ctx)
-	return err
+	spFalse := false
+	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		mustSendSignals := hasM2MChangedListeners(m.through)
+		if mustSendSignals {
+			if err := sendM2MChanged(m.newM2MEvent(txCtx, "pre_remove", ids)); err != nil {
+				return err
+			}
+		}
+		filters := m.buildRemoveFilters(ids)
+		if _, _, err := NewQuerySet[Model](m.db, m.through).Filter(filters).Delete(txCtx); err != nil {
+			return err
+		}
+		if mustSendSignals {
+			return sendM2MChanged(m.newM2MEvent(txCtx, "post_remove", ids))
+		}
+		return nil
+	})
 }
 
 // Clear removes all M2M links for m.instance.
 func (m *ManyRelatedManager) Clear(ctx context.Context) error {
-	m.removePrefetchedObjects()
-	filters := m.buildRemoveFilters(nil)
-	_, _, err := NewQuerySet[Model](m.db, m.through).Filter(filters).Delete(ctx)
-	return err
+	spFalse := false
+	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		mustSendSignals := hasM2MChangedListeners(m.through)
+		if mustSendSignals {
+			if err := sendM2MChanged(m.newM2MEvent(txCtx, "pre_clear", nil)); err != nil {
+				return err
+			}
+		}
+		m.removePrefetchedObjects()
+		filters := m.buildRemoveFilters(nil)
+		if _, _, err := NewQuerySet[Model](m.db, m.through).Filter(filters).Delete(txCtx); err != nil {
+			return err
+		}
+		if mustSendSignals {
+			return sendM2MChanged(m.newM2MEvent(txCtx, "post_clear", nil))
+		}
+		return nil
+	})
 }
 
 // Set replaces the M2M set for m.instance with objs (supporting WithClear() and WithSetThroughDefaults()).
@@ -837,6 +929,10 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 		}
 	}
 	copied := append([]any(nil), objs...)
+	newIDs, err := m.extractTargetIDs(m.targetField, copied)
+	if err != nil {
+		return err
+	}
 	m.removePrefetchedObjects()
 	spFalse := false
 	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
@@ -861,10 +957,6 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 			oldMap[fmt.Sprintf("%T:%#v", normalizePKForCompare(v), normalizePKForCompare(v))] = v
 		}
 
-		newIDs, err := m.extractTargetIDs(m.targetField, copied)
-		if err != nil {
-			return err
-		}
 		var toAdd []any
 		for _, nid := range newIDs {
 			k := fmt.Sprintf("%T:%#v", normalizePKForCompare(nid), normalizePKForCompare(nid))

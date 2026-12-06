@@ -237,6 +237,7 @@ type QuerySet[T Model] struct {
 	prefetchLookups     []*PrefetchSpec
 	prefetchDone        bool
 	knownRelatedObjects map[Field]map[any]Model
+	stickyFilter        bool
 	forWrite            bool
 	err                 error
 }
@@ -259,16 +260,25 @@ func NewQuerySet[T Model](db *conn.DB, meta *ModelMeta, opts ...QuerySetOption[T
 	return qs
 }
 
+func (qs *QuerySet[T]) nextIsSticky() *QuerySet[T] {
+	qs.stickyFilter = true
+	return qs
+}
+
 func (qs *QuerySet[T]) clone() *QuerySet[T] {
 	if qs == nil {
 		return &QuerySet[T]{}
+	}
+	q := qs.query.Chain()
+	if qs.stickyFilter && q != nil {
+		q.FilterIsSticky = true
 	}
 	cp := &QuerySet[T]{
 		meta:       qs.meta,
 		db:         qs.db,
 		conns:      qs.conns,
 		usingAlias: qs.usingAlias,
-		query:      qs.query.Clone(),
+		query:      q,
 		forWrite:   qs.forWrite,
 		err:        qs.err,
 	}
@@ -1753,7 +1763,7 @@ func assignFieldOrRelatedModel(inst Model, f Field, val any) error {
 			}
 			if fk.TargetMeta != nil {
 				rmMeta := relModel.ModelMeta()
-				if rmMeta == nil || rmMeta.GetConcreteModel() != fk.TargetMeta.GetConcreteModel() {
+				if rmMeta == nil || !rmMeta.IsSubclass(fk.TargetMeta) {
 					return dberr.NewFieldError(fmt.Sprintf("Cannot assign %v: \"%s.%s\" must be a %q instance.", relModel, inst.ModelMeta().ObjectName, fk.Name(), fk.TargetMeta.ObjectName), nil)
 				}
 			}
@@ -1763,7 +1773,15 @@ func assignFieldOrRelatedModel(inst Model, f Field, val any) error {
 			if tf != nil {
 				v, err := relModel.GetFieldValue(tf.Attname())
 				if err == nil {
-					fkID = v
+					if u, isNil, uerr := unwrapValue(v); uerr == nil {
+						if isNil {
+							fkID = nil
+						} else {
+							fkID = u
+						}
+					} else {
+						fkID = v
+					}
 				} else {
 					fkID = relModel.PK()
 				}
