@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -35,7 +36,7 @@ func dbTypeForVendor(internalType string, maxLength, maxDigits, decimalPlaces in
 			return "bytea"
 		case "BooleanField":
 			return "boolean"
-		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "ImageField", "FilePathField":
 			if maxLength > 0 {
 				return fmt.Sprintf("varchar(%d)", maxLength)
 			}
@@ -79,7 +80,7 @@ func dbTypeForVendor(internalType string, maxLength, maxDigits, decimalPlaces in
 			return "longblob"
 		case "BooleanField":
 			return "bool"
-		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "ImageField", "FilePathField":
 			if maxLength > 0 {
 				return fmt.Sprintf("varchar(%d)", maxLength)
 			}
@@ -136,7 +137,7 @@ func dbTypeForVendor(internalType string, maxLength, maxDigits, decimalPlaces in
 		return "BLOB"
 	case "BooleanField":
 		return "bool"
-	case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+	case "CharField", "SlugField", "EmailField", "URLField", "FileField", "ImageField", "FilePathField":
 		if maxLength > 0 {
 			return fmt.Sprintf("varchar(%d)", maxLength)
 		}
@@ -258,12 +259,6 @@ type intField struct {
 
 func (f *intField) InternalType() string { return f.internalType }
 func (f *intField) IsAutoField() bool    { return f.isAuto }
-func (f *intField) IsEditable() bool {
-	if f.isAuto && !f.EditableSet {
-		return false
-	}
-	return f.BaseField.IsEditable()
-}
 func (f *intField) GetPrepValue(val any) (any, error) { return prepInt64(val, f.unsigned) }
 func (f *intField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
 	if prepared {
@@ -310,9 +305,17 @@ func (f *intField) Clone() Field { cp := *f; return &cp }
 // AutoField represents Django's AutoField.
 type AutoField struct{ intField }
 
+func withAutoDefaults() FieldOption {
+	return func(bf *BaseField) {
+		bf.PrimaryKey = true
+		bf.Blank = true
+		bf.Editable = false
+	}
+}
+
 // NewAutoField constructs an AutoField (automatically PrimaryKey: true, Blank: true, Editable: false).
 func NewAutoField(name string, opts ...FieldOption) *AutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{withAutoDefaults()}, opts...)...)
 	return &AutoField{intField{BaseField: bf, internalType: "AutoField", isAuto: true}}
 }
 func (f *AutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
@@ -323,7 +326,7 @@ type BigAutoField struct{ intField }
 
 // NewBigAutoField constructs a BigAutoField.
 func NewBigAutoField(name string, opts ...FieldOption) *BigAutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{withAutoDefaults()}, opts...)...)
 	return &BigAutoField{intField{BaseField: bf, internalType: "BigAutoField", isAuto: true}}
 }
 func (f *BigAutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
@@ -334,7 +337,7 @@ type SmallAutoField struct{ intField }
 
 // NewSmallAutoField constructs a SmallAutoField.
 func NewSmallAutoField(name string, opts ...FieldOption) *SmallAutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{withAutoDefaults()}, opts...)...)
 	return &SmallAutoField{intField{BaseField: bf, internalType: "SmallAutoField", isAuto: true}}
 }
 func (f *SmallAutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
@@ -491,11 +494,100 @@ func (f *URLField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
 func (f *URLField) Clone() Field             { cp := *f; return &cp }
 
 // FileField represents Django's FileField (default MaxLength 100).
-type FileField struct{ stringField }
+type FileField struct {
+	stringField
+	UploadTo string
+}
+
+func WithUploadTo(uploadTo string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["upload_to"] = uploadTo
+	}
+}
+
+func WithWidthField(field string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["width_field"] = field
+	}
+}
+
+func WithHeightField(field string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["height_field"] = field
+	}
+}
+
+func WithFilePath(path string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["path"] = path
+	}
+}
+
+func WithFileMatch(match string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["match"] = match
+	}
+}
+
+func WithRecursive(recursive bool) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["recursive"] = recursive
+	}
+}
+
+func WithAllowFiles(allow bool) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["allow_files"] = allow
+	}
+}
+
+func WithAllowFolders(allow bool) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["allow_folders"] = allow
+	}
+}
+
+func WithProtocol(protocol string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["protocol"] = protocol
+	}
+}
 
 func NewFileField(name string, opts ...FieldOption) *FileField {
 	base := []FieldOption{WithMaxLength(100)}
-	return &FileField{stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "FileField"}}
+	bf := newBaseField(name, append(base, opts...)...)
+	ff := &FileField{stringField: stringField{BaseField: bf, internalType: "FileField"}}
+	if v, ok := bf.Extra["upload_to"].(string); ok {
+		ff.UploadTo = v
+	}
+	return ff
 }
 func (f *FileField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
 func (f *FileField) Clone() Field             { cp := *f; return &cp }
@@ -514,22 +606,105 @@ func (f *FileField) PreSave(model Model, add bool) (any, error) {
 	return v, nil
 }
 
+// ImageField represents Django's ImageField (subclass of FileField).
+type ImageField struct {
+	FileField
+	WidthField  string
+	HeightField string
+}
+
+func NewImageField(name string, opts ...FieldOption) *ImageField {
+	ff := NewFileField(name, opts...)
+	ff.internalType = "ImageField"
+	imf := &ImageField{FileField: *ff}
+	if v, ok := ff.Extra["width_field"].(string); ok {
+		imf.WidthField = v
+	}
+	if v, ok := ff.Extra["height_field"].(string); ok {
+		imf.HeightField = v
+	}
+	return imf
+}
+func (f *ImageField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *ImageField) Clone() Field             { cp := *f; return &cp }
+
+// CommaSeparatedIntegerField represents Django's legacy CommaSeparatedIntegerField.
+type CommaSeparatedIntegerField struct{ stringField }
+
+func NewCommaSeparatedIntegerField(name string, opts ...FieldOption) *CommaSeparatedIntegerField {
+	return &CommaSeparatedIntegerField{stringField: stringField{BaseField: newBaseField(name, opts...), internalType: "CharField"}}
+}
+func (f *CommaSeparatedIntegerField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *CommaSeparatedIntegerField) Clone() Field             { cp := *f; return &cp }
+
+// IPAddressField represents Django's legacy IPAddressField.
+type IPAddressField struct{ BaseField }
+
+func NewIPAddressField(name string, opts ...FieldOption) *IPAddressField {
+	return &IPAddressField{BaseField: newBaseField(name, opts...)}
+}
+func (f *IPAddressField) InternalType() string { return "IPAddressField" }
+func (f *IPAddressField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	return fmt.Sprint(u), nil
+}
+func (f *IPAddressField) GetDBPrepValue(val any, _ backend.Backend, _ bool) (any, error) {
+	return f.GetPrepValue(val)
+}
+func (f *IPAddressField) GetDBPrepSave(val any, _ backend.Backend) (any, error) { return val, nil }
+func (f *IPAddressField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	return fromDBString(val)
+}
+func (f *IPAddressField) PreSave(model Model, add bool) (any, error) {
+	return f.PreSaveValue(model, add)
+}
+func (f *IPAddressField) DBType(b backend.Backend) string {
+	return dbTypeForVendor("GenericIPAddressField", 0, 0, 0, b)
+}
+func (f *IPAddressField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *IPAddressField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *IPAddressField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *IPAddressField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *IPAddressField) Clone() Field                                      { cp := *f; return &cp }
+
 // FilePathField represents Django's FilePathField (default MaxLength 100).
 type FilePathField struct {
 	stringField
-	Path      string
-	Match     string
-	Recursive bool
-	AllowFiles bool
+	Path         string
+	Match        string
+	Recursive    bool
+	AllowFiles   bool
 	AllowFolders bool
 }
 
 func NewFilePathField(name string, opts ...FieldOption) *FilePathField {
 	base := []FieldOption{WithMaxLength(100)}
-	return &FilePathField{
-		stringField: stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "FilePathField"},
+	bf := newBaseField(name, append(base, opts...)...)
+	fp := &FilePathField{
+		stringField: stringField{BaseField: bf, internalType: "FilePathField"},
 		AllowFiles:  true,
 	}
+	if v, ok := bf.Extra["path"].(string); ok {
+		fp.Path = v
+	}
+	if v, ok := bf.Extra["match"].(string); ok {
+		fp.Match = v
+	}
+	if v, ok := bf.Extra["recursive"].(bool); ok {
+		fp.Recursive = v
+	}
+	if v, ok := bf.Extra["allow_files"].(bool); ok {
+		fp.AllowFiles = v
+	}
+	if v, ok := bf.Extra["allow_folders"].(bool); ok {
+		fp.AllowFolders = v
+	}
+	return fp
 }
 func (f *FilePathField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
 func (f *FilePathField) Clone() Field             { cp := *f; return &cp }
@@ -544,6 +719,9 @@ func NewFloatField(name string, opts ...FieldOption) *FloatField {
 }
 func (f *FloatField) InternalType() string { return "FloatField" }
 func (f *FloatField) GetPrepValue(val any) (any, error) {
+	if m, ok := val.(Model); ok {
+		return nil, dberr.NewFieldError(fmt.Sprintf("Tried to update field %s with a model instance, %v. Use a value compatible with FloatField.", FieldStr(f), m), nil)
+	}
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
 		return nil, err
@@ -558,9 +736,21 @@ func (f *FloatField) GetPrepValue(val any) (any, error) {
 	case int64:
 		return float64(v), nil
 	case string:
-		return strconv.ParseFloat(strings.TrimSpace(v), 64)
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Field '%s' expected a number but got %q.", f.FieldName, v), "invalid", nil)
+		}
+		return parsed, nil
+	case []byte:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(string(v)), 64)
+		if err != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Field '%s' expected a number but got %q.", f.FieldName, string(v)), "invalid", nil)
+		}
+		return parsed, nil
+	case Model:
+		return nil, dberr.NewFieldError(fmt.Sprintf("Tried to update field %s with a model instance, %v. Use a value compatible with FloatField.", FieldStr(f), v), nil)
 	default:
-		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to float64", val), "invalid", nil)
+		return nil, dberr.NewFieldError(fmt.Sprintf("Field '%s' expected a number but got %v.", f.FieldName, val), nil)
 	}
 }
 func (f *FloatField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
@@ -612,14 +802,33 @@ func (f *DecimalField) GetPrepValue(val any) (any, error) {
 	case types.Decimal:
 		return v, nil
 	case string:
-		return types.ParseDecimal(strings.TrimSpace(v))
+		trimmed := strings.TrimSpace(v)
+		parsed, perr := types.ParseDecimal(trimmed)
+		if perr != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("“%s” value must be a decimal number.", v), "invalid", nil)
+		}
+		return parsed, nil
 	case []byte:
-		return types.ParseDecimal(strings.TrimSpace(string(v)))
+		trimmed := strings.TrimSpace(string(v))
+		parsed, perr := types.ParseDecimal(trimmed)
+		if perr != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("“%s” value must be a decimal number.", string(v)), "invalid", nil)
+		}
+		return parsed, nil
 	case int:
 		return types.NewDecimalFromInt(int64(v), 0), nil
 	case int64:
 		return types.NewDecimalFromInt(v, 0), nil
 	case float64:
+		if math.IsNaN(v) {
+			return nil, dberr.NewValidationError("“nan” value must be a decimal number.", "invalid", nil)
+		}
+		if math.IsInf(v, 1) {
+			return nil, dberr.NewValidationError("“inf” value must be a decimal number.", "invalid", nil)
+		}
+		if math.IsInf(v, -1) {
+			return nil, dberr.NewValidationError("“-inf” value must be a decimal number.", "invalid", nil)
+		}
 		return types.ParseDecimal(strconv.FormatFloat(v, 'f', -1, 64))
 	default:
 		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to Decimal", val), "invalid", nil)
@@ -657,14 +866,33 @@ func (f *DecimalField) FromDBValue(val any, _ Expression, b backend.Backend) (an
 		return nil, nil
 	}
 	if b != nil && b.Vendor() == "sqlite" {
-		switch fv := val.(type) {
+		var fv float64
+		var isFloat bool
+		switch x := val.(type) {
 		case float64:
-			return types.ParseDecimal(strconv.FormatFloat(fv, 'g', 15, 64))
+			fv, isFloat = x, true
 		case float32:
-			return types.ParseDecimal(strconv.FormatFloat(float64(fv), 'g', 15, 64))
+			fv, isFloat = float64(x), true
+		}
+		if isFloat {
+			dec, err := types.ParseDecimal(strconv.FormatFloat(fv, 'g', 15, 64))
+			if err != nil {
+				return nil, err
+			}
+			if f.DecimalPlaces > 0 {
+				return types.ParseDecimal(dec.StringFixed(int32(f.DecimalPlaces)))
+			}
+			return dec, nil
 		}
 	}
-	return f.GetPrepValue(val)
+	res, err := f.GetPrepValue(val)
+	if err != nil {
+		return nil, err
+	}
+	if dec, ok := res.(types.Decimal); ok && f.DecimalPlaces > 0 && -dec.Exponent() < int32(f.DecimalPlaces) {
+		return types.ParseDecimal(dec.StringFixed(int32(f.DecimalPlaces)))
+	}
+	return res, nil
 }
 func (f *DecimalField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
 func (f *DecimalField) DBType(b backend.Backend) string {
@@ -1140,7 +1368,7 @@ func (f *UUIDField) GetPrepValue(val any) (any, error) {
 	}
 	switch v := u.(type) {
 	case types.UUID:
-		if v == (types.UUID{}) {
+		if f.Null && v == (types.UUID{}) {
 			return nil, nil
 		}
 		return v, nil
@@ -1148,16 +1376,36 @@ func (f *UUIDField) GetPrepValue(val any) (any, error) {
 		if v == "" {
 			return nil, nil
 		}
-		return types.ParseUUID(v)
+		if parsed, err := types.ParseUUID(v); err == nil {
+			return parsed, nil
+		}
+		// Match Python uuid.UUID(): accept hyphens placed anywhere as long as 32 hex digits remain.
+		stripped := strings.ReplaceAll(v, "-", "")
+		if len(stripped) == 32 {
+			if parsed, err := types.ParseUUID(stripped); err == nil {
+				return parsed, nil
+			}
+		}
+		return nil, dberr.NewValidationError(fmt.Sprintf("“%s” is not a valid UUID.", v), "invalid", nil)
 	case []byte:
 		if len(v) == 16 {
 			var out types.UUID
 			copy(out[:], v)
 			return out, nil
 		}
-		return types.ParseUUID(string(v))
+		s := string(v)
+		if parsed, err := types.ParseUUID(s); err == nil {
+			return parsed, nil
+		}
+		stripped := strings.ReplaceAll(s, "-", "")
+		if len(stripped) == 32 {
+			if parsed, err := types.ParseUUID(stripped); err == nil {
+				return parsed, nil
+			}
+		}
+		return nil, dberr.NewValidationError(fmt.Sprintf("“%s” is not a valid UUID.", s), "invalid", nil)
 	default:
-		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to UUID", val), "invalid", nil)
+		return nil, dberr.NewValidationError(fmt.Sprintf("“%v” is not a valid UUID.", val), "invalid", nil)
 	}
 }
 func (f *UUIDField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
@@ -1194,12 +1442,144 @@ func (f *UUIDField) GetTransform(name string) (TransformConstructor, bool) { ret
 func (f *UUIDField) Clone() Field                                      { cp := *f; return &cp }
 
 // JSONField represents Django's JSONField.
-type JSONField struct{ BaseField }
+type JSONField struct {
+	BaseField
+	Encoder     func(any) ([]byte, error)
+	Decoder     func([]byte) (any, error)
+	EncoderName string
+	DecoderName string
+}
+
+// WithJSONEncoder configures a custom JSON encoding function on JSONField.
+func WithJSONEncoder(name string, fn func(any) ([]byte, error)) FieldOption {
+	return func(bf *BaseField) {
+		if bf.Extra == nil {
+			bf.Extra = make(map[string]any)
+		}
+		bf.Extra["encoder"] = fn
+		bf.Extra["encoder_name"] = name
+	}
+}
+
+// WithJSONDecoder configures a custom JSON decoding function on JSONField.
+func WithJSONDecoder(name string, fn func([]byte) (any, error)) FieldOption {
+	return func(bf *BaseField) {
+		if bf.Extra == nil {
+			bf.Extra = make(map[string]any)
+		}
+		bf.Extra["decoder"] = fn
+		bf.Extra["decoder_name"] = name
+	}
+}
 
 func NewJSONField(name string, opts ...FieldOption) *JSONField {
-	return &JSONField{BaseField: newBaseField(name, opts...)}
+	bf := newBaseField(name, opts...)
+	jf := &JSONField{BaseField: bf}
+	if bf.Extra != nil {
+		if fn, ok := bf.Extra["encoder"].(func(any) ([]byte, error)); ok {
+			jf.Encoder = fn
+		}
+		if s, ok := bf.Extra["encoder_name"].(string); ok {
+			jf.EncoderName = s
+		}
+		if fn, ok := bf.Extra["decoder"].(func([]byte) (any, error)); ok {
+			jf.Decoder = fn
+		}
+		if s, ok := bf.Extra["decoder_name"].(string); ok {
+			jf.DecoderName = s
+		}
+	}
+	return jf
 }
 func (f *JSONField) InternalType() string { return "JSONField" }
+
+func checkJSONSerializable(v any) error {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case types.UUID:
+		return fmt.Errorf("Object of type UUID is not JSON serializable")
+	case *types.UUID:
+		if x != nil {
+			return fmt.Errorf("Object of type UUID is not JSON serializable")
+		}
+		return nil
+	case json.RawMessage:
+		if !json.Valid(x) {
+			return fmt.Errorf("Value must be valid JSON.")
+		}
+		return nil
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return fmt.Errorf("Out of range float values are not JSON compliant")
+		}
+		return nil
+	case float32:
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return fmt.Errorf("Out of range float values are not JSON compliant")
+		}
+		return nil
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, json.Number:
+		return nil
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface:
+		if rv.IsNil() {
+			return nil
+		}
+		return checkJSONSerializable(rv.Elem().Interface())
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < rv.Len(); i++ {
+			if err := checkJSONSerializable(rv.Index(i).Interface()); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		iter := rv.MapRange()
+		for iter.Next() {
+			if err := checkJSONSerializable(iter.Value().Interface()); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Func, reflect.Chan, reflect.Complex64, reflect.Complex128, reflect.UnsafePointer:
+		return fmt.Errorf("Object of type %T is not JSON serializable", v)
+	}
+	return nil
+}
+
+func (f *JSONField) encodeJSON(v any) ([]byte, error) {
+	if f.Encoder != nil {
+		return f.Encoder(v)
+	}
+	if err := checkJSONSerializable(v); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// ValidateJSONValue verifies val can be serialized by f's configured encoder.
+func (f *JSONField) ValidateJSONValue(val any) error {
+	u, isNil, err := unwrapValue(val)
+	if err != nil {
+		return err
+	}
+	if isNil {
+		return nil
+	}
+	_, err = f.encodeJSON(u)
+	return err
+}
+
 func (f *JSONField) GetPrepValue(val any) (any, error) {
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
@@ -1208,9 +1588,15 @@ func (f *JSONField) GetPrepValue(val any) (any, error) {
 	return u, nil
 }
 func (f *JSONField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
-	u, isNil, err := unwrapValue(val)
-	if err != nil || isNil {
+	if prepared {
+		return val, nil
+	}
+	u, err := f.GetPrepValue(val)
+	if err != nil {
 		return nil, err
+	}
+	if u == nil {
+		return nil, nil
 	}
 	if _, ok := u.(Expression); ok {
 		return u, nil
@@ -1218,21 +1604,31 @@ func (f *JSONField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (a
 	if raw, ok := u.(json.RawMessage); ok {
 		return string(raw), nil
 	}
-	b, err := json.Marshal(u)
+	b, err := f.encodeJSON(u)
 	if err != nil {
 		return nil, err
 	}
 	return string(b), nil
 }
 func (f *JSONField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
 	if _, ok := val.(Expression); ok {
 		return val, nil
 	}
 	return f.GetDBPrepValue(val, b, false)
 }
-func (f *JSONField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+func (f *JSONField) FromDBValue(val any, expr Expression, _ backend.Backend) (any, error) {
 	if val == nil {
 		return nil, nil
+	}
+	if _, isTr := isJSONKeyTransform(expr); isTr {
+		if _, isStr := val.(string); !isStr {
+			if _, isBytes := val.([]byte); !isBytes {
+				return val, nil
+			}
+		}
 	}
 	var data []byte
 	switch v := val.(type) {
@@ -1243,8 +1639,21 @@ func (f *JSONField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, 
 	default:
 		return v, nil
 	}
+	if f.Decoder != nil {
+		out, err := f.Decoder(data)
+		if err != nil {
+			if _, isTr := isJSONKeyTransform(expr); isTr {
+				return val, nil
+			}
+			return nil, err
+		}
+		return out, nil
+	}
 	var out any
 	if err := json.Unmarshal(data, &out); err != nil {
+		if _, isTr := isJSONKeyTransform(expr); isTr {
+			return val, nil
+		}
 		return nil, err
 	}
 	return out, nil
@@ -1254,19 +1663,41 @@ func (f *JSONField) DBType(b backend.Backend) string            { return dbTypeF
 func (f *JSONField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
 	return f.buildColumnSpec(f, b), nil
 }
-func (f *JSONField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *JSONField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("JSONField", name) }
+func (f *JSONField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *JSONField) GetLookup(name string) (LookupConstructor, bool) {
+	if f.BaseField.CustomLookups != nil {
+		if c, ok := f.BaseField.CustomLookups[name]; ok {
+			return c, true
+		}
+	}
+	switch name {
+	case "exact":
+		return newJSONExactLookup, true
+	case "has_key", "has_keys", "has_any_keys":
+		return func(lhs Expression, rhs any) Lookup {
+			return newJSONHasKeyLookup(name, lhs, rhs)
+		}, true
+	case "contains", "contained_by":
+		return func(lhs Expression, rhs any) Lookup {
+			return newJSONContainsLookup(name, lhs, rhs)
+		}, true
+	}
+	return f.defaultLookupFor("JSONField", name)
+}
 func (f *JSONField) GetTransform(name string) (TransformConstructor, bool) {
+	if f.BaseField.CustomTransforms != nil {
+		if c, ok := f.BaseField.CustomTransforms[name]; ok {
+			return c, true
+		}
+	}
 	if tr, ok := f.defaultTransformFor("JSONField", name); ok {
 		return tr, true
 	}
 	return func(lhs Expression) *Transform {
-		tr := KeyTransform(name, lhs)
-		tr.IsJSONKeyTransform = true
-		return tr
+		return KeyTransform(name, lhs)
 	}, true
 }
-func (f *JSONField) Clone() Field                                      { cp := *f; return &cp }
+func (f *JSONField) Clone() Field { cp := *f; return &cp }
 
 // GenericIPAddressField represents Django's GenericIPAddressField.
 type GenericIPAddressField struct {
@@ -1276,9 +1707,14 @@ type GenericIPAddressField struct {
 }
 
 func NewGenericIPAddressField(name string, opts ...FieldOption) *GenericIPAddressField {
+	bf := newBaseField(name, opts...)
+	proto := "both"
+	if v, ok := bf.Extra["protocol"].(string); ok && v != "" {
+		proto = v
+	}
 	return &GenericIPAddressField{
-		BaseField: newBaseField(name, opts...),
-		Protocol:  "both",
+		BaseField: bf,
+		Protocol:  proto,
 	}
 }
 func (f *GenericIPAddressField) InternalType() string { return "GenericIPAddressField" }
@@ -1421,9 +1857,28 @@ func (f *GeneratedField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Col
 	spec.GeneratedPersisted = f.DBPersist
 	return spec, nil
 }
-func (f *GeneratedField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("GeneratedField", name) }
-func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("GeneratedField", name) }
+func (f *GeneratedField) GetCol(alias string) *Col {
+	if f.OutputField != nil {
+		return NewCol(alias, f, f.OutputField)
+	}
+	return NewCol(alias, f, f)
+}
+func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool) {
+	if f.OutputField != nil {
+		if ctor, ok := f.OutputField.GetLookup(name); ok {
+			return ctor, true
+		}
+	}
+	return f.defaultLookupFor("GeneratedField", name)
+}
+func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) {
+	if f.OutputField != nil {
+		if ctor, ok := f.OutputField.GetTransform(name); ok {
+			return ctor, true
+		}
+	}
+	return f.defaultTransformFor("GeneratedField", name)
+}
 func (f *GeneratedField) Clone() Field                                      { cp := *f; return &cp }
 
 // ArrayField represents Django's PostgreSQL ArrayField.

@@ -1333,6 +1333,7 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 		if err := inst.SetFieldValue(f.Attname(), conv); err != nil {
 			return nil, err
 		}
+		inst.State().SetFromDBValue(f.Attname(), conv)
 	}
 
 	state := inst.State()

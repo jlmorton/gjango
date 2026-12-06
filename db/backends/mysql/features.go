@@ -34,6 +34,8 @@ func NewFeatures() MySQLFeatures {
 	// Types and timezones
 	f.HasSupportsTimezones = false
 	f.HasNativeJSON = true
+	f.HasSupportsJSONFieldContains = true
+	f.HasJSONKeyContainsListMatchingRequiresList = false
 	f.HasNativeUUID = false
 	f.HasNativeDuration = false
 	f.HasSupportsTemporalSubtraction = true

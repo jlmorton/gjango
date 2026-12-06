@@ -49,8 +49,29 @@ func (b *BaseExpression) ContainsColumnReferences() bool     { return false }
 func (b *BaseExpression) IsSummary() bool                    { return false }
 func (b *BaseExpression) Conditional() bool                  { return false }
 func (b *BaseExpression) GetGroupByCols() []*Col             { return nil }
+func (b *BaseExpression) AllowedDefault() bool               { return false }
 func (b *BaseExpression) SelectFormat(_ *SQLCompiler, sql string, params []any) (string, []any) {
 	return sql, params
+}
+
+// IsAllowedDefault reports whether expr is permitted as a database default expression.
+func IsAllowedDefault(expr Expression) bool {
+	if expr == nil {
+		return false
+	}
+	if chk, ok := expr.(interface{ AllowedDefault() bool }); ok {
+		return chk.AllowedDefault()
+	}
+	return false
+}
+
+func allSourcesAllowedDefault(exprs []Expression) bool {
+	for _, e := range exprs {
+		if !IsAllowedDefault(e) {
+			return false
+		}
+	}
+	return true
 }
 
 func anySourceContainsAggregate(exprs []Expression) bool {
@@ -231,7 +252,7 @@ func (v *Value) ResolveExpression(q *Query, allowJoins bool, reuse map[string]st
 
 func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	val := v.Val
-	if val == nil {
+	if val == nil && (v.OutputField == nil || v.OutputField.InternalType() != "JSONField") {
 		if b != nil && b.Vendor() == "postgresql" && v.OutputField != nil {
 			switch v.OutputField.InternalType() {
 			case "DateField":
@@ -244,8 +265,6 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 				return "NULL::interval", nil, nil
 			case "DecimalField":
 				return "NULL::numeric", nil, nil
-			case "JSONField":
-				return "NULL::jsonb", nil, nil
 			case "UUIDField":
 				return "NULL::uuid", nil, nil
 			}
@@ -272,25 +291,27 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 		}
 	}
 	if val == nil {
-		if b != nil && b.Vendor() == "postgresql" && v.OutputField != nil {
-			switch v.OutputField.InternalType() {
-			case "DateField":
-				return "NULL::date", nil, nil
-			case "DateTimeField":
-				return "NULL::timestamptz", nil, nil
-			case "TimeField":
-				return "NULL::time", nil, nil
-			case "DurationField":
-				return "NULL::interval", nil, nil
-			case "DecimalField":
-				return "NULL::numeric", nil, nil
-			case "JSONField":
-				return "NULL::jsonb", nil, nil
-			case "UUIDField":
-				return "NULL::uuid", nil, nil
+		if outField != nil && outField.InternalType() == "JSONField" {
+			val = "null"
+		} else {
+			if b != nil && b.Vendor() == "postgresql" && v.OutputField != nil {
+				switch v.OutputField.InternalType() {
+				case "DateField":
+					return "NULL::date", nil, nil
+				case "DateTimeField":
+					return "NULL::timestamptz", nil, nil
+				case "TimeField":
+					return "NULL::time", nil, nil
+				case "DurationField":
+					return "NULL::interval", nil, nil
+				case "DecimalField":
+					return "NULL::numeric", nil, nil
+				case "UUIDField":
+					return "NULL::uuid", nil, nil
+				}
 			}
+			return "NULL", nil, nil
 		}
-		return "NULL", nil, nil
 	}
 	var castSuffix string
 	if b != nil && b.Vendor() == "postgresql" {
@@ -363,10 +384,11 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 						castSuffix = "::uuid"
 					case "GenericIPAddressField", "IPAddressField":
 						castSuffix = "::inet"
+					case "JSONField":
+						castSuffix = "::jsonb"
 					}
 				}
 			}
-		}
 	}
 	if castSuffix != "" && compiler != nil {
 		if _, isBytes := val.([]byte); !isBytes {
@@ -448,6 +470,8 @@ func (v *Value) ResolveOutputField() (Field, error) {
 	}
 	return nil, dberr.NewFieldError("Cannot resolve expression type, unknown output_field", nil)
 }
+
+func (v *Value) AllowedDefault() bool { return true }
 
 func (v *Value) Add(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "+", asExpression(rhs)) }
 func (v *Value) Sub(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "-", asExpression(rhs)) }
@@ -916,6 +940,7 @@ func (c *CombinedExpression) ContainsColumnReferences() bool {
 }
 func (c *CombinedExpression) IsSummary() bool        { return anySourceIsSummary(c.GetSourceExpressions()) }
 func (c *CombinedExpression) GetGroupByCols() []*Col { return collectGroupByCols(c.GetSourceExpressions()) }
+func (c *CombinedExpression) AllowedDefault() bool   { return allSourcesAllowedDefault(c.GetSourceExpressions()) }
 
 func (c *CombinedExpression) GetOutputField() (Field, error) {
 	if c.OutputField != nil {
@@ -1225,6 +1250,7 @@ func (e *ExpressionWrapper) ContainsAggregate() bool        { return e.Expr != n
 func (e *ExpressionWrapper) ContainsOverClause() bool       { return e.Expr != nil && e.Expr.ContainsOverClause() }
 func (e *ExpressionWrapper) ContainsColumnReferences() bool { return e.Expr != nil && e.Expr.ContainsColumnReferences() }
 func (e *ExpressionWrapper) IsSummary() bool                { return e.Expr != nil && e.Expr.IsSummary() }
+func (e *ExpressionWrapper) AllowedDefault() bool           { return IsAllowedDefault(e.Expr) }
 func (e *ExpressionWrapper) GetGroupByCols() []*Col {
 	if e.Expr == nil {
 		return nil
@@ -1312,8 +1338,9 @@ type Func struct {
 	ArgJoiner        string // default ", "
 	Expressions      []Expression
 	Extra            map[string]string
-	WindowCompatible bool
+	WindowCompatible   bool
 	ForceAggregate     bool
+	DisallowedDefault  bool
 	Err                error
 	CustomSQL          func(f *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
 	ResolveOutputField func(f *Func) (Field, error)
@@ -1352,6 +1379,9 @@ func (f *Func) ContainsOverClause() bool                  { return anySourceCont
 func (f *Func) ContainsColumnReferences() bool            { return anySourceContainsCols(f.Expressions) }
 func (f *Func) IsSummary() bool                           { return anySourceIsSummary(f.Expressions) }
 func (f *Func) GetGroupByCols() []*Col                    { return collectGroupByCols(f.Expressions) }
+func (f *Func) AllowedDefault() bool {
+	return !f.DisallowedDefault && allSourcesAllowedDefault(f.Expressions)
+}
 func (f *Func) GetOutputField() (Field, error) {
 	if f.OutputField != nil {
 		return f.OutputField, nil
@@ -1528,6 +1558,42 @@ func (w *When) ContainsOverClause() bool       { return anySourceContainsOver(w.
 func (w *When) ContainsColumnReferences() bool { return anySourceContainsCols(w.GetSourceExpressions()) }
 func (w *When) IsSummary() bool                { return anySourceIsSummary(w.GetSourceExpressions()) }
 func (w *When) GetGroupByCols() []*Col         { return collectGroupByCols(w.GetSourceExpressions()) }
+func (w *When) AllowedDefault() bool {
+	if !IsAllowedDefault(w.Then) {
+		return false
+	}
+	if w.CondExpr != nil {
+		return IsAllowedDefault(w.CondExpr)
+	}
+	if expr, ok := w.Condition.(Expression); ok {
+		return IsAllowedDefault(expr)
+	}
+	if qn, ok := w.Condition.(*QNode); ok {
+		return qNodeAllowedDefault(qn)
+	}
+	return false
+}
+
+func qNodeAllowedDefault(qn *QNode) bool {
+	if qn == nil {
+		return false
+	}
+	for _, ch := range qn.Children {
+		switch v := ch.(type) {
+		case *QNode:
+			if !qNodeAllowedDefault(v) {
+				return false
+			}
+		case Expression:
+			if !IsAllowedDefault(v) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 func (w *When) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	if w.Err != nil {
@@ -1670,6 +1736,7 @@ func (c *Case) SetSourceExpressions(exprs []Expression) {
 func (c *Case) ContainsAggregate() bool        { return anySourceContainsAggregate(c.GetSourceExpressions()) }
 func (c *Case) ContainsOverClause() bool       { return anySourceContainsOver(c.GetSourceExpressions()) }
 func (c *Case) ContainsColumnReferences() bool { return anySourceContainsCols(c.GetSourceExpressions()) }
+func (c *Case) AllowedDefault() bool           { return allSourcesAllowedDefault(c.GetSourceExpressions()) }
 func (c *Case) IsSummary() bool                { return anySourceIsSummary(c.GetSourceExpressions()) }
 func (c *Case) GetGroupByCols() []*Col {
 	if len(c.Cases) == 0 {
@@ -2187,6 +2254,7 @@ func (r *RawSQL) ResolveExpression(q *Query, allowJoins bool, reuse map[string]s
 func (r *RawSQL) Conditional() bool {
 	return r.OutputField != nil && r.OutputField.InternalType() == "BooleanField"
 }
+func (r *RawSQL) AllowedDefault() bool { return true }
 
 func (r *RawSQL) AsSQL(compiler *SQLCompiler, _ backend.Backend) (string, []any, error) {
 	sqlStr := r.SQL
@@ -2504,6 +2572,13 @@ func (d *DatabaseDefault) ResolveExpression(q *Query, allowJoins bool, reuse map
 }
 func (d *DatabaseDefault) AsSQL(_ *SQLCompiler, b backend.Backend) (string, []any, error) {
 	if b != nil && !b.Features().SupportsDefaultKeywordInInsert() && d.Field != nil && d.Field.HasDBDefault() {
+		if resolver, ok := d.Field.(interface{ DBDefaultSQLForBackend(backend.Backend) (string, error) }); ok {
+			sqlStr, err := resolver.DBDefaultSQLForBackend(b)
+			if err != nil {
+				return "", nil, err
+			}
+			return sqlStr, nil, nil
+		}
 		return d.Field.DBDefaultSQL(), nil, nil
 	}
 	return "DEFAULT", nil, nil
@@ -2625,20 +2700,34 @@ func (n *NegatedExpression) String() string {
 	return fmt.Sprintf("NegatedExpression(%v)", n.Inner)
 }
 
-// ExpressionList represents a comma-separated list of expressions.
+// --- ExpressionList & OrderByList ---
+
+// ExpressionList represents a comma-separated list of SQL expressions (Django's ExpressionList).
 type ExpressionList struct {
 	BaseExpression
 	Expressions []Expression
 }
 
-func NewExpressionList(exprs ...Expression) *ExpressionList {
-	return &ExpressionList{Expressions: exprs}
+// NewExpressionList constructs an ExpressionList from expressions or literal values.
+func NewExpressionList(exprs ...any) *ExpressionList {
+	list := make([]Expression, 0, len(exprs))
+	for _, e := range exprs {
+		if e != nil {
+			list = append(list, asExpression(e))
+		}
+	}
+	return &ExpressionList{Expressions: list}
 }
 
-func (el *ExpressionList) GetSourceExpressions() []Expression { return el.Expressions }
-func (el *ExpressionList) SetSourceExpressions(exprs []Expression) {
-	el.Expressions = exprs
-}
+func (el *ExpressionList) GetSourceExpressions() []Expression      { return el.Expressions }
+func (el *ExpressionList) SetSourceExpressions(exprs []Expression) { el.Expressions = exprs }
+func (el *ExpressionList) ContainsAggregate() bool                 { return anySourceContainsAggregate(el.Expressions) }
+func (el *ExpressionList) ContainsOverClause() bool                { return anySourceContainsOver(el.Expressions) }
+func (el *ExpressionList) ContainsColumnReferences() bool          { return anySourceContainsCols(el.Expressions) }
+func (el *ExpressionList) IsSummary() bool                         { return anySourceIsSummary(el.Expressions) }
+func (el *ExpressionList) GetGroupByCols() []*Col                  { return collectGroupByCols(el.Expressions) }
+func (el *ExpressionList) AllowedDefault() bool                    { return allSourcesAllowedDefault(el.Expressions) }
+
 func (el *ExpressionList) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	resolved := make([]Expression, len(el.Expressions))
 	for i, e := range el.Expressions {
@@ -2650,37 +2739,96 @@ func (el *ExpressionList) ResolveExpression(q *Query, allowJoins bool, reuse map
 	}
 	return &ExpressionList{BaseExpression: el.BaseExpression, Expressions: resolved}, nil
 }
-func (el *ExpressionList) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-	var parts []string
+
+func (el *ExpressionList) AsSQL(compiler *SQLCompiler, _ backend.Backend) (string, []any, error) {
+	parts := make([]string, 0, len(el.Expressions))
 	var params []any
 	for _, e := range el.Expressions {
 		s, p, err := compiler.Compile(e)
 		if err != nil {
 			return "", nil, err
 		}
-		parts = append(parts, s)
-		params = append(params, p...)
+		if s != "" {
+			parts = append(parts, s)
+			params = append(params, p...)
+		}
 	}
 	return strings.Join(parts, ", "), params, nil
 }
+
 func (el *ExpressionList) RelabeledClone(changeMap map[string]string) Expression {
-	out := make([]Expression, len(el.Expressions))
+	cp := make([]Expression, len(el.Expressions))
 	for i, e := range el.Expressions {
-		out[i] = e.RelabeledClone(changeMap)
+		cp[i] = e.RelabeledClone(changeMap)
 	}
-	return &ExpressionList{BaseExpression: el.BaseExpression, Expressions: out}
+	return &ExpressionList{BaseExpression: el.BaseExpression, Expressions: cp}
 }
+
 func (el *ExpressionList) Clone() Expression {
-	out := make([]Expression, len(el.Expressions))
+	cp := make([]Expression, len(el.Expressions))
 	for i, e := range el.Expressions {
-		out[i] = e.Clone()
+		cp[i] = e.Clone()
 	}
-	return &ExpressionList{BaseExpression: el.BaseExpression, Expressions: out}
+	return &ExpressionList{BaseExpression: el.BaseExpression, Expressions: cp}
 }
+
 func (el *ExpressionList) String() string {
 	parts := make([]string, len(el.Expressions))
 	for i, e := range el.Expressions {
 		parts[i] = fmt.Sprint(e)
 	}
 	return fmt.Sprintf("ExpressionList(%s)", strings.Join(parts, ", "))
+}
+
+// OrderByList represents an ORDER BY list of OrderBy expressions (Django's OrderByList).
+type OrderByList struct {
+	ExpressionList
+}
+
+// NewOrderByList constructs an OrderByList from field name strings or OrderBy/Expression values.
+func NewOrderByList(exprs ...any) *OrderByList {
+	list := make([]Expression, 0, len(exprs))
+	for _, e := range exprs {
+		switch v := e.(type) {
+		case *OrderBy:
+			list = append(list, v)
+		case string:
+			if strings.HasPrefix(v, "-") {
+				list = append(list, NewOrderBy(F(v[1:]), true))
+			} else if strings.HasPrefix(v, "+") {
+				list = append(list, NewOrderBy(F(v[1:]), false))
+			} else {
+				list = append(list, NewOrderBy(F(v), false))
+			}
+		case Expression:
+			list = append(list, NewOrderBy(v, false))
+		}
+	}
+	return &OrderByList{ExpressionList: ExpressionList{Expressions: list}}
+}
+
+func (ol *OrderByList) AllowedDefault() bool { return false }
+
+func (ol *OrderByList) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	res, err := ol.ExpressionList.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	return &OrderByList{ExpressionList: *res.(*ExpressionList)}, nil
+}
+
+func (ol *OrderByList) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	s, p, err := ol.ExpressionList.AsSQL(compiler, b)
+	if err != nil || s == "" {
+		return s, p, err
+	}
+	return "ORDER BY " + s, p, nil
+}
+
+func (ol *OrderByList) RelabeledClone(changeMap map[string]string) Expression {
+	return &OrderByList{ExpressionList: *ol.ExpressionList.RelabeledClone(changeMap).(*ExpressionList)}
+}
+
+func (ol *OrderByList) Clone() Expression {
+	return &OrderByList{ExpressionList: *ol.ExpressionList.Clone().(*ExpressionList)}
 }

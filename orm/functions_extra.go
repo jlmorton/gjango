@@ -1,6 +1,8 @@
 package orm
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 var collationRe = regexp.MustCompile(`^[\w-]+$`)
@@ -106,6 +109,7 @@ func Greatest(exprs ...any) *Func {
 // Collate returns a SQL <expr> COLLATE <collation> expression.
 func Collate(expr any, collation string) *Func {
 	f := NewFunc("COLLATE", expr)
+	f.DisallowedDefault = true
 	if collation == "" || !collationRe.MatchString(collation) {
 		f.Err = dberr.NewFieldError(fmt.Sprintf("Invalid collation name: %q.", collation), nil)
 		return f
@@ -943,80 +947,251 @@ func KeyTextTransform(key string, expr any) *Transform {
 	return newJSONKeyTransform(key, expr, true)
 }
 
+func isCanonicalNonNegInt(k string) bool {
+	if k == "" {
+		return false
+	}
+	n, err := strconv.Atoi(k)
+	return err == nil && n >= 0 && strconv.Itoa(n) == k
+}
+
+func quoteJSONString(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+func formatPGTextArray(keys []string) string {
+	var sb strings.Builder
+	sb.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('"')
+		esc := strings.ReplaceAll(k, `\`, `\\`)
+		esc = strings.ReplaceAll(esc, `"`, `\"`)
+		sb.WriteString(esc)
+		sb.WriteByte('"')
+	}
+	sb.WriteByte('}')
+	return sb.String()
+}
+
+func collectJSONKeyChain(t *Transform) (Expression, []string) {
+	if t == nil {
+		return nil, nil
+	}
+	keys := []string{strings.TrimPrefix(t.LookupName, "json_key:")}
+	cur := t.Lhs
+	for {
+		prev, ok := cur.(*Transform)
+		if !ok || !prev.IsJSONKeyTransform {
+			break
+		}
+		keys = append([]string{strings.TrimPrefix(prev.LookupName, "json_key:")}, keys...)
+		cur = prev.Lhs
+	}
+	return cur, keys
+}
+
+func asTextKeyTransform(t *Transform) *Transform {
+	if t == nil {
+		return nil
+	}
+	return newJSONKeyTransform(strings.TrimPrefix(t.LookupName, "json_key:"), t.Lhs, true)
+}
+
 func newJSONKeyTransform(key string, expr any, asText bool) *Transform {
 	outField := Field(NewJSONField(""))
 	if asText {
 		outField = NewTextField("")
 	}
 	tr := &Transform{
-		BaseExpression: BaseExpression{OutputField: outField},
-		LookupName:     "json_key:" + key,
-		Lhs:            argToExpr(expr),
+		BaseExpression:     BaseExpression{OutputField: outField},
+		LookupName:         "json_key:" + key,
+		Lhs:                argToExpr(expr),
+		IsJSONKeyTransform: true,
+		JSONAsText:         asText,
 	}
 	tr.CustomSQL = func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+		if t.Err != nil {
+			return "", nil, t.Err
+		}
 		if b != nil && !b.Features().SupportsJSONField() {
 			return "", nil, dberr.NewNotSupportedError("JSONFields are not supported on this database backend.", nil)
 		}
-		keys := []string{strings.TrimPrefix(t.LookupName, "json_key:")}
-		cur := t.Lhs
-		for {
-			prev, ok := cur.(*Transform)
-			if !ok || !strings.HasPrefix(prev.LookupName, "json_key:") {
-				break
+		cur, keys := collectJSONKeyChain(t)
+		jsonPath := compileJSONPath(keys)
+		if b != nil && b.Vendor() == "postgresql" {
+			lhsSQL, params, err := compiler.Compile(cur)
+			if err != nil {
+				return "", nil, err
 			}
-			keys = append([]string{strings.TrimPrefix(prev.LookupName, "json_key:")}, keys...)
-			cur = prev.Lhs
+			allocOrReusePGParam := func(cacheKey string, val any) (string, bool) {
+				if compiler != nil && compiler.reuseSelectParams && compiler.selectParamMap != nil {
+					if existing, ok := compiler.selectParamMap[cacheKey]; ok {
+						return existing, true
+					}
+				}
+				ph := compiler.NextPlaceholder()
+				if compiler != nil && compiler.recordSelectParams {
+					if compiler.selectParamMap == nil {
+						compiler.selectParamMap = make(map[string]string)
+					}
+					if _, exists := compiler.selectParamMap[cacheKey]; !exists {
+						compiler.selectParamMap[cacheKey] = ph
+					}
+				}
+				return ph, false
+			}
+			if len(keys) > 1 || isCanonicalNonNegInt(keys[0]) {
+				op := "#>"
+				if t.JSONAsText {
+					op = "#>>"
+				}
+				arrLit := formatPGTextArray(keys)
+				ph, reused := allocOrReusePGParam("jsonpath|"+arrLit, arrLit)
+				if !reused {
+					params = append(params, arrLit)
+				}
+				return fmt.Sprintf("(%s %s %s::text[])", lhsSQL, op, ph), params, nil
+			}
+			op := "->"
+			if t.JSONAsText {
+				op = "->>"
+			}
+			ph, reused := allocOrReusePGParam("jsonkey|"+keys[0], keys[0])
+			if !reused {
+				params = append(params, keys[0])
+			}
+			return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), params, nil
 		}
 		lhsSQL, params, err := compiler.Compile(cur)
 		if err != nil {
 			return "", nil, err
 		}
-		jsonPath := compileJSONPath(keys)
-		if b != nil && b.Vendor() == "postgresql" {
-			op := "->"
-			if asText {
-				op = "->>"
-			}
-			if len(keys) > 1 {
-				op = "#>"
-				if asText {
-					op = "#>>"
-				}
-				ph := compiler.NextPlaceholder()
-				return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, keys), nil
-			}
-			ph := compiler.NextPlaceholder()
-			if num, err := strconv.Atoi(keys[0]); err == nil {
-				return fmt.Sprintf("(%s %s %s::integer)", lhsSQL, op, ph), append(params, num), nil
-			}
-			return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, keys[0]), nil
-		}
-		if b != nil && b.Vendor() == "mysql" && asText {
+		if b != nil && b.Vendor() == "mysql" && t.JSONAsText {
 			ph := compiler.NextPlaceholder()
 			return fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(%s, %s))", lhsSQL, ph), append(params, jsonPath), nil
 		}
-		ph := compiler.NextPlaceholder()
-		if asText && (b == nil || b.Vendor() == "sqlite") {
+		if t.JSONAsText && (b == nil || b.Vendor() == "sqlite") {
+			ph := compiler.NextPlaceholder()
 			return fmt.Sprintf("CAST(JSON_EXTRACT(%s, %s) AS TEXT)", lhsSQL, ph), append(params, jsonPath), nil
 		}
+		if b == nil || b.Vendor() == "sqlite" {
+			ph1 := compiler.NextPlaceholder()
+			lhsSQL2, params2, err := compiler.Compile(cur)
+			if err != nil {
+				return "", nil, err
+			}
+			ph2 := compiler.NextPlaceholder()
+			lhsSQL3, params3, err := compiler.Compile(cur)
+			if err != nil {
+				return "", nil, err
+			}
+			ph3 := compiler.NextPlaceholder()
+			allParams := make([]any, 0, len(params)+len(params2)+len(params3)+3)
+			allParams = append(allParams, params...)
+			allParams = append(allParams, jsonPath)
+			allParams = append(allParams, params2...)
+			allParams = append(allParams, jsonPath)
+			allParams = append(allParams, params3...)
+			allParams = append(allParams, jsonPath)
+			return fmt.Sprintf(
+				"(CASE WHEN JSON_TYPE(%s, %s) IN ('null', 'true', 'false') THEN JSON_TYPE(%s, %s) ELSE JSON_EXTRACT(%s, %s) END)",
+				lhsSQL, ph1, lhsSQL2, ph2, lhsSQL3, ph3,
+			), allParams, nil
+		}
+		ph := compiler.NextPlaceholder()
 		return fmt.Sprintf("JSON_EXTRACT(%s, %s)", lhsSQL, ph), append(params, jsonPath), nil
 	}
 	return tr
 }
 
+// KT parses a double-underscore JSON lookup path (e.g. "value__a__b") into chained KeyTextTransforms.
+func KT(lookup string) *Transform {
+	parts := strings.Split(lookup, LookupSep)
+	if len(parts) < 2 {
+		return &Transform{Err: dberr.NewFieldError("Lookup must contain key or index transforms.", nil)}
+	}
+	var expr Expression = F(parts[0])
+	for _, k := range parts[1:] {
+		expr = KeyTextTransform(k, expr)
+	}
+	return expr.(*Transform)
+}
+
+// HasKeyExpr represents a standalone HasKey/HasKeys/HasAnyKeys conditional expression for JSONField.
+type HasKeyExpr struct {
+	*JSONHasKeyLookup
+}
+
+func (e *HasKeyExpr) Conditional() bool { return true }
+func (e *HasKeyExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	res, err := e.JSONHasKeyLookup.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	return &HasKeyExpr{JSONHasKeyLookup: res.(*JSONHasKeyLookup)}, nil
+}
+func (e *HasKeyExpr) RelabeledClone(changeMap map[string]string) Expression {
+	return &HasKeyExpr{JSONHasKeyLookup: e.JSONHasKeyLookup.RelabeledClone(changeMap).(*JSONHasKeyLookup)}
+}
+func (e *HasKeyExpr) Clone() Expression {
+	return &HasKeyExpr{JSONHasKeyLookup: e.JSONHasKeyLookup.Clone().(*JSONHasKeyLookup)}
+}
+func (e *HasKeyExpr) And(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{e, other}, types.AND, false)
+}
+func (e *HasKeyExpr) Or(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{e, other}, types.OR, false)
+}
+func (e *HasKeyExpr) Xor(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{e, other}, types.XOR, false)
+}
+func (e *HasKeyExpr) Not() *WhereNode {
+	return NewWhereNodeWith([]Expression{e}, types.AND, true)
+}
+
+// HasKey returns a conditional lookup expression checking if JSON expr contains key.
+func HasKey(expr any, key any) *HasKeyExpr {
+	return &HasKeyExpr{JSONHasKeyLookup: newJSONHasKeyLookup("has_key", argToExpr(expr), key)}
+}
+
+// HasKeys returns a conditional lookup expression checking if JSON expr contains all keys.
+func HasKeys(expr any, keys ...string) *HasKeyExpr {
+	return &HasKeyExpr{JSONHasKeyLookup: newJSONHasKeyLookup("has_keys", argToExpr(expr), keys)}
+}
+
+// HasAnyKeys returns a conditional lookup expression checking if JSON expr contains any of keys.
+func HasAnyKeys(expr any, keys ...string) *HasKeyExpr {
+	return &HasKeyExpr{JSONHasKeyLookup: newJSONHasKeyLookup("has_any_keys", argToExpr(expr), keys)}
+}
+
 func compileJSONPath(keys []string) string {
+	return compileJSONPathHelper(keys, false)
+}
+
+func compileJSONPathObjectKeys(keys []string) string {
+	return compileJSONPathHelper(keys, true)
+}
+
+func compileJSONPathHelper(keys []string, forceFinalObjectKey bool) string {
 	var sb strings.Builder
 	sb.WriteByte('$')
-	for _, k := range keys {
-		if num, err := strconv.Atoi(k); err == nil {
+	for i, k := range keys {
+		isLast := i == len(keys)-1
+		if !(forceFinalObjectKey && isLast) && isCanonicalNonNegInt(k) {
 			sb.WriteByte('[')
-			sb.WriteString(strconv.Itoa(num))
+			sb.WriteString(k)
 			sb.WriteByte(']')
-		} else {
-			sb.WriteString(`."`)
-			sb.WriteString(strings.ReplaceAll(k, `"`, `\"`))
-			sb.WriteByte('"')
+			continue
 		}
+		sb.WriteByte('.')
+		sb.WriteString(quoteJSONString(k))
 	}
 	return sb.String()
 }

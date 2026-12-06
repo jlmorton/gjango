@@ -667,6 +667,14 @@ func parseSQLInterval(s string) (time.Duration, bool) {
 		if s == "" {
 			return sign * time.Duration(days) * 24 * time.Hour, true
 		}
+	} else if sp := strings.IndexByte(s, ' '); sp >= 0 {
+		dayPart := strings.TrimSpace(s[:sp])
+		d, err := strconv.ParseInt(dayPart, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		days = d
+		s = strings.TrimSpace(s[sp+1:])
 	}
 
 	parts := strings.Split(s, ":")
@@ -739,6 +747,33 @@ type Decimal = decimal.Decimal
 // NullDecimal is a nullable Decimal wrapper.
 type NullDecimal = Null[Decimal]
 
+// FormatDurationDjango formats d in Django's "[DD] HH:MM:SS[.ffffff]" duration serialization format.
+func FormatDurationDjango(d Duration) string {
+	td := d.Std()
+	prefix := ""
+	if td < 0 {
+		prefix = "-"
+		td = -td
+	}
+	usTotal := td / time.Microsecond
+	us := usTotal % 1_000_000
+	secsTotal := usTotal / 1_000_000
+	secs := secsTotal % 60
+	minsTotal := secsTotal / 60
+	mins := minsTotal % 60
+	hoursTotal := minsTotal / 60
+	hours := hoursTotal % 24
+	days := hoursTotal / 24
+	core := fmt.Sprintf("%02d:%02d:%02d", hours, mins, secs)
+	if days > 0 {
+		core = fmt.Sprintf("%d %s", days, core)
+	}
+	if us > 0 {
+		core = fmt.Sprintf("%s.%06d", core, us)
+	}
+	return prefix + core
+}
+
 // ParseDecimal parses a decimal string.
 func ParseDecimal(s string) (Decimal, error) {
 	return decimal.NewFromString(s)
@@ -768,6 +803,20 @@ func NewUUID() UUID {
 // ParseUUID parses a UUID string (standard hyphenated or 32-char hex).
 func ParseUUID(s string) (UUID, error) {
 	return uuid.Parse(s)
+}
+
+// ParseUUIDFlexible parses a UUID string accepting hyphens at arbitrary positions as long as 32 hex digits remain.
+func ParseUUIDFlexible(s string) (UUID, error) {
+	if u, err := uuid.Parse(s); err == nil {
+		return u, nil
+	}
+	stripped := strings.ReplaceAll(s, "-", "")
+	if len(stripped) == 32 {
+		if u, err := uuid.Parse(stripped); err == nil {
+			return u, nil
+		}
+	}
+	return UUID{}, fmt.Errorf("“%s” is not a valid UUID.", s)
 }
 
 // UUIDCompact returns the 32-character lowercase hexadecimal form without hyphens

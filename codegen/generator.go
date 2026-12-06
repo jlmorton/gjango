@@ -133,6 +133,7 @@ type modelData struct {
 	ConstraintExprs      []string
 	StaticInitFields     []staticInitData
 	CallableInitFields   []callableInitData
+	DBDefaultUnsetAttnames []string
 	CustomFieldClasses   []customFieldClassData
 	HasCustomFieldClasses bool
 	IsCompositePK        bool
@@ -912,6 +913,9 @@ func buildModelData(
 				})
 			}
 		}
+		if f.HasDBDefault && !f.HasDefault && !f.DefaultIsCallable {
+			md.DBDefaultUnsetAttnames = append(md.DBDefaultUnsetAttnames, att)
+		}
 
 		// FieldRef handle(s).
 		if f.Relation != nil {
@@ -1263,7 +1267,7 @@ func buildReverseRelHelpers(
 			}
 			var targetIsAuto bool
 			if tfIR, found := targetRM.IR.FindField(toField); found {
-				targetIsAuto = tfIR.AutoCreated || strings.HasSuffix(tfIR.InternalType, "AutoField")
+				targetIsAuto = (tfIR.AutoCreated || strings.HasSuffix(tfIR.InternalType, "AutoField")) && targetSF.BaseGoType == "int64"
 			}
 			targetRM.Data.RevO2OHelpers = append(targetRM.Data.RevO2OHelpers, revO2OHelperData{
 				AccessorName:      accessor,
@@ -1940,7 +1944,12 @@ func buildConstraintExpr(c ir.ConstraintIR) string {
 		if len(c.Expressions) > 0 && len(c.Fields) == 0 {
 			var exprs []string
 			for _, e := range c.Expressions {
-				exprs = append(exprs, fmt.Sprintf("orm.NewRawSQL(%q, nil)", e))
+				if strings.HasPrefix(e, "F(") && strings.HasSuffix(e, ")") {
+					fname := strings.Trim(e[2:len(e)-1], `"'`)
+					exprs = append(exprs, fmt.Sprintf("orm.F(%q)", fname))
+				} else {
+					exprs = append(exprs, fmt.Sprintf("orm.NewRawSQL(%q, nil)", e))
+				}
 			}
 			return fmt.Sprintf("orm.UniqueConstraintExpr(%q, []orm.Expression{%s}%s)", c.Name, strings.Join(exprs, ", "), optSuffix)
 		}
@@ -2884,6 +2893,8 @@ func _dgoToDecimal(val any) (types.Decimal, error) {
 		return types.NewDecimalFromInt(int64(v), 0), nil
 	case float64:
 		return types.ParseDecimal(strconv.FormatFloat(v, 'f', -1, 64))
+	case interface{ AsDecimal() types.Decimal }:
+		return v.AsDecimal(), nil
 	default:
 		return types.Decimal{}, fmt.Errorf("cannot convert %T to types.Decimal", val)
 	}
@@ -2893,6 +2904,7 @@ func _dgoToDecimal(val any) (types.Decimal, error) {
 
 	if hu.convUUID {
 		imps["fmt"] = importSpec{Path: "fmt"}
+		imps[ormModuleBase+"/db/dberr"] = importSpec{Path: ormModuleBase + "/db/dberr"}
 		imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
 		b.WriteString(`
 func _dgoToUUID(val any) (types.UUID, error) {
@@ -2900,16 +2912,24 @@ func _dgoToUUID(val any) (types.UUID, error) {
 	case types.UUID:
 		return v, nil
 	case string:
-		return types.ParseUUID(v)
+		u, err := types.ParseUUIDFlexible(v)
+		if err != nil {
+			return types.UUID{}, dberr.NewValidationError(err.Error(), "invalid", nil)
+		}
+		return u, nil
 	case []byte:
 		if len(v) == 16 {
 			var out types.UUID
 			copy(out[:], v)
 			return out, nil
 		}
-		return types.ParseUUID(string(v))
+		u, err := types.ParseUUIDFlexible(string(v))
+		if err != nil {
+			return types.UUID{}, dberr.NewValidationError(err.Error(), "invalid", nil)
+		}
+		return u, nil
 	default:
-		return types.UUID{}, fmt.Errorf("cannot convert %T to types.UUID", val)
+		return types.UUID{}, dberr.NewValidationError(fmt.Sprintf("“%v” is not a valid UUID.", val), "invalid", nil)
 	}
 }
 `)

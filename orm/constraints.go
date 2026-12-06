@@ -358,7 +358,57 @@ func (c ConstraintDef) Equal(other ConstraintDef) bool {
 		reflect.DeepEqual(c.Check, other.Check) &&
 		reflect.DeepEqual(c.CheckExpr, other.CheckExpr) &&
 		reflect.DeepEqual(c.Condition, other.Condition) &&
-		reflect.DeepEqual(c.Expressions, other.Expressions)
+		expressionsEqual(c.Expressions, other.Expressions)
+}
+
+func expressionsEqual(a, b []Expression) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !expressionEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func expressionEqual(a, b Expression) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		return false
+	}
+	switch fa := a.(type) {
+	case *Func:
+		fb := b.(*Func)
+		if fa.Function != fb.Function ||
+			fa.Template != fb.Template ||
+			fa.ArgJoiner != fb.ArgJoiner ||
+			fa.WindowCompatible != fb.WindowCompatible ||
+			fa.ForceAggregate != fb.ForceAggregate ||
+			fa.DisallowedDefault != fb.DisallowedDefault ||
+			!reflect.DeepEqual(fa.Extra, fb.Extra) ||
+			!expressionsEqual(fa.Expressions, fb.Expressions) {
+			return false
+		}
+		if (fa.OutputField == nil) != (fb.OutputField == nil) {
+			return false
+		}
+		if fa.OutputField != nil {
+			if reflect.TypeOf(fa.OutputField) != reflect.TypeOf(fb.OutputField) {
+				return false
+			}
+			if fa.OutputField.Name() != fb.OutputField.Name() ||
+				fa.OutputField.InternalType() != fb.OutputField.InternalType() {
+				return false
+			}
+		}
+		return true
+	default:
+		return reflect.DeepEqual(a, b)
+	}
 }
 
 // Deconstruct returns Django-compatible (path, args, kwargs) for c.
@@ -1299,31 +1349,63 @@ func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...stri
 		exclSet[e] = struct{}{}
 	}
 	meta := instance.ModelMeta()
+	var activeBackend backend.Backend
+	if db != nil {
+		activeBackend = db.Backend()
+	}
 	for _, f := range meta.ConcreteFields {
 		if _, excluded := exclSet[f.Name()]; excluded {
 			continue
 		}
-		if f.IsBlank() || f.IsNull() || isAutoFieldOrParentLink(f) {
+		if f.IsGenerated() {
 			continue
 		}
 		val, err := instance.GetFieldValue(f.Attname())
 		if err != nil {
 			continue
 		}
-		if val == nil {
-			return dberr.NewValidationError(fmt.Sprintf("%s: This field cannot be null.", f.Name()), "null", nil)
+		if isAutoFieldOrParentLink(f) && instance.State().Adding && isGoZeroValue(val) {
+			continue
 		}
-		if empty, isNullWrap := isNullWrapperEmpty(val); isNullWrap && empty {
-			return dberr.NewValidationError(fmt.Sprintf("%s: This field cannot be null.", f.Name()), "null", nil)
+		if f.HasDBDefault() && instance.State().Adding && instance.State().IsFieldUnset(f.Attname()) && isGoZeroValue(val) {
+			continue
 		}
-		if s, ok := val.(string); ok && s == "" {
-			return dberr.NewValidationError(fmt.Sprintf("%s: This field cannot be blank.", f.Name()), "blank", nil)
+		if f.IsBlank() && isEmptyFieldVal(val) {
+			continue
+		}
+		if f.IsNull() && isEmptyFieldVal(val) && f.IsBlank() {
+			continue
+		}
+		if err := ValidateField(f, val, instance); err != nil {
+			return err
+		}
+		if err := RunFieldValidators(f, val, activeBackend); err != nil {
+			return err
 		}
 	}
-	if err := ValidateUnique(ctx, db, instance, exclude...); err != nil {
-		return err
+	if db != nil {
+		if err := ValidateUnique(ctx, db, instance, exclude...); err != nil {
+			return err
+		}
+		return ValidateConstraints(ctx, db, instance, exclude...)
 	}
-	return ValidateConstraints(ctx, db, instance, exclude...)
+	return nil
+}
+
+func isEmptyFieldVal(val any) bool {
+	if val == nil {
+		return true
+	}
+	if empty, isNullWrap := isNullWrapperEmpty(val); isNullWrap {
+		return empty
+	}
+	if s, ok := val.(string); ok {
+		return s == ""
+	}
+	if b, ok := val.([]byte); ok {
+		return len(b) == 0
+	}
+	return false
 }
 
 func isEmptyValueForUnique(val any, db *conn.DB) bool {

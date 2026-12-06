@@ -212,6 +212,9 @@ func (PostgresOperations) RegexLookupSQL(lookupType, lhsExpr, rhsExpr string) (s
 func (PostgresOperations) LookupCast(lookupType, internalType string) string {
 	switch lookupType {
 	case "iexact", "contains", "icontains", "startswith", "istartswith", "endswith", "iendswith", "regex", "iregex":
+		if internalType == "JSONField" && lookupType == "contains" {
+			return "%s"
+		}
 		switch internalType {
 		case "GenericIPAddressField":
 			return "HOST(%s)"
@@ -219,7 +222,7 @@ func (PostgresOperations) LookupCast(lookupType, internalType string) string {
 			"IntegerField", "BigIntegerField", "SmallIntegerField",
 			"PositiveIntegerField", "PositiveBigIntegerField", "PositiveSmallIntegerField",
 			"FloatField", "DecimalField",
-			"DateField", "DateTimeField", "TimeField", "UUIDField":
+			"DateField", "DateTimeField", "TimeField", "UUIDField", "JSONField":
 			return "%s::text"
 		}
 	}

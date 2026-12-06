@@ -2,12 +2,17 @@ package orm
 
 import (
 	"database/sql/driver"
+	"math/big"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/types"
 )
+
+var fieldCreationCounter atomic.Int64
 
 // LookupSep is Django's lookup path separator ("__").
 const LookupSep = "__"
@@ -69,6 +74,7 @@ type BaseField struct {
 	Blank         bool
 	Unique        bool
 	DBIndex       bool
+	DBIndexSet    bool
 	Editable      bool
 	EditableSet   bool
 	HasDefaultVal bool
@@ -76,9 +82,16 @@ type BaseField struct {
 	DefaultFunc   func() any
 	HasDBDefaultVal bool
 	DBDefault     string
+	DBDefaultExpr Expression
 	DBCollation   string
 	DBComment     string
+	DBTablespace  string
 	Choices       []Choice
+	ChoicesFunc   func() []Choice
+	HasChoices    bool
+	VerboseName   string
+	Validators    []Validator
+	CreationCounter int64
 	MaxLength     int
 	MaxDigits     int
 	DecimalPlaces int
@@ -88,14 +101,16 @@ type BaseField struct {
 	Meta             *ModelMeta
 	CustomLookups    map[string]LookupConstructor
 	CustomTransforms map[string]TransformConstructor
+	Extra            map[string]any
 }
 
 func newBaseField(name string, opts ...FieldOption) BaseField {
 	bf := BaseField{
-		FieldName:    name,
-		FieldAttname: name,
-		DBColumn:     name,
-		Editable:     true,
+		FieldName:       name,
+		FieldAttname:    name,
+		DBColumn:        name,
+		Editable:        true,
+		CreationCounter: fieldCreationCounter.Add(1),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -140,7 +155,28 @@ func WithUnique() FieldOption {
 }
 
 func WithDBIndex() FieldOption {
-	return func(f *BaseField) { f.DBIndex = true }
+	return func(f *BaseField) {
+		f.DBIndex = true
+		f.DBIndexSet = true
+	}
+}
+
+func WithDBIndexBool(enabled bool) FieldOption {
+	return func(f *BaseField) {
+		f.DBIndex = enabled
+		f.DBIndexSet = true
+	}
+}
+
+func WithDBTablespace(ts string) FieldOption {
+	return func(f *BaseField) { f.DBTablespace = ts }
+}
+
+func WithChoicesFunc(fn func() []Choice) FieldOption {
+	return func(f *BaseField) {
+		f.HasChoices = fn != nil
+		f.ChoicesFunc = fn
+	}
 }
 
 func WithEditable(editable bool) FieldOption {
@@ -173,6 +209,14 @@ func WithDBDefault(sqlExpr string) FieldOption {
 	return func(f *BaseField) {
 		f.DBDefault = sqlExpr
 		f.HasDBDefaultVal = true
+	}
+}
+
+// WithDBDefaultExpr configures a backend-compiled Expression as the column's DEFAULT.
+func WithDBDefaultExpr(expr Expression) FieldOption {
+	return func(f *BaseField) {
+		f.DBDefaultExpr = expr
+		f.HasDBDefaultVal = expr != nil
 	}
 }
 
@@ -217,12 +261,42 @@ func WithAutoNowAdd() FieldOption {
 }
 
 func WithChoices(choices ...Choice) FieldOption {
-	return func(f *BaseField) { f.Choices = append(f.Choices, choices...) }
+	return func(f *BaseField) {
+		f.HasChoices = true
+		f.Choices = append(f.Choices, choices...)
+	}
+}
+
+func WithHasChoices(enabled bool) FieldOption {
+	return func(f *BaseField) { f.HasChoices = enabled }
+}
+
+func WithVerboseName(name string) FieldOption {
+	return func(f *BaseField) { f.VerboseName = name }
+}
+
+func WithValidators(validators ...Validator) FieldOption {
+	return func(f *BaseField) { f.Validators = append(f.Validators, validators...) }
+}
+
+// SetAttributesFromName assigns FieldName, FieldAttname, and DBColumn from name.
+func (f *BaseField) SetAttributesFromName(name string) {
+	f.FieldName = name
+	f.FieldAttname = name
+	if f.DBColumn == "" {
+		f.DBColumn = name
+	}
 }
 
 func (f *BaseField) Name() string          { return f.FieldName }
 func (f *BaseField) Attname() string       { return f.FieldAttname }
 func (f *BaseField) Column() string        { return f.DBColumn }
+func (f *BaseField) GetVerboseName() string {
+	if f.VerboseName != "" {
+		return f.VerboseName
+	}
+	return strings.ReplaceAll(f.FieldName, "_", " ")
+}
 func (f *BaseField) ModelMeta() *ModelMeta { return f.Meta }
 func (f *BaseField) SetModelMeta(m *ModelMeta) {
 	f.Meta = m
@@ -271,8 +345,24 @@ func (f *BaseField) GetDefault() any {
 	return f.Default
 }
 
-func (f *BaseField) HasDBDefault() bool   { return f.HasDBDefaultVal }
+func (f *BaseField) HasDBDefault() bool   { return f.HasDBDefaultVal || f.DBDefaultExpr != nil }
 func (f *BaseField) DBDefaultSQL() string { return f.DBDefault }
+
+// DBDefaultSQLForBackend returns the compiled DB default SQL for b.
+func (f *BaseField) DBDefaultSQLForBackend(b backend.Backend) (string, error) {
+	if f.DBDefaultExpr != nil {
+		compiled, err := compileDDLExpr(b, f.Meta, f.DBDefaultExpr)
+		if err != nil {
+			return "", err
+		}
+		compiled = strings.TrimSpace(compiled)
+		if compiled == "" {
+			return "", nil
+		}
+		return "(" + compiled + ")", nil
+	}
+	return f.DBDefault, nil
+}
 
 func (f *BaseField) GetPKValueOnSave(model Model) any {
 	if f.HasDefault() {
@@ -299,8 +389,12 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 		Collation:     f.DBCollation,
 		Comment:       f.DBComment,
 	}
-	if f.HasDBDefaultVal {
-		spec.DBDefaultSQL = f.DBDefault
+	if f.HasDBDefaultVal || f.DBDefaultExpr != nil {
+		if sqlStr, err := f.DBDefaultSQLForBackend(b); err == nil {
+			spec.DBDefaultSQL = sqlStr
+		} else {
+			spec.DBDefaultSQL = f.DBDefault
+		}
 	} else if f.HasDefault() {
 		defVal := f.GetDefault()
 		if b != nil {
@@ -312,6 +406,66 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 		spec.Default = defVal
 	}
 	return spec
+}
+
+// DBTypeParameters returns Django-style database type format arguments for f (such as max_length).
+func DBTypeParameters(f Field) map[string]any {
+	out := map[string]any{}
+	if f == nil {
+		return out
+	}
+	if gf, ok := f.(*GeneratedField); ok {
+		if gf.MaxLength > 0 {
+			out["max_length"] = gf.MaxLength
+		} else if gf.OutputField != nil {
+			for k, v := range DBTypeParameters(gf.OutputField) {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	if bf := fieldBase(f); bf != nil {
+		if bf.MaxLength > 0 {
+			out["max_length"] = bf.MaxLength
+		}
+		if bf.MaxDigits > 0 {
+			out["max_digits"] = bf.MaxDigits
+		}
+		if bf.DecimalPlaces > 0 {
+			out["decimal_places"] = bf.DecimalPlaces
+		}
+	}
+	return out
+}
+
+// DBParameters returns Django-style database column parameters ("type", "check", "collation") for f on backend b.
+func DBParameters(f Field, b backend.Backend) map[string]string {
+	if f == nil {
+		return map[string]string{"type": "", "check": "", "collation": ""}
+	}
+	dbType := f.DBType(b)
+	var check, collation string
+	if col := f.Column(); col != "" && b != nil {
+		qCol := b.Operations().QuoteName(col)
+		switch f.InternalType() {
+		case "PositiveIntegerField", "PositiveBigIntegerField", "PositiveSmallIntegerField":
+			if b.Vendor() == "postgresql" || b.Vendor() == "sqlite" {
+				check = qCol + " >= 0"
+			}
+		}
+	}
+	if bf := fieldBase(f); bf != nil && bf.DBCollation != "" {
+		collation = bf.DBCollation
+	} else if gf, ok := f.(*GeneratedField); ok && gf.OutputField != nil {
+		if obf := fieldBase(gf.OutputField); obf != nil {
+			collation = obf.DBCollation
+		}
+	}
+	return map[string]string{
+		"type":      dbType,
+		"check":     check,
+		"collation": collation,
+	}
 }
 
 // RegisterLookup registers a per-field custom lookup constructor.
@@ -533,10 +687,32 @@ func UnwrapValue(val any) (any, bool, error) {
 	return unwrapValue(val)
 }
 
-// unwrapValue extracts the underlying Go value from types.Null[T], pointers, or driver.Valuer.
+// Promise represents a lazy value resolved on demand (mirroring django.utils.functional.Promise).
+type Promise interface {
+	Resolve() any
+}
+
+// LazyValue adapts a thunk function into a Promise.
+type LazyValue func() any
+
+// Resolve evaluates the lazy thunk.
+func (fn LazyValue) Resolve() any {
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+// unwrapValue extracts the underlying Go value from types.Null[T], Promise, pointers, or driver.Valuer.
 func unwrapValue(val any) (any, bool, error) {
 	if val == nil {
 		return nil, true, nil
+	}
+	if p, ok := val.(Promise); ok {
+		return unwrapValue(p.Resolve())
+	}
+	if bi, ok := val.(*big.Int); ok {
+		return bi, bi == nil, nil
 	}
 	if _, ok := val.(Expression); ok {
 		return val, false, nil

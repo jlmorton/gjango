@@ -1,9 +1,12 @@
 package orm
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"math"
+	"math/big"
 	"reflect"
 	"strings"
 	"sync"
@@ -343,6 +346,18 @@ func (l *BuiltinLookup) ContainsOverClause() bool  { return l.Lhs != nil && l.Lh
 func (l *BuiltinLookup) ContainsColumnReferences() bool {
 	return (l.Lhs != nil && l.Lhs.ContainsColumnReferences()) || (l.RhsIsExpr && l.Rhs.(Expression).ContainsColumnReferences())
 }
+func (l *BuiltinLookup) AllowedDefault() bool {
+	if !IsAllowedDefault(l.Lhs) {
+		return false
+	}
+	if l.RhsIsExpr {
+		if rhsExpr, ok := l.Rhs.(Expression); ok {
+			return IsAllowedDefault(rhsExpr)
+		}
+		return false
+	}
+	return true
+}
 func (l *BuiltinLookup) GetSourceExpressions() []Expression {
 	if l.RhsIsExpr {
 		return []Expression{l.Lhs, l.Rhs.(Expression)}
@@ -486,6 +501,11 @@ func (l *BuiltinLookup) ProcessLHS(compiler *SQLCompiler, b backend.Backend, ove
 	if len(overrideLHS) > 0 && overrideLHS[0] != nil {
 		targetLHS = overrideLHS[0]
 	}
+	if isKeyTextLookupName(l.Name) {
+		if tr, ok := isJSONKeyTransform(targetLHS); ok && !tr.JSONAsText {
+			targetLHS = asTextKeyTransform(tr)
+		}
+	}
 	lhsSQL, params, err := compiler.Compile(targetLHS)
 	if err == dberr.ErrEmptyResultSet {
 		if val, ok := emptyResultSetValue(targetLHS); ok {
@@ -546,6 +566,15 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 			}
 			if isIntegerInternalType(outField.InternalType()) {
 				switch f := val.(type) {
+				case *big.Int:
+					if minLim, maxLim := IntegerFieldRange(b, outField.InternalType()); minLim != nil || maxLim != nil {
+						if err := checkIntegerRangeLookup(l.Name, f, minLim, maxLim); err != nil {
+							return nil, err
+						}
+					}
+					if f.IsInt64() {
+						val = f.Int64()
+					}
 				case float64:
 					if l.Name == "lt" || l.Name == "gte" {
 						val = int64(math.Ceil(f))
@@ -559,6 +588,19 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 						val = int64(math.Floor(float64(f)))
 					}
 				}
+				if bi, err := toBigInt(val); err == nil {
+					if minLim, maxLim := IntegerFieldRange(b, outField.InternalType()); minLim != nil || maxLim != nil {
+						if err := checkIntegerRangeLookup(l.Name, bi, minLim, maxLim); err != nil {
+							return nil, err
+						}
+					}
+				}
+			}
+			if _, ok := isJSONKeyTransform(l.Lhs); ok && isKeyNumericLookupName(l.Name) {
+				if b != nil && !b.Features().HasNativeJSONField() {
+					return val, nil
+				}
+				return marshalJSONLookupValue(val)
 			}
 			return outField.GetDBPrepValue(val, b, false)
 		}
@@ -569,10 +611,51 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 	return val, nil
 }
 
+func checkIntegerRangeLookup(lookupName string, n *big.Int, minLim, maxLim *int64) error {
+	if n == nil {
+		return nil
+	}
+	switch lookupName {
+	case "exact":
+		if (minLim != nil && n.Cmp(big.NewInt(*minLim)) < 0) || (maxLim != nil && n.Cmp(big.NewInt(*maxLim)) > 0) {
+			return dberr.ErrEmptyResultSet
+		}
+	case "gt":
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) >= 0 {
+			return dberr.ErrEmptyResultSet
+		}
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) < 0 {
+			return dberr.ErrFullResultSet
+		}
+	case "gte":
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) > 0 {
+			return dberr.ErrEmptyResultSet
+		}
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) <= 0 {
+			return dberr.ErrFullResultSet
+		}
+	case "lt":
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) <= 0 {
+			return dberr.ErrEmptyResultSet
+		}
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) > 0 {
+			return dberr.ErrFullResultSet
+		}
+	case "lte":
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) < 0 {
+			return dberr.ErrEmptyResultSet
+		}
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) >= 0 {
+			return dberr.ErrFullResultSet
+		}
+	}
+	return nil
+}
+
 func isIntegerInternalType(t string) bool {
 	switch t {
 	case "IntegerField", "BigIntegerField", "SmallIntegerField",
-		"PositiveIntegerField", "PositiveSmallIntegerField",
+		"PositiveIntegerField", "PositiveBigIntegerField", "PositiveSmallIntegerField",
 		"AutoField", "BigAutoField", "SmallAutoField":
 		return true
 	}
@@ -610,6 +693,25 @@ func applyBilateralTransformsToValue(transforms []TransformConstructor, lhs Expr
 	return cur
 }
 
+func (l *BuiltinLookup) isUUIDTextTarget() bool {
+	if l.Lhs == nil {
+		return false
+	}
+	outField, err := l.Lhs.GetOutputField()
+	if err != nil || outField == nil {
+		return false
+	}
+	if outField.InternalType() == "UUIDField" {
+		return true
+	}
+	if fk, ok := asFK(outField); ok {
+		if tf := fk.resolveTargetField(); tf != nil && tf.InternalType() == "UUIDField" {
+			return true
+		}
+	}
+	return false
+}
+
 // ProcessRHS compiles or prepares the lookup's RHS value/expression (applying bilateral transforms if any).
 func (l *BuiltinLookup) ProcessRHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	return l.processRHS(compiler, b)
@@ -641,6 +743,7 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		}
 		return rhsSQL, params, nil
 	}
+	stripUUIDHyphens := b != nil && !b.Features().HasNativeUUIDField() && l.isUUIDTextTarget() && !isBinaryComparisonLookup(l.Name)
 	if expr, ok := l.Rhs.(Expression); ok {
 		if b != nil && b.Vendor() == "postgresql" && l.Name == "exact" {
 			if tr, ok := l.Lhs.(*Transform); ok && tr.IsJSONKeyTransform {
@@ -650,9 +753,17 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 				}
 			}
 		}
+		if isKeyTextLookupName(l.Name) {
+			if rhsTr, ok := isJSONKeyTransform(expr); ok && !rhsTr.JSONAsText {
+				expr = asTextKeyTransform(rhsTr)
+			}
+		}
 		rhsSQL, params, err := compiler.Compile(expr)
 		if err != nil {
 			return "", nil, err
+		}
+		if stripUUIDHyphens {
+			rhsSQL = fmt.Sprintf("REPLACE(%s, '-', '')", rhsSQL)
 		}
 		if expr.Conditional() && isBinaryComparisonLookup(l.Name) {
 			rhsSQL = "(" + rhsSQL + ")"
@@ -664,6 +775,9 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		return sq.AsSQL(compiler, b)
 	}
 	val := l.Rhs
+	if stripUUIDHyphens && val != nil {
+		val = strings.ReplaceAll(fmt.Sprint(val), "-", "")
+	}
 	switch l.Name {
 	case "iexact":
 		s := fmt.Sprint(val)
@@ -689,6 +803,9 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		return "NULL", nil, nil
 	}
 	ph := compiler.NextPlaceholder()
+	if b != nil && b.Vendor() == "postgresql" && isJSONFieldExpr(l.Lhs) && isKeyNumericLookupName(l.Name) {
+		ph = ph + "::jsonb"
+	}
 	if l.Name == "exact" && b != nil && b.Vendor() == "sqlite" {
 		if tr, ok := l.Lhs.(*Transform); ok && tr.IsJSONKeyTransform {
 			return fmt.Sprintf("JSON_EXTRACT(%s, '$')", ph), []any{val}, nil
@@ -1101,35 +1218,37 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		return "", nil, dberr.ErrEmptyResultSet
 	}
 
-	lhsSQL, params, err := l.processLHS(compiler, b)
-	if err != nil {
-		return "", nil, err
-	}
+	_, isJSONKeyTr := isJSONKeyTransform(l.Lhs)
+	isTopJSON := !isJSONKeyTr && isJSONFieldExpr(l.Lhs)
 
-	var exprPlaceholders []string
-	var exprParams []any
-	var scalarItems []any
+	type inPart struct {
+		isExpr bool
+		expr   Expression
+		scalar any
+	}
+	var parts []inPart
 	for _, item := range items {
 		if item == nil {
+			if isJSONKeyTr || isTopJSON {
+				parts = append(parts, inPart{scalar: "null"})
+			}
 			continue
 		}
 		if len(bilateral) > 0 {
 			trExpr := applyBilateralTransformsToValue(bilateral, l.Lhs, item)
-			esql, ep, err := compiler.Compile(trExpr)
-			if err != nil {
-				return "", nil, err
-			}
-			exprPlaceholders = append(exprPlaceholders, esql)
-			exprParams = append(exprParams, ep...)
+			parts = append(parts, inPart{isExpr: true, expr: trExpr})
 			continue
 		}
 		if expr, ok := item.(Expression); ok {
-			esql, ep, err := compiler.Compile(expr)
+			parts = append(parts, inPart{isExpr: true, expr: expr})
+			continue
+		}
+		if isJSONKeyTr || isTopJSON {
+			rawJSON, err := marshalJSONLookupValue(item)
 			if err != nil {
 				return "", nil, err
 			}
-			exprPlaceholders = append(exprPlaceholders, esql)
-			exprParams = append(exprParams, ep...)
+			parts = append(parts, inPart{scalar: rawJSON})
 			continue
 		}
 		prep, err := l.prepRHSValue(b, item)
@@ -1139,18 +1258,50 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		if prep == nil {
 			continue
 		}
-		scalarItems = append(scalarItems, prep)
+		parts = append(parts, inPart{scalar: prep})
 	}
-	if len(exprPlaceholders) == 0 && len(scalarItems) == 0 {
+	if len(parts) == 0 {
 		return "", nil, dberr.ErrEmptyResultSet
 	}
 
-	placeholders := make([]string, 0, len(exprPlaceholders)+len(scalarItems))
-	placeholders = append(placeholders, exprPlaceholders...)
-	params = append(params, exprParams...)
-	for _, prep := range scalarItems {
-		placeholders = append(placeholders, compiler.NextPlaceholder())
-		params = append(params, prep)
+	lhsSQL, params, err := l.processLHS(compiler, b)
+	if err != nil {
+		return "", nil, err
+	}
+	if isTopJSON && b != nil && b.Vendor() == "sqlite" {
+		lhsSQL = fmt.Sprintf("JSON(%s)", lhsSQL)
+	}
+	placeholders := make([]string, 0, len(parts))
+	for _, pt := range parts {
+		if pt.isExpr {
+			esql, ep, err := compiler.Compile(pt.expr)
+			if err != nil {
+				return "", nil, err
+			}
+			placeholders = append(placeholders, esql)
+			params = append(params, ep...)
+			continue
+		}
+		ph := compiler.NextPlaceholder()
+		if isJSONKeyTr || isTopJSON {
+			if b != nil && b.Vendor() == "postgresql" {
+				placeholders = append(placeholders, ph+"::jsonb")
+			} else if isTopJSON && (b == nil || b.Vendor() == "sqlite") {
+				placeholders = append(placeholders, fmt.Sprintf("JSON(%s)", ph))
+			} else if isJSONKeyTr && (b == nil || b.Vendor() == "sqlite") {
+				s, _ := pt.scalar.(string)
+				if s == "null" || s == "true" || s == "false" {
+					placeholders = append(placeholders, ph)
+				} else {
+					placeholders = append(placeholders, fmt.Sprintf("JSON_EXTRACT(%s, '$')", ph))
+				}
+			} else {
+				placeholders = append(placeholders, ph)
+			}
+		} else {
+			placeholders = append(placeholders, ph)
+		}
+		params = append(params, pt.scalar)
 	}
 	return fmt.Sprintf("%s IN (%s)", lhsSQL, strings.Join(placeholders, ", ")), params, nil
 }
@@ -1355,6 +1506,19 @@ func (l *IsNullLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, 
 		}
 		return "", nil, dberr.ErrEmptyResultSet
 	}
+	if tr, ok := isJSONKeyTransform(l.Lhs); ok && (b == nil || b.Vendor() == "sqlite") {
+		root, keys := collectJSONKeyChain(tr)
+		lhsSQL, params, err := compiler.Compile(root)
+		if err != nil {
+			return "", nil, err
+		}
+		jsonPath := compileJSONPath(keys)
+		ph := compiler.NextPlaceholder()
+		if isNull {
+			return fmt.Sprintf("JSON_TYPE(%s, %s) IS NULL", lhsSQL, ph), append(params, jsonPath), nil
+		}
+		return fmt.Sprintf("JSON_TYPE(%s, %s) IS NOT NULL", lhsSQL, ph), append(params, jsonPath), nil
+	}
 	lhsSQL, params, err := l.processLHS(compiler, b)
 	if err != nil {
 		return "", nil, err
@@ -1482,6 +1646,8 @@ type Transform struct {
 	CustomTransforms   map[string]TransformConstructor
 	GetLookupHook      func(t *Transform, name string) (LookupConstructor, bool)
 	GetTransformHook   func(t *Transform, name string) (TransformConstructor, bool)
+	JSONAsText         bool
+	Err                error
 	CustomSQL          func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
 	ResolveOutputField func(t *Transform) (Field, error)
 }
@@ -1629,6 +1795,9 @@ func (t *Transform) GetGroupByCols() []*Col {
 }
 
 func (t *Transform) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if t.Err != nil {
+		return nil, t.Err
+	}
 	cp := *t
 	if t.Lhs != nil {
 		res, err := t.Lhs.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
@@ -1644,6 +1813,9 @@ func (t *Transform) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 }
 
 func (t *Transform) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if t.Err != nil {
+		return "", nil, t.Err
+	}
 	if t.CustomSQL != nil {
 		return t.CustomSQL(t, compiler, b)
 	}
@@ -1728,4 +1900,333 @@ func (t *Transform) Clone() Expression {
 		cp.Lhs = t.Lhs.Clone()
 	}
 	return &cp
+}
+
+// --- JSONField Lookups ---
+
+func isJSONFieldExpr(e Expression) bool {
+	if e == nil {
+		return false
+	}
+	outF, err := e.GetOutputField()
+	return err == nil && outF != nil && outF.InternalType() == "JSONField"
+}
+
+func isJSONKeyTransform(v any) (*Transform, bool) {
+	tr, ok := v.(*Transform)
+	if !ok || !tr.IsJSONKeyTransform {
+		return nil, false
+	}
+	return tr, true
+}
+
+func isKeyTextLookupName(name string) bool {
+	switch name {
+	case "iexact", "icontains", "startswith", "istartswith", "endswith", "iendswith", "regex", "iregex":
+		return true
+	}
+	return false
+}
+
+func isKeyNumericLookupName(name string) bool {
+	switch name {
+	case "gt", "gte", "lt", "lte":
+		return true
+	}
+	return false
+}
+
+func marshalJSONLookupValue(v any) (string, error) {
+	u, isNil, err := unwrapValue(v)
+	if err != nil {
+		return "", err
+	}
+	if isNil {
+		return "null", nil
+	}
+	if raw, ok := u.(json.RawMessage); ok {
+		return string(raw), nil
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(u); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+// JSONExactLookup implements Django's JSONExact / KeyTransformExact (treating nil RHS as JSON 'null').
+type JSONExactLookup struct {
+	BuiltinLookup
+}
+
+func newJSONExactLookup(lhs Expression, rhs any) Lookup {
+	return &JSONExactLookup{BuiltinLookup: *newBuiltinLookup("exact", lhs, rhs)}
+}
+
+func (l *JSONExactLookup) CanUseNoneAsRHS() bool { return true }
+
+func (l *JSONExactLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	res, err := l.BuiltinLookup.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	return &JSONExactLookup{BuiltinLookup: *res.(*BuiltinLookup)}, nil
+}
+
+func (l *JSONExactLookup) RelabeledClone(changeMap map[string]string) Expression {
+	res := l.BuiltinLookup.RelabeledClone(changeMap)
+	return &JSONExactLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+}
+
+func (l *JSONExactLookup) Clone() Expression {
+	res := l.BuiltinLookup.Clone()
+	return &JSONExactLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+}
+
+func (l *JSONExactLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if b != nil && !b.Features().SupportsJSONField() {
+		return "", nil, dberr.NewNotSupportedError("JSONFields are not supported on this database backend.", nil)
+	}
+	lhsSQL, params, err := l.processLHS(compiler, b)
+	if err != nil {
+		return "", nil, err
+	}
+	_, isKeyTr := isJSONKeyTransform(l.Lhs)
+
+	if expr, ok := l.Rhs.(Expression); ok {
+		rhsSQL, rhsParams, err := compiler.Compile(expr)
+		if err != nil {
+			return "", nil, err
+		}
+		if !isKeyTr && (b == nil || b.Vendor() == "sqlite") {
+			if _, isSubq := expr.(*Subquery); !isSubq {
+				lhsSQL = fmt.Sprintf("JSON(%s)", lhsSQL)
+				rhsSQL = fmt.Sprintf("JSON(%s)", rhsSQL)
+			}
+		}
+		return fmt.Sprintf("%s = %s", lhsSQL, rhsSQL), append(params, rhsParams...), nil
+	}
+
+	rawJSON, err := marshalJSONLookupValue(l.Rhs)
+	if err != nil {
+		return "", nil, err
+	}
+	ph := compiler.NextPlaceholder()
+	if b != nil && b.Vendor() == "postgresql" {
+		return fmt.Sprintf("%s = %s::jsonb", lhsSQL, ph), append(params, rawJSON), nil
+	}
+	if !isKeyTr && (b == nil || b.Vendor() == "sqlite") {
+		return fmt.Sprintf("JSON(%s) = JSON(%s)", lhsSQL, ph), append(params, rawJSON), nil
+	}
+	if b == nil || b.Vendor() == "sqlite" {
+		if rawJSON == "null" || rawJSON == "true" || rawJSON == "false" {
+			return fmt.Sprintf("%s = %s", lhsSQL, ph), append(params, rawJSON), nil
+		}
+		return fmt.Sprintf("%s = JSON_EXTRACT(%s, '$')", lhsSQL, ph), append(params, rawJSON), nil
+	}
+	return fmt.Sprintf("%s = JSON_EXTRACT(%s, '$')", lhsSQL, ph), append(params, rawJSON), nil
+}
+
+// JSONHasKeyLookup implements has_key, has_keys, and has_any_keys lookups for JSONField.
+type JSONHasKeyLookup struct {
+	BuiltinLookup
+}
+
+func newJSONHasKeyLookup(name string, lhs Expression, rhs any) *JSONHasKeyLookup {
+	return &JSONHasKeyLookup{BuiltinLookup: *newBuiltinLookup(name, lhs, rhs)}
+}
+
+func (l *JSONHasKeyLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	res, err := l.BuiltinLookup.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	return &JSONHasKeyLookup{BuiltinLookup: *res.(*BuiltinLookup)}, nil
+}
+
+func (l *JSONHasKeyLookup) RelabeledClone(changeMap map[string]string) Expression {
+	res := l.BuiltinLookup.RelabeledClone(changeMap)
+	return &JSONHasKeyLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+}
+
+func (l *JSONHasKeyLookup) Clone() Expression {
+	res := l.BuiltinLookup.Clone()
+	return &JSONHasKeyLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+}
+
+func (l *JSONHasKeyLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if b != nil && !b.Features().SupportsJSONField() {
+		return "", nil, dberr.NewNotSupportedError("JSONFields are not supported on this database backend.", nil)
+	}
+	root := l.Lhs
+	var prefixKeys []string
+	if tr, ok := isJSONKeyTransform(l.Lhs); ok {
+		root, prefixKeys = collectJSONKeyChain(tr)
+	}
+
+	var targetKeys []string
+	switch l.Name {
+	case "has_key":
+		if rhsTr, ok := isJSONKeyTransform(l.Rhs); ok {
+			_, rhsKeys := collectJSONKeyChain(rhsTr)
+			if len(rhsKeys) > 1 {
+				prefixKeys = append(prefixKeys, rhsKeys[:len(rhsKeys)-1]...)
+			}
+			if len(rhsKeys) > 0 {
+				targetKeys = []string{rhsKeys[len(rhsKeys)-1]}
+			}
+		} else if expr, ok := l.Rhs.(Expression); ok {
+			if b != nil && b.Vendor() == "postgresql" {
+				baseExpr := root
+				for _, k := range prefixKeys {
+					baseExpr = KeyTransform(k, baseExpr)
+				}
+				lhsSQL, params, err := compiler.Compile(baseExpr)
+				if err != nil {
+					return "", nil, err
+				}
+				rhsSQL, rhsParams, err := compiler.Compile(expr)
+				if err != nil {
+					return "", nil, err
+				}
+				return fmt.Sprintf("jsonb_exists((%s)::jsonb, (%s)::text)", lhsSQL, rhsSQL), append(params, rhsParams...), nil
+			}
+			targetKeys = []string{fmt.Sprint(l.Rhs)}
+		} else {
+			targetKeys = []string{fmt.Sprint(l.Rhs)}
+		}
+	case "has_keys", "has_any_keys":
+		items, ok := sliceToAny(l.Rhs)
+		if !ok {
+			return "", nil, dberr.NewFieldError(fmt.Sprintf("%s expects a slice of key strings", l.Name), nil)
+		}
+		if len(items) == 0 {
+			if l.Name == "has_any_keys" {
+				return "", nil, dberr.ErrEmptyResultSet
+			}
+			return "", nil, dberr.ErrFullResultSet
+		}
+		targetKeys = make([]string, len(items))
+		for i, it := range items {
+			targetKeys[i] = fmt.Sprint(it)
+		}
+	}
+
+	if b != nil && b.Vendor() == "postgresql" {
+		baseExpr := root
+		for _, k := range prefixKeys {
+			baseExpr = KeyTransform(k, baseExpr)
+		}
+		lhsSQL, params, err := compiler.Compile(baseExpr)
+		if err != nil {
+			return "", nil, err
+		}
+		ph := compiler.NextPlaceholder()
+		switch l.Name {
+		case "has_key":
+			return fmt.Sprintf("jsonb_exists((%s)::jsonb, %s)", lhsSQL, ph), append(params, targetKeys[0]), nil
+		case "has_keys":
+			return fmt.Sprintf("jsonb_exists_all((%s)::jsonb, %s::text[])", lhsSQL, ph), append(params, formatPGTextArray(targetKeys)), nil
+		case "has_any_keys":
+			return fmt.Sprintf("jsonb_exists_any((%s)::jsonb, %s::text[])", lhsSQL, ph), append(params, formatPGTextArray(targetKeys)), nil
+		}
+	}
+
+	var parts []string
+	var allParams []any
+	for _, k := range targetKeys {
+		fullKeys := append(append([]string(nil), prefixKeys...), k)
+		jsonPath := compileJSONPathObjectKeys(fullKeys)
+		lhsSQL, params, err := compiler.Compile(root)
+		if err != nil {
+			return "", nil, err
+		}
+		ph := compiler.NextPlaceholder()
+		if b != nil && b.Vendor() == "mysql" {
+			parts = append(parts, fmt.Sprintf("JSON_CONTAINS_PATH(%s, 'one', %s)", lhsSQL, ph))
+		} else {
+			parts = append(parts, fmt.Sprintf("JSON_TYPE(%s, %s) IS NOT NULL", lhsSQL, ph))
+		}
+		allParams = append(allParams, params...)
+		allParams = append(allParams, jsonPath)
+	}
+	joinOp := " AND "
+	if l.Name == "has_any_keys" {
+		joinOp = " OR "
+	}
+	if len(parts) == 1 {
+		return parts[0], allParams, nil
+	}
+	return "(" + strings.Join(parts, joinOp) + ")", allParams, nil
+}
+
+// JSONContainsLookup implements JSONField contains (@>) and contained_by (<@) lookups.
+type JSONContainsLookup struct {
+	BuiltinLookup
+}
+
+func newJSONContainsLookup(name string, lhs Expression, rhs any) Lookup {
+	return &JSONContainsLookup{BuiltinLookup: *newBuiltinLookup(name, lhs, rhs)}
+}
+
+func (l *JSONContainsLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	res, err := l.BuiltinLookup.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	return &JSONContainsLookup{BuiltinLookup: *res.(*BuiltinLookup)}, nil
+}
+
+func (l *JSONContainsLookup) RelabeledClone(changeMap map[string]string) Expression {
+	res := l.BuiltinLookup.RelabeledClone(changeMap)
+	return &JSONContainsLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+}
+
+func (l *JSONContainsLookup) Clone() Expression {
+	res := l.BuiltinLookup.Clone()
+	return &JSONContainsLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+}
+
+func (l *JSONContainsLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if b != nil && !b.Features().SupportsJSONFieldContains() {
+		return "", nil, dberr.NewNotSupportedError(fmt.Sprintf("%s lookup is not supported on this database backend.", l.Name), nil)
+	}
+	lhsSQL, params, err := l.processLHS(compiler, b)
+	if err != nil {
+		return "", nil, err
+	}
+	var rhsSQL string
+	var rhsParams []any
+	if expr, ok := l.Rhs.(Expression); ok {
+		rhsSQL, rhsParams, err = compiler.Compile(expr)
+		if err != nil {
+			return "", nil, err
+		}
+	} else {
+		rawJSON, err := marshalJSONLookupValue(l.Rhs)
+		if err != nil {
+			return "", nil, err
+		}
+		ph := compiler.NextPlaceholder()
+		if b != nil && b.Vendor() == "postgresql" {
+			rhsSQL = ph + "::jsonb"
+		} else {
+			rhsSQL = ph
+		}
+		rhsParams = []any{rawJSON}
+	}
+	params = append(params, rhsParams...)
+	if b != nil && b.Vendor() == "postgresql" {
+		op := "@>"
+		if l.Name == "contained_by" {
+			op = "<@"
+		}
+		return fmt.Sprintf("(%s %s %s)", lhsSQL, op, rhsSQL), params, nil
+	}
+	if l.Name == "contained_by" {
+		return fmt.Sprintf("JSON_CONTAINS(%s, %s)", rhsSQL, lhsSQL), params, nil
+	}
+	return fmt.Sprintf("JSON_CONTAINS(%s, %s)", lhsSQL, rhsSQL), params, nil
 }

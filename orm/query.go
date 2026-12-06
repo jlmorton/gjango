@@ -1136,7 +1136,7 @@ func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct
 		}
 		expr := ann.Clone()
 		for _, trName := range parts[i:] {
-			trCtor, ok := transformRegistryLookup(trName)
+			trCtor, ok := resolveFieldTransform(expr, nil, trName)
 			if !ok {
 				return nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q", trName), nil)
 			}
@@ -1262,17 +1262,19 @@ func (q *Query) buildLookupWithField(lookups []string, lhs Expression, initialFi
 		}
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
-			if lookupName == "exact" || lookupName == "iexact" {
-				return newIsNullLookup(curLHS, true), nil
-			}
 			if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); ok && canNone.CanUseNoneAsRHS() {
 				return l, nil
+			}
+			if lookupName == "exact" || lookupName == "iexact" {
+				return newIsNullLookup(curLHS, true), nil
 			}
 			return nil, dberr.NewFieldError("Cannot use None as a query value", nil)
 		}
 		if (lookupName == "exact" || lookupName == "iexact") && outField != nil && !isRHSQueryOrExpr(rhs) {
 			if prep, err := outField.GetPrepValue(rhs); err == nil && prep == nil {
-				return newIsNullLookup(curLHS, true), nil
+				if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); !ok || !canNone.CanUseNoneAsRHS() {
+					return newIsNullLookup(curLHS, true), nil
+				}
 			}
 		}
 		return l, nil
@@ -1283,14 +1285,18 @@ func (q *Query) buildLookupWithField(lookups []string, lhs Expression, initialFi
 		if len(bilateralTransformsFor(curLHS)) > 0 && isSubqueryRHS(rhs) {
 			return nil, dberr.NewNotSupportedError("Bilateral transformations on nested querysets are not implemented.", nil)
 		}
-		if rhs == nil {
-			return newIsNullLookup(curLHS, true), nil
-		}
 		ctor, okExact := resolveFieldLookup(curLHS, nil, "exact")
 		if !okExact || ctor == nil {
 			return nil, unsupportedLookupError(curLHS, nil, []string{"exact"}, "exact", false)
 		}
-		return ctor(curLHS, rhs), nil
+		l := ctor(curLHS, rhs)
+		if rhs == nil {
+			if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); ok && canNone.CanUseNoneAsRHS() {
+				return l, nil
+			}
+			return newIsNullLookup(curLHS, true), nil
+		}
+		return l, nil
 	}
 	return nil, unsupportedLookupError(curLHS, stepField, []string{lookupName}, lookupName, isRevRel && isFirstStep)
 }

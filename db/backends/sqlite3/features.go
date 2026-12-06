@@ -35,6 +35,7 @@ func NewFeatures() SQLiteFeatures {
 	f.HasSupportsTimezones = false
 	f.HasSupportsTemporalSubtraction = true
 	f.HasSupportsUnlimitedCharField = true
+	f.HasSupportsJSONFieldContains = false
 
 	// Locking
 	f.HasSupportsSelectForUpdate = false
