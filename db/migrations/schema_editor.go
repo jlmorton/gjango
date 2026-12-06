@@ -564,6 +564,9 @@ func (e *DjangoSchemaEditor) AddIndex(ctx context.Context, meta *orm.ModelMeta, 
 		if f := e.features(); f != nil && !f.SupportsExpressionIndexes() {
 			return nil
 		}
+		if err := validateIndexExpressions(idx.Expressions); err != nil {
+			return err
+		}
 	}
 	if idx.Condition != nil {
 		if f := e.features(); f != nil && !f.SupportsPartialIndexes() {
@@ -575,6 +578,35 @@ func (e *DjangoSchemaEditor) AddIndex(ctx context.Context, meta *orm.ModelMeta, 
 		return err
 	}
 	return e.execCreateIndex(ctx, meta.DBTable, spec)
+}
+
+func validateIndexExpressions(exprs []orm.Expression) error {
+	for _, ex := range exprs {
+		if ob, ok := ex.(*orm.OrderBy); ok {
+			if containsOrderByExpr(ob.Expr) {
+				return dberr.NewFieldError("Multiple references to OrderBy can't be used in an indexed expression.", nil)
+			}
+		} else if containsOrderByExpr(ex) {
+			return dberr.NewFieldError("OrderBy must be topmost expressions in an indexed expression.", nil)
+		}
+	}
+	return nil
+}
+
+func containsOrderByExpr(ex orm.Expression) bool {
+	switch v := ex.(type) {
+	case *orm.OrderBy:
+		return true
+	case *orm.Func:
+		for _, sub := range v.Expressions {
+			if containsOrderByExpr(sub) {
+				return true
+			}
+		}
+	case *orm.CombinedExpression:
+		return containsOrderByExpr(v.LHS) || containsOrderByExpr(v.RHS)
+	}
+	return false
 }
 
 // RemoveIndex drops idx from meta's table.
@@ -636,6 +668,23 @@ func (e *DjangoSchemaEditor) AddConstraint(ctx context.Context, meta *orm.ModelM
 		}
 	}
 
+	if e.vendor() == "sqlite" && !(con.Kind == backend.ConstraintUnique && (con.Condition != nil || len(con.Expressions) > 0 || len(con.Include) > 0 || con.Deferrable != "")) {
+		remakeMeta := *meta
+		consCopy := make([]orm.ConstraintDef, 0, len(meta.Constraints)+1)
+		found := false
+		for _, existing := range meta.Constraints {
+			if existing.Name == con.Name && con.Name != "" {
+				found = true
+			}
+			consCopy = append(consCopy, existing)
+		}
+		if !found {
+			consCopy = append(consCopy, con)
+		}
+		remakeMeta.Constraints = consCopy
+		return e.sqliteRemakeTable(ctx, &remakeMeta, sqliteRemakeOpts{})
+	}
+
 	tmpMeta := *meta
 	tmpMeta.Constraints = []orm.ConstraintDef{con}
 	tmpMeta.Indexes = nil
@@ -672,6 +721,18 @@ func (e *DjangoSchemaEditor) RemoveConstraint(ctx context.Context, meta *orm.Mod
 			return nil
 		}
 	}
+	if e.vendor() == "sqlite" && !(con.Kind == backend.ConstraintUnique && (con.Condition != nil || len(con.Expressions) > 0 || len(con.Include) > 0 || con.Deferrable != "")) {
+		remakeMeta := *meta
+		filtered := make([]orm.ConstraintDef, 0, len(meta.Constraints))
+		for _, existing := range meta.Constraints {
+			if existing.Name == con.Name && con.Name != "" {
+				continue
+			}
+			filtered = append(filtered, existing)
+		}
+		remakeMeta.Constraints = filtered
+		return e.sqliteRemakeTable(ctx, &remakeMeta, sqliteRemakeOpts{})
+	}
 	if con.Kind == backend.ConstraintUnique && (con.Condition != nil || len(con.Expressions) > 0) {
 		return e.execDropIndex(ctx, meta.DBTable, con.Name)
 	}
@@ -689,6 +750,23 @@ func (e *DjangoSchemaEditor) AlterUniqueTogether(ctx context.Context, meta *orm.
 	for _, g := range newUT {
 		cols := e.resolveColumns(meta, g)
 		newMap[strings.Join(cols, "\x00")] = cols
+	}
+	if e.vendor() == "sqlite" {
+		changed := len(oldMap) != len(newMap)
+		if !changed {
+			for k := range oldMap {
+				if _, ok := newMap[k]; !ok {
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed {
+			return nil
+		}
+		remakeMeta := *meta
+		remakeMeta.UniqueTogether = newUT
+		return e.sqliteRemakeTable(ctx, &remakeMeta, sqliteRemakeOpts{})
 	}
 	for k, cols := range oldMap {
 		if _, keep := newMap[k]; !keep {
@@ -931,6 +1009,9 @@ func (e *DjangoSchemaEditor) AlterField(ctx context.Context, meta *orm.ModelMeta
 
 	oldM2M, oldIsM2M := oldField.(*orm.ManyToManyField)
 	newM2M, newIsM2M := newField.(*orm.ManyToManyField)
+	if oldIsM2M != newIsM2M {
+		return dberr.NewFieldError(fmt.Sprintf("Cannot alter field %s into %s - they are not compatible types (you cannot alter to or from M2M fields, or add or remove through= on M2M fields)", oldField.Name(), newField.Name()), nil)
+	}
 	if oldIsM2M && newIsM2M {
 		return e.alterManyToMany(ctx, meta, oldM2M, newM2M, strict)
 	}
@@ -1032,11 +1113,8 @@ func (e *DjangoSchemaEditor) alterManyToMany(ctx context.Context, meta *orm.Mode
 		}
 		return nil
 	}
-	if oldAuto && !newAuto {
-		return e.DeleteModel(ctx, oldM2M.Through)
-	}
-	if !oldAuto && newAuto {
-		return e.CreateModel(ctx, newM2M.Through)
+	if oldAuto != newAuto {
+		return dberr.NewFieldError(fmt.Sprintf("Cannot alter field %s into %s - they are not compatible types (you cannot alter to or from M2M fields, or add or remove through= on M2M fields)", oldM2M.Name(), newM2M.Name()), nil)
 	}
 	return nil
 }
@@ -1604,6 +1682,13 @@ func (e *DjangoSchemaEditor) sqliteRemakeTable(ctx context.Context, meta *orm.Mo
 	if err != nil {
 		return err
 	}
+	for i, f := range tmpMeta.LocalConcreteFields {
+		if i < len(spec.Columns) {
+			if resolved, rErr := e.resolveEffectiveColumnSpec(tmpMeta, f); rErr == nil {
+				spec.Columns[i] = resolved
+			}
+		}
+	}
 	for i := range spec.Columns {
 		if spec.Columns[i].DBDefaultSQL == "" {
 			spec.Columns[i].HasDefault = false
@@ -1613,8 +1698,8 @@ func (e *DjangoSchemaEditor) sqliteRemakeTable(ctx context.Context, meta *orm.Mo
 	spec.Indexes = nil
 	// Recompute UniqueTogether constraint names against original meta.DBTable so names stay stable.
 	for i := range spec.Constraints {
-		if spec.Constraints[i].Type == backend.ConstraintUnique && strings.HasPrefix(spec.Constraints[i].Name, tmpTable+"_") {
-			spec.Constraints[i].Name = rawTbl + strings.TrimPrefix(spec.Constraints[i].Name, tmpTable)
+		if spec.Constraints[i].Type == backend.ConstraintUnique && strings.HasPrefix(spec.Constraints[i].Name, tmpTable+"_") && strings.HasSuffix(spec.Constraints[i].Name, "_uniq") {
+			spec.Constraints[i].Name = e.CreateIndexName(meta.DBTable, spec.Constraints[i].Columns, "_uniq")
 		}
 	}
 
@@ -1673,10 +1758,36 @@ func (e *DjangoSchemaEditor) sqliteRemakeTable(ctx context.Context, meta *orm.Mo
 	if err != nil {
 		return err
 	}
-	for _, idx := range restoredSpec.Indexes {
-		if len(idx.Columns) == 1 && !idx.Unique && idx.Where == "" && len(idx.Expressions) == 0 {
-			idx.Name = e.CreateIndexName(meta.DBTable, idx.Columns, "")
+	var explicitIndexes []backend.IndexSpec
+	for _, idx := range newIdxs {
+		is, err := orm.IndexSpecFromDef(e.Backend, restoredMeta, idx)
+		if err != nil {
+			return err
 		}
+		explicitIndexes = append(explicitIndexes, is)
+	}
+	var fieldIndexes []backend.IndexSpec
+	for _, f := range restoredMeta.LocalConcreteFields {
+		fieldIndexes = append(fieldIndexes, e.fieldIndexesForCreate(ctx, restoredMeta, f)...)
+	}
+	var constraintIndexes []backend.IndexSpec
+	endOfSpecial := len(restoredSpec.Indexes) - len(newIdxs)
+	for _, idx := range restoredSpec.Indexes[:maxInt(0, endOfSpecial)] {
+		if idx.Unique && (idx.Where != "" || len(idx.Expressions) > 0) {
+			constraintIndexes = append(constraintIndexes, idx)
+		}
+	}
+	for _, idx := range constraintIndexes {
+		if err := e.execCreateIndex(ctx, meta.DBTable, idx); err != nil {
+			return err
+		}
+	}
+	for _, idx := range fieldIndexes {
+		if err := e.execCreateIndex(ctx, meta.DBTable, idx); err != nil {
+			return err
+		}
+	}
+	for _, idx := range explicitIndexes {
 		if err := e.execCreateIndex(ctx, meta.DBTable, idx); err != nil {
 			return err
 		}
@@ -1835,6 +1946,9 @@ func (e *DjangoSchemaEditor) deleteComposedConstraint(ctx context.Context, meta 
 				matched = append(matched, name)
 			}
 		}
+	}
+	if e.vendor() == "sqlite" && isUnique {
+		return e.sqliteRemakeTable(ctx, meta, sqliteRemakeOpts{})
 	}
 	if len(matched) == 0 && e.vendor() == "sqlite" && isUnique {
 		return e.sqliteRemakeTable(ctx, meta, sqliteRemakeOpts{})
