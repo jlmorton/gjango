@@ -1,9 +1,13 @@
 package model_fields
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"sync/atomic"
 
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/types"
 	"github.com/jlmorton/gjango/orm"
 )
 
@@ -139,4 +143,150 @@ func init() {
 	if ff, ok := lookupField(DocumentMeta, "myfile").(*orm.FileField); ok {
 		ff.UploadTo = "unused"
 	}
+
+	if jf, ok := lookupField(NullableJSONModelMeta, "value_custom").(*orm.JSONField); ok {
+		jf.EncoderName = "DjangoJSONEncoder"
+		jf.Encoder = djangoJSONEncoder
+		jf.DecoderName = "CustomJSONDecoder"
+		jf.Decoder = customJSONDecoder
+	}
+
+	if jf, ok := lookupField(CustomSerializationJSONModelMeta, "json_field").(*orm.JSONField); ok {
+		wrapped := &stringifiedJSONField{JSONField: jf}
+		for i, f := range CustomSerializationJSONModelMeta.LocalFields {
+			if f == jf {
+				CustomSerializationJSONModelMeta.LocalFields[i] = wrapped
+			}
+		}
+		for i, f := range CustomSerializationJSONModelMeta.ConcreteFields {
+			if f == jf {
+				CustomSerializationJSONModelMeta.ConcreteFields[i] = wrapped
+			}
+		}
+		for i, f := range CustomSerializationJSONModelMeta.Fields {
+			if f == jf {
+				CustomSerializationJSONModelMeta.Fields[i] = wrapped
+			}
+		}
+		for i, f := range CustomSerializationJSONModelMeta.LocalConcreteFields {
+			if f == jf {
+				CustomSerializationJSONModelMeta.LocalConcreteFields[i] = wrapped
+			}
+		}
+	}
+}
+
+func toJSONReadyWithDjangoEncoder(v any) any {
+	switch x := v.(type) {
+	case types.UUID:
+		return x.String()
+	case *types.UUID:
+		if x == nil {
+			return nil
+		}
+		return x.String()
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = toJSONReadyWithDjangoEncoder(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = toJSONReadyWithDjangoEncoder(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func djangoJSONEncoder(v any) ([]byte, error) {
+	ready := toJSONReadyWithDjangoEncoder(v)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(ready); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func convertCustomJSONDecoded(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		if rawUUID, ok := x["uuid"]; ok {
+			if s, ok := rawUUID.(string); ok {
+				if parsed, err := types.ParseUUID(s); err == nil {
+					x["uuid"] = parsed
+				}
+			}
+		}
+		for k, val := range x {
+			if k != "uuid" {
+				x[k] = convertCustomJSONDecoded(val)
+			}
+		}
+		return x
+	case []any:
+		for i, val := range x {
+			x[i] = convertCustomJSONDecoded(val)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func customJSONDecoder(data []byte) (any, error) {
+	var out any
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return convertCustomJSONDecoded(out), nil
+}
+
+type stringifiedJSONField struct {
+	*orm.JSONField
+}
+
+func (f *stringifiedJSONField) Clone() orm.Field {
+	return &stringifiedJSONField{JSONField: f.JSONField.Clone().(*orm.JSONField)}
+}
+
+func (f *stringifiedJSONField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := orm.UnwrapValue(val)
+	if err != nil {
+		return nil, err
+	}
+	if isNil {
+		return "null", nil
+	}
+	b, err := json.Marshal(u)
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+func (f *stringifiedJSONField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if !prepared {
+		p, err := f.GetPrepValue(val)
+		if err != nil {
+			return nil, err
+		}
+		val = p
+	}
+	return f.JSONField.GetDBPrepValue(val, b, false)
+}
+
+func (f *stringifiedJSONField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	if _, ok := val.(orm.Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
 }
