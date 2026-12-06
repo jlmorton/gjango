@@ -72,6 +72,7 @@ type Query struct {
 	Subquery           bool
 	OuterQuery         *Query
 	BaseTable          string
+	UsingAlias         string
 }
 
 // NewQuery creates a new Query rooted at model meta.
@@ -808,6 +809,9 @@ func (q *Query) availableFieldChoices(opts *ModelMeta) []string {
 		for k := range q.FilteredRelations {
 			add(k)
 		}
+		for k := range q.ExtraSelect {
+			add(k)
+		}
 	}
 	choices := make([]string, 0, len(seen))
 	for k := range seen {
@@ -857,7 +861,17 @@ func (q *Query) SetupJoins(names []string, opts *ModelMeta, alias string, canReu
 			expr = field.GetCol(targetAlias)
 		}
 		for _, trName := range transforms {
-			trCtor, ok := transformRegistryLookup(trName)
+			var trCtor TransformConstructor
+			var ok bool
+			if outF, err := expr.GetOutputField(); err == nil && outF != nil {
+				trCtor, ok = outF.GetTransform(trName)
+			}
+			if !ok && finalField != nil {
+				trCtor, ok = finalField.GetTransform(trName)
+			}
+			if !ok {
+				trCtor, ok = transformRegistryLookup(trName)
+			}
 			if !ok {
 				if lastErr != nil {
 					return nil, lastErr
@@ -1019,29 +1033,270 @@ func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct
 	return expr, nil
 }
 
+// BuildLookup resolves trailing transforms and lookupName on lhs against rhs.
+func (q *Query) BuildLookup(lookups []string, lhs Expression, rhs any) (Lookup, error) {
+	return q.buildLookup(lookups, lhs, rhs)
+}
+
+func resolveFieldLookup(lhs Expression, field Field, name string) (LookupConstructor, bool) {
+	if lhs != nil {
+		if outF, err := lhs.GetOutputField(); err == nil && outF != nil {
+			if c, ok := outF.GetLookup(name); ok {
+				return c, true
+			}
+		}
+	}
+	if field != nil {
+		if c, ok := field.GetLookup(name); ok {
+			return c, true
+		}
+	}
+	return lookupRegistryLookup(name)
+}
+
+func resolveFieldTransform(lhs Expression, field Field, name string) (TransformConstructor, bool) {
+	if lhs != nil {
+		if outF, err := lhs.GetOutputField(); err == nil && outF != nil {
+			if c, ok := outF.GetTransform(name); ok {
+				return c, true
+			}
+		}
+	}
+	if field != nil {
+		if c, ok := field.GetTransform(name); ok {
+			return c, true
+		}
+	}
+	return transformRegistryLookup(name)
+}
+
 func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, error) {
 	if len(lookups) == 0 {
 		lookups = []string{"exact"}
 	}
 	curLHS := lhs
-	for _, trName := range lookups[:len(lookups)-1] {
-		trCtor, ok := transformRegistryLookup(trName)
+	for i, trName := range lookups[:len(lookups)-1] {
+		trCtor, ok := resolveFieldTransform(curLHS, nil, trName)
 		if !ok {
-			return nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q", trName), nil)
+			return nil, unsupportedLookupError(curLHS, nil, lookups[i:], trName, false)
 		}
 		curLHS = trCtor(curLHS)
 	}
 	lookupName := lookups[len(lookups)-1]
-	if ctor, ok := lookupRegistryLookup(lookupName); ok {
-		return ctor(curLHS, rhs), nil
+	var outField Field
+	if curLHS != nil {
+		outField, _ = curLHS.GetOutputField()
+	}
+
+	if ctor, ok := resolveFieldLookup(curLHS, nil, lookupName); ok {
+		l := ctor(curLHS, rhs)
+		if rhs == nil {
+			if lookupName == "exact" || lookupName == "iexact" {
+				return newIsNullLookup(curLHS, true), nil
+			}
+			if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); ok && canNone.CanUseNoneAsRHS() {
+				return l, nil
+			}
+			return nil, dberr.NewFieldError("Cannot use None as a query value", nil)
+		}
+		if (lookupName == "exact" || lookupName == "iexact") && outField != nil && !isRHSQueryOrExpr(rhs) {
+			if prep, err := outField.GetPrepValue(rhs); err == nil && prep == nil {
+				return newIsNullLookup(curLHS, true), nil
+			}
+		}
+		return l, nil
 	}
 	// If the trailing token is itself a transform, treat it as transform + exact.
-	if trCtor, ok := transformRegistryLookup(lookupName); ok {
+	if trCtor, ok := resolveFieldTransform(curLHS, nil, lookupName); ok {
 		curLHS = trCtor(curLHS)
-		ctor, _ := lookupRegistryLookup("exact")
+		if rhs == nil {
+			return newIsNullLookup(curLHS, true), nil
+		}
+		ctor, _ := resolveFieldLookup(curLHS, nil, "exact")
 		return ctor(curLHS, rhs), nil
 	}
-	return nil, dberr.NewFieldError(fmt.Sprintf("Unsupported lookup %q", lookupName), nil)
+	return nil, unsupportedLookupError(curLHS, nil, []string{lookupName}, lookupName, false)
+}
+
+func isRHSQueryOrExpr(rhs any) bool {
+	switch rhs.(type) {
+	case Expression, *Query, QItem:
+		return true
+	}
+	if _, ok := rhs.(interface{ RawQuery() *Query }); ok {
+		return true
+	}
+	return false
+}
+
+func availableLookupNames(f Field) []string {
+	var names []string
+	seen := make(map[string]struct{})
+	add := func(n string) {
+		if _, ok := seen[n]; !ok {
+			seen[n] = struct{}{}
+			names = append(names, n)
+		}
+	}
+	var isRel bool
+	if f != nil {
+		switch f.InternalType() {
+		case "ForeignKey", "OneToOneField", "ManyToManyField", "ForeignObject":
+			isRel = true
+		}
+		if bf := extractBaseField(f); bf != nil {
+			for k := range bf.CustomLookups {
+				add(k)
+			}
+			for k := range bf.CustomTransforms {
+				add(k)
+			}
+		}
+	}
+	if isRel {
+		for _, k := range []string{"exact", "in", "isnull", "gt", "gte", "lt", "lte"} {
+			add(k)
+		}
+	} else {
+		for k := range builtinLookups {
+			add(k)
+		}
+		for k := range builtinTransforms {
+			add(k)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func extractBaseField(f Field) *BaseField {
+	switch v := f.(type) {
+	case *CharField:
+		return &v.BaseField
+	case *TextField:
+		return &v.BaseField
+	case *SlugField:
+		return &v.BaseField
+	case *IntegerField:
+		return &v.BaseField
+	case *AutoField:
+		return &v.BaseField
+	case *BigAutoField:
+		return &v.BaseField
+	case *BigIntegerField:
+		return &v.BaseField
+	case *SmallIntegerField:
+		return &v.BaseField
+	case *PositiveIntegerField:
+		return &v.BaseField
+	case *PositiveSmallIntegerField:
+		return &v.BaseField
+	case *DateTimeField:
+		return &v.BaseField
+	case *DateField:
+		return &v.BaseField
+	case *TimeField:
+		return &v.BaseField
+	case *FloatField:
+		return &v.BaseField
+	case *DecimalField:
+		return &v.BaseField
+	case *BooleanField:
+		return &v.BaseField
+	case *ForeignKey:
+		return &v.BaseField
+	case *OneToOneField:
+		return &v.BaseField
+	case *ManyToManyField:
+		return &v.BaseField
+	}
+	return nil
+}
+
+func unsupportedLookupError(lhs Expression, field Field, rest []string, badToken string, isReverseRel bool) error {
+	var f Field
+	if field != nil {
+		f = field
+	} else if lhs != nil {
+		f, _ = lhs.GetOutputField()
+	}
+	typeName := "Field"
+	if isReverseRel {
+		typeName = "ManyToOneRel"
+	} else if f != nil {
+		typeName = f.InternalType()
+		if typeName == "ManyToManyField" {
+			typeName = "ForeignKey"
+		}
+	}
+	fullRest := strings.Join(rest, LookupSep)
+	matches := closeLookupMatches(badToken, availableLookupNames(f))
+	suggestion := "."
+	if len(matches) > 0 {
+		suggestion = fmt.Sprintf(", perhaps you meant %s?", strings.Join(matches, " or "))
+	}
+	return dberr.NewFieldError(fmt.Sprintf("Unsupported lookup '%s' for %s or join on the field not permitted%s", fullRest, typeName, suggestion), nil)
+}
+
+func closeLookupMatches(word string, possibilities []string) []string {
+	type scored struct {
+		name  string
+		score float64
+	}
+	var hits []scored
+	for _, p := range possibilities {
+		s := sequenceSimilarity(word, p)
+		if s >= 0.6 {
+			hits = append(hits, scored{name: p, score: s})
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].name < hits[j].name
+	})
+	if len(hits) > 3 {
+		hits = hits[:3]
+	}
+	out := make([]string, len(hits))
+	for i, h := range hits {
+		out[i] = h.name
+	}
+	return out
+}
+
+func sequenceSimilarity(a, b string) float64 {
+	if a == "" && b == "" {
+		return 1.0
+	}
+	if a == "" || b == "" {
+		return 0.0
+	}
+	matches := countMatchingChars(a, b)
+	return 2.0 * float64(matches) / float64(len(a)+len(b))
+}
+
+func countMatchingChars(a, b string) int {
+	bestLen := 0
+	bestI, bestJ := 0, 0
+	for i := 0; i < len(a); i++ {
+		for j := 0; j < len(b); j++ {
+			k := 0
+			for i+k < len(a) && j+k < len(b) && a[i+k] == b[j+k] {
+				k++
+			}
+			if k > bestLen {
+				bestLen = k
+				bestI = i
+				bestJ = j
+			}
+		}
+	}
+	if bestLen == 0 {
+		return 0
+	}
+	return bestLen + countMatchingChars(a[:bestI], b[:bestJ]) + countMatchingChars(a[bestI+bestLen:], b[bestJ+bestLen:])
 }
 
 // AddQ adds a QNode to the query's WHERE clause, updating join types via JoinPromoter.
@@ -1222,20 +1477,64 @@ func (q *Query) buildFilterPredicate(
 	alias := q.GetInitialAlias()
 	allowMany := !branchNegated || !splitSubq
 
-	var joinInfo *JoinInfo
-	// Try splitting trailing lookup first if len(parts) > 1 and last token is a registered lookup.
-	resolvedLookups := []string{"exact"}
+	// Probe NamesToPath with failOnMissing=false so genuine field/relation names
+	// take precedence over lookup names (e.g. season__gt, season__year).
+	probePath, probeField, _, rest, probeErr := q.NamesToPath(parts, opts, true, false)
+	if probeErr != nil {
+		return nil, nil, probeErr
+	}
+	if len(rest) == len(parts) {
+		// Even the first keyword could not be resolved; fail with field choices.
+		_, _, _, _, err = q.NamesToPath(parts, opts, allowMany, true)
+		return nil, nil, err
+	}
+
+	resolvedCount := len(parts) - len(rest)
 	joinParts := parts
-	if len(parts) > 1 {
-		last := parts[len(parts)-1]
-		if _, ok := lookupRegistryLookup(last); ok {
-			// Check whether parts as a whole resolves as a field (e.g. unlikely, but Django checks pivot from right to left).
-			joinParts = parts[:len(parts)-1]
-			resolvedLookups = []string{last}
+	resolvedLookups := []string{"exact"}
+	if len(rest) > 0 {
+		isRevRel := len(probePath) > 0 && !probePath[len(probePath)-1].Direct
+		if len(rest) == 1 {
+			tok := rest[0]
+			if _, ok := resolveFieldLookup(nil, probeField, tok); ok {
+				joinParts = parts[:resolvedCount]
+				resolvedLookups = []string{tok}
+			} else if _, ok := resolveFieldTransform(nil, probeField, tok); ok {
+				joinParts = parts
+				resolvedLookups = []string{"exact"}
+			} else {
+				return nil, nil, unsupportedLookupError(nil, probeField, rest, tok, isRevRel)
+			}
+		} else {
+			// Walk leading transforms in rest; the last element may be a lookup or transform.
+			curField := probeField
+			var curExpr Expression
+			if curField != nil {
+				curExpr = curField.GetCol("")
+			}
+			for idx := 0; idx < len(rest)-1; idx++ {
+				tok := rest[idx]
+				trCtor, ok := resolveFieldTransform(curExpr, curField, tok)
+				if !ok {
+					return nil, nil, unsupportedLookupError(curExpr, curField, rest[idx:], tok, isRevRel && idx == 0)
+				}
+				curExpr = trCtor(curExpr)
+				curField, _ = curExpr.GetOutputField()
+			}
+			lastTok := rest[len(rest)-1]
+			if _, ok := resolveFieldLookup(curExpr, curField, lastTok); ok {
+				joinParts = parts[:len(parts)-1]
+				resolvedLookups = []string{lastTok}
+			} else if _, ok := resolveFieldTransform(curExpr, curField, lastTok); ok {
+				joinParts = parts
+				resolvedLookups = []string{"exact"}
+			} else {
+				return nil, nil, unsupportedLookupError(curExpr, curField, rest[len(rest)-1:], lastTok, isRevRel && len(rest) == 1)
+			}
 		}
 	}
 
-	joinInfo, err = q.SetupJoins(joinParts, opts, alias, canReuse, allowMany)
+	joinInfo, err := q.SetupJoins(joinParts, opts, alias, canReuse, allowMany)
 	if err != nil {
 		if mj, ok := err.(*MultiJoinError); ok {
 			return q.SplitExclude(pred, canReuse, mj.NamesWithPath)
@@ -1267,9 +1566,10 @@ func (q *Query) buildFilterPredicate(
 
 	clause := NewWhereNode(cond)
 	lookupType := cond.LookupName()
-	requireOuter := lookupType == "isnull" && val == true && !currentNegated
+	condRHS := cond.RHS()
+	requireOuter := lookupType == "isnull" && condRHS == true && !currentNegated
 
-	if currentNegated && (lookupType != "isnull" || val == false) && val != nil {
+	if currentNegated && (lookupType != "isnull" || condRHS == false) && val != nil {
 		requireOuter = true
 		if lookupType != "isnull" {
 			lastJoin := q.AliasMap[joinList[len(joinList)-1]]

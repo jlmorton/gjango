@@ -270,6 +270,28 @@ func (w *WhereNode) SelectFormat(compiler *SQLCompiler, sql string, params []any
 	return sql, params
 }
 
+// And returns a new WhereNode combining w and other with AND.
+func (w *WhereNode) And(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{w, other}, types.AND, false)
+}
+
+// Or returns a new WhereNode combining w and other with OR.
+func (w *WhereNode) Or(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{w, other}, types.OR, false)
+}
+
+// Xor returns a new WhereNode combining w and other with XOR.
+func (w *WhereNode) Xor(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{w, other}, types.XOR, false)
+}
+
+// Not returns a negated clone of w.
+func (w *WhereNode) Not() *WhereNode {
+	cp := w.Clone().(*WhereNode)
+	cp.Negated = !cp.Negated
+	return cp
+}
+
 // NothingNode matches zero rows (triggers EmptyResultSet).
 type NothingNode struct {
 	BaseExpression

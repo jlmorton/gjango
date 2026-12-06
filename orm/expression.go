@@ -2,7 +2,9 @@ package orm
 
 import (
 	"fmt"
+	"hash/fnv"
 	"strings"
+	"time"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
 	"github.com/go-django-orm/go-django-orm/db/dberr"
@@ -251,6 +253,40 @@ func (v *Value) Clone() Expression {
 	return &cp
 }
 
+func (v *Value) Equal(other any) bool {
+	o, ok := other.(*Value)
+	if !ok || o == nil {
+		return v == nil
+	}
+	if v == nil {
+		return false
+	}
+	return fmt.Sprintf("%T:%v", v.Val, v.Val) == fmt.Sprintf("%T:%v", o.Val, o.Val)
+}
+
+func (v *Value) Hash() uint64 {
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "Value(%T:%v)", v.Val, v.Val)
+	return h.Sum64()
+}
+
+func (v *Value) String() string {
+	return fmt.Sprintf("Value(%s)", formatExprValueRepr(v.Val))
+}
+
+func formatExprValueRepr(val any) string {
+	switch x := val.(type) {
+	case nil:
+		return "None"
+	case string:
+		return fmt.Sprintf("'%s'", x)
+	case time.Time:
+		return fmt.Sprintf("datetime.datetime(%d, %d, %d, %d, %d)", x.Year(), int(x.Month()), x.Day(), x.Hour(), x.Minute())
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
 // --- F() Expression ---
 
 // FExpr represents a reference to a model field or annotation (Django's F()).
@@ -293,20 +329,44 @@ func (f *FExpr) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, 
 // OuterRefExpr references a field from an enclosing outer query inside a Subquery.
 type OuterRefExpr struct {
 	BaseExpression
-	Name string
+	Name  string
+	Level int
 }
 
 // OuterRef constructs an OuterRef expression for use inside Subquery/Exists.
-func OuterRef(name string) *OuterRefExpr {
-	return &OuterRefExpr{Name: name}
+// Accepts either a string field path or a nested *OuterRefExpr (e.g. OuterRef(OuterRef("name"))).
+func OuterRef(nameOrOuter any) *OuterRefExpr {
+	switch v := nameOrOuter.(type) {
+	case *OuterRefExpr:
+		if v == nil {
+			return &OuterRefExpr{Level: 1}
+		}
+		lvl := v.Level
+		if lvl <= 0 {
+			lvl = 1
+		}
+		return &OuterRefExpr{Name: v.Name, Level: lvl + 1}
+	case string:
+		return &OuterRefExpr{Name: v, Level: 1}
+	default:
+		return &OuterRefExpr{Name: fmt.Sprint(v), Level: 1}
+	}
 }
 
 func (o *OuterRefExpr) ContainsColumnReferences() bool { return true }
 func (o *OuterRefExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
-	if q != nil && q.OuterQuery != nil {
-		return q.OuterQuery.ResolveRef(o.Name, allowJoins, reuse, summarize)
+	lvl := o.Level
+	if lvl <= 0 {
+		lvl = 1
 	}
-	return &ResolvedOuterRef{Name: o.Name}, nil
+	targetQ := q
+	for i := 0; i < lvl && targetQ != nil; i++ {
+		targetQ = targetQ.OuterQuery
+	}
+	if targetQ != nil {
+		return targetQ.ResolveRef(o.Name, allowJoins, reuse, summarize)
+	}
+	return &ResolvedOuterRef{Name: o.Name, Level: lvl}, nil
 }
 func (o *OuterRefExpr) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
 	return "", nil, dberr.NewFieldError(fmt.Sprintf("OuterRef(%q) can only be used inside a Subquery", o.Name), nil)
@@ -317,11 +377,22 @@ func (o *OuterRefExpr) Clone() Expression                          { cp := *o; r
 // ResolvedOuterRef is an OuterRef bound to a subquery pending resolution against the outer query.
 type ResolvedOuterRef struct {
 	BaseExpression
-	Name string
+	Name  string
+	Level int
 }
 
 func (r *ResolvedOuterRef) ContainsColumnReferences() bool { return true }
 func (r *ResolvedOuterRef) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if r.Level > 1 {
+		targetQ := q
+		for i := 0; i < r.Level && targetQ != nil; i++ {
+			targetQ = targetQ.OuterQuery
+		}
+		if targetQ != nil {
+			return targetQ.ResolveRef(r.Name, allowJoins, reuse, summarize)
+		}
+		return r.Clone(), nil
+	}
 	if q != nil && q.OuterQuery != nil {
 		return q.OuterQuery.ResolveRef(r.Name, allowJoins, reuse, summarize)
 	}

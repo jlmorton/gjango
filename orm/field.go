@@ -81,10 +81,12 @@ type BaseField struct {
 	MaxLength     int
 	MaxDigits     int
 	DecimalPlaces int
-	ArraySize     int
-	AutoNow       bool
-	AutoNowAdd    bool
-	Meta          *ModelMeta
+	ArraySize        int
+	AutoNow          bool
+	AutoNowAdd       bool
+	Meta             *ModelMeta
+	CustomLookups    map[string]LookupConstructor
+	CustomTransforms map[string]TransformConstructor
 }
 
 func newBaseField(name string, opts ...FieldOption) BaseField {
@@ -311,11 +313,47 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 	return spec
 }
 
+// RegisterLookup registers a per-field custom lookup constructor.
+func (f *BaseField) RegisterLookup(name string, ctor LookupConstructor) {
+	if f.CustomLookups == nil {
+		f.CustomLookups = make(map[string]LookupConstructor)
+	}
+	f.CustomLookups[name] = ctor
+}
+
+// UnregisterLookup removes a per-field custom lookup constructor.
+func (f *BaseField) UnregisterLookup(name string) {
+	delete(f.CustomLookups, name)
+}
+
+// RegisterTransform registers a per-field custom transform constructor.
+func (f *BaseField) RegisterTransform(name string, ctor TransformConstructor) {
+	if f.CustomTransforms == nil {
+		f.CustomTransforms = make(map[string]TransformConstructor)
+	}
+	f.CustomTransforms[name] = ctor
+}
+
+// UnregisterTransform removes a per-field custom transform constructor.
+func (f *BaseField) UnregisterTransform(name string) {
+	delete(f.CustomTransforms, name)
+}
+
 func (f *BaseField) defaultLookup(name string) (LookupConstructor, bool) {
+	if f.CustomLookups != nil {
+		if c, ok := f.CustomLookups[name]; ok {
+			return c, true
+		}
+	}
 	return lookupRegistryLookup(name)
 }
 
 func (f *BaseField) defaultTransform(name string) (TransformConstructor, bool) {
+	if f.CustomTransforms != nil {
+		if c, ok := f.CustomTransforms[name]; ok {
+			return c, true
+		}
+	}
 	return transformRegistryLookup(name)
 }
 

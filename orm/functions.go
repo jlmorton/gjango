@@ -44,6 +44,13 @@ func Length(expr any) *Func {
 	return f
 }
 
+// Abs returns a SQL ABS(expr) function expression.
+func Abs(expr any) *Func {
+	f := NewFunc("ABS", expr)
+	f.OutputField = NewIntegerField("")
+	return f
+}
+
 // Coalesce returns a SQL COALESCE(expr1, expr2, ...) function expression.
 func Coalesce(exprs ...any) *Func {
 	return NewFunc("COALESCE", exprs...)

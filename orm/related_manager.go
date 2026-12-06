@@ -66,7 +66,7 @@ func NewRelatedManager(db *conn.DB, instance Model, rel *ManyToOneRel) (*Related
 		return nil, dberr.NewFieldError("ManyToOneRel field must be a ForeignKey", nil)
 	}
 	if !isModelPKSet(instance, instance.ModelMeta()) {
-		return nil, dberr.NewFieldError(fmt.Sprintf("%s instance needs to have a primary key value before this relationship can be used.", instance.ModelMeta().ObjectName), nil)
+		return nil, dberr.NewFieldError(fmt.Sprintf("'%s' instance needs to have a primary key value before this relationship can be used.", instance.ModelMeta().ObjectName), nil)
 	}
 	tf := fk.resolveTargetField()
 	var targetVal any

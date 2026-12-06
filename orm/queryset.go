@@ -751,6 +751,9 @@ func (qs *QuerySet[T]) Extra(selectMap map[string]string, params ...any) *QueryS
 func (qs *QuerySet[T]) Using(alias string) *QuerySet[T] {
 	cp := qs.clone()
 	cp.usingAlias = alias
+	if cp.query != nil {
+		cp.query.UsingAlias = alias
+	}
 	if cp.conns != nil && alias != "" {
 		if db, err := cp.conns.Get(alias); err == nil {
 			cp.db = db
@@ -765,6 +768,9 @@ func (qs *QuerySet[T]) UsingDB(db *conn.DB) *QuerySet[T] {
 	cp.db = db
 	if db != nil {
 		cp.usingAlias = db.Alias()
+		if cp.query != nil {
+			cp.query.UsingAlias = db.Alias()
+		}
 	}
 	return cp
 }
@@ -2655,7 +2661,11 @@ func (v *ValuesQuerySet) applyFields() error {
 	fieldNames := v.fields
 	if len(fieldNames) == 0 && v.base.meta != nil {
 		for _, f := range v.base.meta.ConcreteFields {
-			fieldNames = append(fieldNames, f.Name())
+			if f.Attname() != "" {
+				fieldNames = append(fieldNames, f.Attname())
+			} else {
+				fieldNames = append(fieldNames, f.Name())
+			}
 		}
 		for _, k := range q.AnnotationOrder {
 			if q.AnnotationMask == nil || q.AnnotationMask[k] {
@@ -2702,6 +2712,11 @@ func (v *ValuesQuerySet) clone() *ValuesQuerySet {
 }
 
 func (v *ValuesQuerySet) All() *ValuesQuerySet { return v.clone() }
+func (v *ValuesQuerySet) RawQuery() *Query   { return v.base.query }
+func (v *ValuesQuerySet) Err() error         { return v.base.err }
+func (v *ValuesQuerySet) InBulk(_ context.Context, _ []any, _ ...string) (map[any]Model, error) {
+	return nil, dberr.NewFieldError("in_bulk() cannot be used with values() or values_list().", nil)
+}
 func (v *ValuesQuerySet) None() *ValuesQuerySet {
 	cp := v.clone()
 	cp.base.query.SetEmpty()
