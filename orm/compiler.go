@@ -1100,6 +1100,21 @@ func collectGroupByExprs(e Expression, outer *Query, explicit bool) []Expression
 			out = append(out, collectGroupByExprs(src, outer, explicit)...)
 		}
 		return out
+	case *Case:
+		if len(v.Cases) == 0 {
+			return collectGroupByExprs(v.Default, outer, explicit)
+		}
+		if !v.ContainsColumnReferences() {
+			return nil
+		}
+		if !v.ContainsAggregate() {
+			return []Expression{v}
+		}
+		var out []Expression
+		for _, src := range v.GetSourceExpressions() {
+			out = append(out, collectGroupByExprs(src, outer, explicit)...)
+		}
+		return out
 	case *Ref:
 		return collectGroupByExprs(v.Source, outer, explicit)
 	case *Window:
@@ -1245,14 +1260,8 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 
 func (c *SQLCompiler) compileGroupByExpr(expr Expression) (string, []any, error) {
 	sqlStr, params, err := c.Compile(expr)
-	if err == dberr.ErrEmptyResultSet {
-		if val, ok := emptyResultSetValue(expr); ok {
-			sqlStr, params, err = c.Compile(NewValue(val))
-		} else {
-			sqlStr, params, err = "0", nil, nil
-		}
-	} else if err == dberr.ErrFullResultSet {
-		sqlStr, params, err = c.Compile(NewValue(true))
+	if err == dberr.ErrEmptyResultSet || err == dberr.ErrFullResultSet {
+		return "", nil, nil
 	}
 	return sqlStr, params, err
 }

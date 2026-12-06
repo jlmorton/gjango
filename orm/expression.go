@@ -272,6 +272,31 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 			ph += "::bigint"
 		case float32, float64:
 			ph += "::double precision"
+		case []byte:
+			ph += "::bytea"
+		case time.Time:
+			ph += "::timestamptz"
+		default:
+			if outField != nil {
+				switch outField.InternalType() {
+				case "BinaryField":
+					ph += "::bytea"
+				case "DateField":
+					ph += "::date"
+				case "DateTimeField":
+					ph += "::timestamptz"
+				case "TimeField":
+					ph += "::time"
+				case "DurationField":
+					ph += "::interval"
+				case "DecimalField":
+					ph += "::numeric"
+				case "UUIDField":
+					ph += "::uuid"
+				case "GenericIPAddressField", "IPAddressField":
+					ph += "::inet"
+				}
+			}
 		}
 	}
 	if !v.ForSave && b != nil && b.Vendor() == "sqlite" && outField != nil && outField.InternalType() == "DecimalField" {
@@ -1118,7 +1143,15 @@ func (c *Case) ContainsAggregate() bool        { return anySourceContainsAggrega
 func (c *Case) ContainsOverClause() bool       { return anySourceContainsOver(c.GetSourceExpressions()) }
 func (c *Case) ContainsColumnReferences() bool { return anySourceContainsCols(c.GetSourceExpressions()) }
 func (c *Case) IsSummary() bool                { return anySourceIsSummary(c.GetSourceExpressions()) }
-func (c *Case) GetGroupByCols() []*Col         { return collectGroupByCols(c.GetSourceExpressions()) }
+func (c *Case) GetGroupByCols() []*Col {
+	if len(c.Cases) == 0 {
+		if c.Default == nil {
+			return nil
+		}
+		return c.Default.GetGroupByCols()
+	}
+	return collectGroupByCols(c.GetSourceExpressions())
+}
 
 func (c *Case) GetOutputField() (Field, error) {
 	if c.OutputField != nil {
@@ -1201,6 +1234,17 @@ func (c *Case) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 	if b != nil && b.Vendor() == "sqlite" {
 		if outF, err := c.GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DecimalField" {
 			sqlOut = fmt.Sprintf("(CAST(%s AS NUMERIC))", sqlOut)
+		}
+	} else if b != nil && b.Vendor() == "postgresql" && c.OutputField != nil {
+		switch c.OutputField.InternalType() {
+		case "GenericIPAddressField", "IPAddressField", "TimeField", "UUIDField":
+			dbType := c.OutputField.DBType(b)
+			if idx := strings.IndexByte(dbType, '('); idx >= 0 {
+				dbType = dbType[:idx]
+			}
+			if dbType != "" {
+				sqlOut = b.Operations().CastSQL(sqlOut, dbType)
+			}
 		}
 	}
 	return sqlOut, params, nil
