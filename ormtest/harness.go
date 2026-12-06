@@ -201,6 +201,9 @@ func NewSuite(t *testing.T, cfg ...Config) *Suite {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		if b := db.Backend(); b != nil && b.Vendor() != "sqlite" {
+			_ = dropExistingManagedTables(context.Background(), db, reg)
+		}
 		if closeErr := db.Close(); closeErr != nil {
 			t.Errorf("ormtest: close test db: %v", closeErr)
 		}
@@ -209,7 +212,7 @@ func NewSuite(t *testing.T, cfg ...Config) *Suite {
 	conns := conn.NewConnections()
 	conns.Add(db.Alias(), db)
 
-	if err := orm.CreateSchema(context.Background(), db, reg); err != nil {
+	if err := flushSchema(context.Background(), db, reg); err != nil {
 		t.Fatalf("ormtest: CreateSchema failed: %v", err)
 	}
 
@@ -555,8 +558,9 @@ func dropExistingManagedTables(ctx context.Context, db *conn.DB, reg *orm.Regist
 	if editor == nil {
 		return dberr.NewInterfaceError("backend SchemaEditor is nil", nil)
 	}
+	cascade := db.Backend() != nil && db.Backend().Vendor() == "postgresql"
 	for i := len(managedTables) - 1; i >= 0; i-- {
-		if err := editor.DropTable(ctx, managedTables[i], false); err != nil {
+		if err := editor.DropTable(ctx, managedTables[i], cascade); err != nil {
 			return err
 		}
 	}
