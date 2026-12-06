@@ -26,11 +26,20 @@ type PostgresOperations struct {
 }
 
 // QuoteName quotes a PostgreSQL identifier with double quotes, escaping internal quotes.
+// Pre-quoted schema-qualified identifiers (`"schema"."table"`) are returned unchanged.
 func (PostgresOperations) QuoteName(name string) string {
 	if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
 		inner := name[1 : len(name)-1]
 		if !strings.Contains(strings.ReplaceAll(inner, `""`, ""), `"`) {
 			return name
+		}
+		if idx := strings.Index(inner, `"."`); idx > 0 {
+			p1 := inner[:idx]
+			p2 := inner[idx+3:]
+			if !strings.Contains(strings.ReplaceAll(p1, `""`, ""), `"`) &&
+				!strings.Contains(strings.ReplaceAll(p2, `""`, ""), `"`) {
+				return name
+			}
 		}
 	}
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`

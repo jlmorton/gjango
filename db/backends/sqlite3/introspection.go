@@ -401,6 +401,15 @@ func (i *SQLiteIntrospection) indexColumns(ctx context.Context, indexName string
 	return cols, nil
 }
 
+// PrimaryKeyColumn returns the first primary key column name for tableName, or "".
+func (i *SQLiteIntrospection) PrimaryKeyColumn(ctx context.Context, tableName string) (string, error) {
+	cols, err := i.primaryKeyColumns(ctx, tableName)
+	if err != nil || len(cols) == 0 {
+		return "", err
+	}
+	return cols[0], nil
+}
+
 func (i *SQLiteIntrospection) primaryKeyColumns(ctx context.Context, tableName string) ([]string, error) {
 	q := fmt.Sprintf("PRAGMA table_info(%s)", i.ops.QuoteName(tableName))
 	rows, err := i.exec.QueryContext(ctx, q)
