@@ -532,7 +532,13 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 	if val == nil {
 		return "NULL", nil, nil
 	}
-	return compiler.NextPlaceholder(), []any{val}, nil
+	ph := compiler.NextPlaceholder()
+	if l.Name == "exact" && b != nil && b.Vendor() == "sqlite" {
+		if tr, ok := l.Lhs.(*Transform); ok && tr.IsJSONKeyTransform {
+			return fmt.Sprintf("JSON_EXTRACT(%s, '$')", ph), []any{val}, nil
+		}
+	}
+	return ph, []any{val}, nil
 }
 
 func (l *BuiltinLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
@@ -968,11 +974,22 @@ func (l *RegexLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, [
 // Transform wraps an LHS expression for lookup/extract transforms (e.g. year, month, date, time).
 type Transform struct {
 	BaseExpression
-	LookupName string
-	Lhs        Expression
-	TZName     string
-	Template   string
-	CustomSQL  func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+	LookupName         string
+	Lhs                Expression
+	TZName             string
+	Template           string
+	IsJSONKeyTransform bool
+	CustomSQL          func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+}
+
+// NewJSONKeyTransform constructs a JSON key/index extraction transform on lhs.
+func NewJSONKeyTransform(key string, lhs Expression) *Transform {
+	return &Transform{
+		BaseExpression:     BaseExpression{OutputField: NewJSONField("")},
+		LookupName:         key,
+		Lhs:                lhs,
+		IsJSONKeyTransform: true,
+	}
 }
 
 // NewTransform constructs a Transform for lookupName on lhs.
@@ -1052,6 +1069,16 @@ func (t *Transform) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 	}
 
 	ops := b.Operations()
+	if t.IsJSONKeyTransform {
+		if b.Vendor() == "postgresql" {
+			return fmt.Sprintf("(%s -> %s)", lhsSQL, compiler.NextPlaceholder()), append(lhsParams, t.LookupName), nil
+		}
+		path := "$." + t.LookupName
+		if strings.ContainsAny(t.LookupName, ".\"' []") {
+			path = fmt.Sprintf("$%q", t.LookupName)
+		}
+		return fmt.Sprintf("JSON_EXTRACT(%s, %s)", lhsSQL, compiler.NextPlaceholder()), append(lhsParams, path), nil
+	}
 	var sqlStr string
 	var params []any
 	switch t.LookupName {
