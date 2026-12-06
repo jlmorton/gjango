@@ -1610,7 +1610,10 @@ func (c *SQLCompiler) getDistinct() ([]string, []any, error) {
 	var result []string
 	var params []any
 	for _, name := range q.DistinctFields {
-		if ann, ok := q.Annotations[name]; ok && (q.AnnotationMask == nil || q.AnnotationMask[name]) {
+		if ann, ok := q.Annotations[name]; ok {
+			if q.AnnotationMask != nil && !q.AnnotationMask[name] {
+				return nil, nil, dberr.NewFieldError(fmt.Sprintf("Cannot resolve keyword %q into field.", name), nil)
+			}
 			sqlStr, p, err := c.Compile(ann)
 			if err != nil {
 				return nil, nil, err

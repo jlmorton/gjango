@@ -1414,6 +1414,29 @@ func isAutoFieldOrParentLink(f Field) bool {
 			return false
 		}
 		seen[cur] = struct{}{}
+		o2o, ok := cur.(*OneToOneField)
+		if !ok || !o2o.ParentLink {
+			return false
+		}
+		targets := o2o.ForeignRelatedFields()
+		if len(targets) != 1 {
+			return false
+		}
+		cur = targets[0]
+	}
+	return false
+}
+
+func isAutoOrFKToAutoField(f Field) bool {
+	seen := make(map[Field]struct{})
+	for cur := f; cur != nil; {
+		if cur.IsAutoField() {
+			return true
+		}
+		if _, ok := seen[cur]; ok {
+			return false
+		}
+		seen[cur] = struct{}{}
 		if fk, ok := asFK(cur); ok {
 			cur = fk.resolveTargetField()
 			continue
@@ -1437,8 +1460,8 @@ func isValueSetForPK(f Field, val any) bool {
 		}
 		rv = rv.Elem()
 	}
-	// For AutoField / parent-link integer PKs in Go, 0 means unset (autoincrement).
-	if isAutoFieldOrParentLink(f) {
+	// For AutoField / parent-link / FK-to-AutoField integer PKs in Go, 0 means unset (autoincrement).
+	if isAutoOrFKToAutoField(f) {
 		switch rv.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			return rv.Int() != 0

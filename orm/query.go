@@ -1589,6 +1589,7 @@ func resolveSubqueryRHS(q *Query, lookupName string, stepField Field, isRevRel b
 			cloned := subq.Clone()
 			cloned.ClearSelectClause()
 			cloned.DefaultCols = false
+			cloned.AnnotationMask = make(map[string]bool)
 			if err := cloned.AddFields([]string{fk.ToField}, false); err != nil {
 				return nil, false, err
 			}

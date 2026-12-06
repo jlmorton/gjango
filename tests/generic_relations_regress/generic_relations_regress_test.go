@@ -333,7 +333,7 @@ func TestGenericRelationsRegress(t *testing.T) {
 		cnt1, err := qs.Count(ctx)
 		ormtest.AssertNoError(t, err)
 		assertEqual(t, cnt1, int64(1))
-		rows1, err := qs.Fetch(ctx)
+		rows1, err := qs.All().Fetch(ctx)
 		ormtest.AssertNoError(t, err)
 		sumVal, _ := rows1[0].State().GetAnnotation("links__sum")
 		if sumVal != link.ID && sumVal != float64(link.ID) {
@@ -346,7 +346,7 @@ func TestGenericRelationsRegress(t *testing.T) {
 		cnt2, err := qs.Count(ctx)
 		ormtest.AssertNoError(t, err)
 		assertEqual(t, cnt2, int64(1))
-		rows2, err := qs.Fetch(ctx)
+		rows2, err := qs.All().Fetch(ctx)
 		ormtest.AssertNoError(t, err)
 		sumVal2, _ := rows2[0].State().GetAnnotation("links__sum")
 		if sumVal2 != nil {

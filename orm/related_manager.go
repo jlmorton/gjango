@@ -264,6 +264,7 @@ func (m *RelatedManager) GetQuerySet() *QuerySet[Model] {
 		if cached, ok := m.instance.State().Prefetched(m.cacheName); ok {
 			qs.resultCache = append([]Model(nil), cached...)
 			qs.hasResultCache = true
+			qs.fromPrefetch = true
 			qs.prefetchDone = true
 			return qs
 		}
@@ -927,6 +928,7 @@ func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 		if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
 			qs.resultCache = append([]Model(nil), cached...)
 			qs.hasResultCache = true
+			qs.fromPrefetch = true
 			qs.prefetchDone = true
 			return qs
 		}
@@ -1692,6 +1694,7 @@ func (m *GenericRelatedObjectManager) GetQuerySet() *QuerySet[Model] {
 		if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
 			qs.resultCache = append([]Model(nil), cached...)
 			qs.hasResultCache = true
+			qs.fromPrefetch = true
 			qs.prefetchDone = true
 			return qs
 		}

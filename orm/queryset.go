@@ -260,6 +260,7 @@ type QuerySet[T Model] struct {
 	query               *Query
 	resultCache         []T
 	hasResultCache      bool
+	fromPrefetch        bool
 	prefetchLookups     []*PrefetchSpec
 	prefetchDone        bool
 	knownRelatedObjects map[Field]map[any]Model
@@ -403,9 +404,10 @@ func (qs *QuerySet[T]) FetchModels(ctx context.Context) ([]Model, error) {
 // All returns a cloned QuerySet (matching Django's QuerySet.all()).
 func (qs *QuerySet[T]) All() *QuerySet[T] {
 	cp := qs.clone()
-	if qs.hasResultCache {
+	if qs.fromPrefetch && qs.hasResultCache {
 		cp.resultCache = append([]T(nil), qs.resultCache...)
 		cp.hasResultCache = true
+		cp.fromPrefetch = true
 		cp.prefetchDone = qs.prefetchDone
 	}
 	return cp
@@ -2996,6 +2998,10 @@ func (qs *QuerySet[T]) Update(ctx context.Context, updates KV) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	qs.resultCache = nil
+	qs.hasResultCache = false
+	qs.fromPrefetch = false
+	qs.prefetchDone = false
 	return rowsAffected, nil
 }
 
@@ -3024,7 +3030,15 @@ func (qs *QuerySet[T]) Delete(ctx context.Context) (int64, map[string]int64, err
 	if err := c.CollectQuery(ctx, qs.query); err != nil {
 		return 0, nil, err
 	}
-	return c.Delete(ctx)
+	deleted, perModel, err := c.Delete(ctx)
+	if err != nil {
+		return deleted, perModel, err
+	}
+	qs.resultCache = nil
+	qs.hasResultCache = false
+	qs.fromPrefetch = false
+	qs.prefetchDone = false
+	return deleted, perModel, nil
 }
 
 // BulkCreate inserts objs in batches without invoking model Save hooks.
@@ -3462,7 +3476,7 @@ func (qs *QuerySet[T]) BulkUpdate(ctx context.Context, objs []T, fields []string
 					} else if f.InternalType() == "JSONField" {
 						isEmpty, isWrap := isNullWrapperEmpty(val)
 						if val == nil || (isWrap && isEmpty) {
-							thenExpr = &Value{BaseExpression: BaseExpression{OutputField: f}, Val: nil, ForSave: true}
+							thenExpr = &Value{BaseExpression: BaseExpression{OutputField: f}, Val: nil, ForSave: true, SQLNull: true}
 						} else {
 							thenExpr = &Value{BaseExpression: BaseExpression{OutputField: f}, Val: val, ForSave: true}
 						}

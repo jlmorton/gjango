@@ -567,7 +567,7 @@ func (l *BuiltinLookup) ProcessLHS(compiler *SQLCompiler, b backend.Backend, ove
 			}
 		}
 	}
-	if targetLHS != nil && targetLHS.Conditional() && isBinaryComparisonLookup(l.Name) {
+	if targetLHS != nil && needsConditionalParens(targetLHS) && isBinaryComparisonLookup(l.Name) {
 		lhsSQL = "(" + lhsSQL + ")"
 	}
 	return lhsSQL, params, nil
@@ -575,6 +575,17 @@ func (l *BuiltinLookup) ProcessLHS(compiler *SQLCompiler, b backend.Backend, ove
 
 func (l *BuiltinLookup) processLHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	return l.ProcessLHS(compiler, b)
+}
+
+func needsConditionalParens(expr Expression) bool {
+	if expr == nil || !expr.Conditional() {
+		return false
+	}
+	switch expr.(type) {
+	case *Col, *Value, *Ref, *Subquery, *Exists, *Func, *Case:
+		return false
+	}
+	return true
 }
 
 func isBinaryComparisonLookup(name string) bool {
@@ -783,7 +794,7 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		if err != nil {
 			return "", nil, err
 		}
-		if transformed.Conditional() && isBinaryComparisonLookup(l.Name) {
+		if needsConditionalParens(transformed) && isBinaryComparisonLookup(l.Name) {
 			rhsSQL = "(" + rhsSQL + ")"
 		}
 		return rhsSQL, params, nil
@@ -813,7 +824,7 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		if stripUUIDHyphens {
 			rhsSQL = fmt.Sprintf("REPLACE(%s, '-', '')", rhsSQL)
 		}
-		if expr.Conditional() && isBinaryComparisonLookup(l.Name) {
+		if needsConditionalParens(expr) && isBinaryComparisonLookup(l.Name) {
 			rhsSQL = "(" + rhsSQL + ")"
 		}
 		return rhsSQL, params, nil
@@ -1314,6 +1325,7 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 					subQ = q.Clone()
 					subQ.ClearSelectClause()
 					subQ.DefaultCols = false
+					subQ.AnnotationMask = make(map[string]bool)
 					if err := subQ.AddFields([]string{fk.ToField}, false); err != nil {
 						return "", nil, err
 					}
@@ -2699,7 +2711,7 @@ func (l *TupleLookup) validateAndPrep(outer *Query) {
 		if !cloned.IsSliced() && len(cloned.DistinctFields) == 0 && !cloned.SelectForUpdate {
 			cloned.ClearOrdering(true, true)
 		}
-		if l.FromRelation && !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
+		if l.Name == "in" && l.FromRelation && !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
 			l.TargetMeta != nil && cloned.Model != nil &&
 			cloned.Model.GetConcreteModel() == l.TargetMeta.GetConcreteModel() && len(l.TargetFields) == nLHS {
 			sel := make([]Expression, nLHS)

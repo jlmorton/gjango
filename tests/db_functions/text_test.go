@@ -239,13 +239,13 @@ func TestText(t *testing.T) {
 		_, err = AuthorObjects(db).Create(ctx, orm.KV{"name": "Rhonda"})
 		ormtest.AssertNoError(t, err)
 
-		authors := AuthorObjects(db).Annotate(map[string]orm.Expression{"name_part": orm.Left("name", 5)}).OrderBy("name")
-		ormtest.AssertQuerySetEqualTransform(t, ctx, authors, []string{"John ", "Rhond"}, func(a *Author) string {
+		authors := AuthorObjects(db).Annotate(map[string]orm.Expression{"name_part": orm.Left("name", 5)})
+		ormtest.AssertQuerySetEqualTransform(t, ctx, authors.OrderBy("name"), []string{"John ", "Rhond"}, func(a *Author) string {
 			return annStr(t, a, "name_part")
 		})
 		_, err = AuthorObjects(db).Filter(orm.KV{"alias__isnull": true}).Update(ctx, orm.KV{"alias": orm.Lower(orm.Left("name", 2))})
 		ormtest.AssertNoError(t, err)
-		ormtest.AssertQuerySetEqualTransform(t, ctx, authors, []string{"smithj", "rh"}, func(a *Author) string {
+		ormtest.AssertQuerySetEqualTransform(t, ctx, authors.OrderBy("name"), []string{"smithj", "rh"}, func(a *Author) string {
 			return a.Alias.V
 		})
 	})
@@ -332,13 +332,13 @@ func TestText(t *testing.T) {
 		_, err = AuthorObjects(db).Create(ctx, orm.KV{"name": "Rhonda"})
 		ormtest.AssertNoError(t, err)
 
-		authors := AuthorObjects(db).Annotate(map[string]orm.Expression{"lower_name": orm.Lower("name")}).OrderBy("name")
-		ormtest.AssertQuerySetEqualTransform(t, ctx, authors, []string{"john smith", "rhonda"}, func(a *Author) string {
+		authors := AuthorObjects(db).Annotate(map[string]orm.Expression{"lower_name": orm.Lower("name")})
+		ormtest.AssertQuerySetEqualTransform(t, ctx, authors.OrderBy("name"), []string{"john smith", "rhonda"}, func(a *Author) string {
 			return annStr(t, a, "lower_name")
 		})
 		_, err = AuthorObjects(db).Update(ctx, orm.KV{"name": orm.Lower("name")})
 		ormtest.AssertNoError(t, err)
-		ormtest.AssertQuerySetEqualTransform(t, ctx, authors, [][2]string{
+		ormtest.AssertQuerySetEqualTransform(t, ctx, authors.OrderBy("name"), [][2]string{
 			{"john smith", "john smith"},
 			{"rhonda", "rhonda"},
 		}, func(a *Author) [2]string { return [2]string{annStr(t, a, "lower_name"), a.Name} })
@@ -741,13 +741,13 @@ func TestText(t *testing.T) {
 		_, err = AuthorObjects(db).Create(ctx, orm.KV{"name": "Rhonda"})
 		ormtest.AssertNoError(t, err)
 
-		authors := AuthorObjects(db).Annotate(map[string]orm.Expression{"name_part": orm.Right("name", 5)}).OrderBy("name")
-		ormtest.AssertQuerySetEqualTransform(t, ctx, authors, []string{"Smith", "honda"}, func(a *Author) string {
+		authors := AuthorObjects(db).Annotate(map[string]orm.Expression{"name_part": orm.Right("name", 5)})
+		ormtest.AssertQuerySetEqualTransform(t, ctx, authors.OrderBy("name"), []string{"Smith", "honda"}, func(a *Author) string {
 			return annStr(t, a, "name_part")
 		})
 		_, err = AuthorObjects(db).Filter(orm.KV{"alias__isnull": true}).Update(ctx, orm.KV{"alias": orm.Lower(orm.Right("name", 2))})
 		ormtest.AssertNoError(t, err)
-		ormtest.AssertQuerySetEqualTransform(t, ctx, authors, []string{"smithj", "da"}, func(a *Author) string {
+		ormtest.AssertQuerySetEqualTransform(t, ctx, authors.OrderBy("name"), []string{"smithj", "da"}, func(a *Author) string {
 			return a.Alias.V
 		})
 	})
@@ -883,13 +883,13 @@ func TestText(t *testing.T) {
 		ormtest.AssertQuerySetEqualTransform(t, ctx, qs1, []string{" Sm", "da"}, func(a *Author) string {
 			return annStr(t, a, "name_part")
 		})
-		qs2 := AuthorObjects(db).Annotate(map[string]orm.Expression{"name_part": orm.Substr("name", 2)}).OrderBy("name")
-		ormtest.AssertQuerySetEqualTransform(t, ctx, qs2, []string{"ohn Smith", "honda"}, func(a *Author) string {
+		qs2 := AuthorObjects(db).Annotate(map[string]orm.Expression{"name_part": orm.Substr("name", 2)})
+		ormtest.AssertQuerySetEqualTransform(t, ctx, qs2.OrderBy("name"), []string{"ohn Smith", "honda"}, func(a *Author) string {
 			return annStr(t, a, "name_part")
 		})
 		_, err = AuthorObjects(db).Filter(orm.KV{"alias__isnull": true}).Update(ctx, orm.KV{"alias": orm.Lower(orm.Substr("name", 1, 5))})
 		ormtest.AssertNoError(t, err)
-		ormtest.AssertQuerySetEqualTransform(t, ctx, qs2, []string{"smithj", "rhond"}, func(a *Author) string {
+		ormtest.AssertQuerySetEqualTransform(t, ctx, qs2.OrderBy("name"), []string{"smithj", "rhond"}, func(a *Author) string {
 			return a.Alias.V
 		})
 	})
@@ -983,13 +983,13 @@ func TestText(t *testing.T) {
 		_, err = AuthorObjects(db).Create(ctx, orm.KV{"name": "Rhonda"})
 		ormtest.AssertNoError(t, err)
 
-		authors := AuthorObjects(db).Annotate(map[string]orm.Expression{"upper_name": orm.Upper("name")}).OrderBy("name")
-		ormtest.AssertQuerySetEqualTransform(t, ctx, authors, []string{"JOHN SMITH", "RHONDA"}, func(a *Author) string {
+		authors := AuthorObjects(db).Annotate(map[string]orm.Expression{"upper_name": orm.Upper("name")})
+		ormtest.AssertQuerySetEqualTransform(t, ctx, authors.OrderBy("name"), []string{"JOHN SMITH", "RHONDA"}, func(a *Author) string {
 			return annStr(t, a, "upper_name")
 		})
 		_, err = AuthorObjects(db).Update(ctx, orm.KV{"name": orm.Upper("name")})
 		ormtest.AssertNoError(t, err)
-		ormtest.AssertQuerySetEqualTransform(t, ctx, authors, [][2]string{
+		ormtest.AssertQuerySetEqualTransform(t, ctx, authors.OrderBy("name"), [][2]string{
 			{"JOHN SMITH", "JOHN SMITH"},
 			{"RHONDA", "RHONDA"},
 		}, func(a *Author) [2]string { return [2]string{annStr(t, a, "upper_name"), a.Name} })

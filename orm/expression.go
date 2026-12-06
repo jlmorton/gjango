@@ -182,6 +182,7 @@ type Value struct {
 	BaseExpression
 	Val     any
 	ForSave bool
+	SQLNull bool
 }
 
 // NewValue constructs a Value expression wrapping val and optional outputField.
@@ -294,7 +295,7 @@ func pgNullSQL(f Field, b backend.Backend) string {
 
 func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	val := v.Val
-	if val == nil && (v.OutputField == nil || v.OutputField.InternalType() != "JSONField" || v.ForSave) {
+	if val == nil && (v.OutputField == nil || v.OutputField.InternalType() != "JSONField" || v.SQLNull) {
 		return pgNullSQL(v.OutputField, b), nil, nil
 	}
 	outField := v.OutputField
@@ -317,7 +318,7 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 		}
 	}
 	if val == nil {
-		if outField != nil && outField.InternalType() == "JSONField" && !v.ForSave {
+		if outField != nil && outField.InternalType() == "JSONField" && !v.SQLNull {
 			val = "null"
 		} else {
 			return pgNullSQL(v.OutputField, b), nil, nil
