@@ -359,9 +359,9 @@ func (i *PostgresIntrospection) Indexes(ctx context.Context, tableName string) (
 		}
 		if colName != "" {
 			info.Columns = append(info.Columns, colName)
-			if ordering != "" {
-				info.Orders = append(info.Orders, ordering)
-			}
+		}
+		if ordering != "" {
+			info.Orders = append(info.Orders, ordering)
 		}
 		result[idxName] = info
 	}
