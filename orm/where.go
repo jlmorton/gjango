@@ -151,9 +151,11 @@ func (w *WhereNode) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 	if w.Connector == types.XOR && b != nil && !b.Features().SupportsLogicalXOR() {
 		// Emulate XOR as: (a OR b OR ...) AND MOD(sum(CASE WHEN c THEN 1 ELSE 0 END), 2) = 1
 		lhs := NewWhereNodeWith(w.Children, types.OR, false)
+		lit1 := NewRawSQL("1", nil, NewIntegerField(""))
+		lit0 := NewRawSQL("0", nil, NewIntegerField(""))
 		var sumExpr Expression
 		for _, c := range w.Children {
-			caseExpr := NewCase([]*When{{CondExpr: c, Then: NewValue(1)}}, NewValue(0), NewIntegerField(""))
+			caseExpr := NewCase([]*When{{CondExpr: c, Then: lit1}}, lit0, NewIntegerField(""))
 			if sumExpr == nil {
 				sumExpr = caseExpr
 			} else {
@@ -161,9 +163,9 @@ func (w *WhereNode) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 			}
 		}
 		if len(w.Children) > 2 {
-			sumExpr = Mod(sumExpr, NewValue(2))
+			sumExpr = Mod(sumExpr, NewRawSQL("2", nil, NewIntegerField("")))
 		}
-		rhs := newBuiltinLookup("exact", sumExpr, NewValue(1))
+		rhs := newBuiltinLookup("exact", sumExpr, NewRawSQL("1", nil, NewIntegerField("")))
 		emulated := NewWhereNodeWith([]Expression{lhs, rhs}, types.AND, w.Negated)
 		return emulated.AsSQL(compiler, b)
 	}

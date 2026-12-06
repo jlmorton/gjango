@@ -1604,9 +1604,28 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 	if err := applyModelAttrs(inst, qs.meta, attrs); err != nil {
 		return zero, err
 	}
+	for _, pkf := range qs.meta.PKFields() {
+		if pkf.IsAutoField() || pkf.IsGenerated() || pkf.HasDefault() || pkf.HasDBDefault() || pkf.IsRelation() {
+			continue
+		}
+		if pkf.GetPKValueOnSave(inst) != nil {
+			continue
+		}
+		if _, hasPK := attrs["pk"]; hasPK {
+			continue
+		}
+		if _, hasName := attrs[pkf.Name()]; hasName {
+			continue
+		}
+		if _, hasAtt := attrs[pkf.Attname()]; hasAtt {
+			continue
+		}
+		inst.State().MarkFieldUnset(pkf.Attname())
+	}
 	if err := Save(ctx, db, inst, WithForceInsert(), WithUsing(db.Alias())); err != nil {
 		return zero, err
 	}
+	inst.State().ClearUnsetFields()
 	return castModel[T](inst)
 }
 

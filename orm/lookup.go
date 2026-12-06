@@ -410,7 +410,35 @@ func (l *BuiltinLookup) Clone() Expression {
 }
 
 func (l *BuiltinLookup) processLHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-	return compiler.Compile(l.Lhs)
+	lhsSQL, params, err := compiler.Compile(l.Lhs)
+	if err != nil {
+		return "", nil, err
+	}
+	if b != nil && l.Lhs != nil {
+		if outField, ferr := l.Lhs.GetOutputField(); ferr == nil && outField != nil {
+			internalType := outField.InternalType()
+			if fk, ok := asFK(outField); ok {
+				if tf := fk.resolveTargetField(); tf != nil {
+					internalType = tf.InternalType()
+				}
+			}
+			if castTmpl := b.Operations().LookupCast(l.Name, internalType); castTmpl != "" && castTmpl != "%s" {
+				lhsSQL = fmt.Sprintf(castTmpl, lhsSQL)
+			}
+		}
+	}
+	if l.Lhs != nil && l.Lhs.Conditional() && isBinaryComparisonLookup(l.Name) {
+		lhsSQL = "(" + lhsSQL + ")"
+	}
+	return lhsSQL, params, nil
+}
+
+func isBinaryComparisonLookup(name string) bool {
+	switch name {
+	case "exact", "gt", "gte", "lt", "lte":
+		return true
+	}
+	return false
 }
 
 func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
@@ -466,7 +494,14 @@ func isIntegerInternalType(t string) bool {
 
 func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	if expr, ok := l.Rhs.(Expression); ok {
-		return compiler.Compile(expr)
+		rhsSQL, params, err := compiler.Compile(expr)
+		if err != nil {
+			return "", nil, err
+		}
+		if expr.Conditional() && isBinaryComparisonLookup(l.Name) {
+			rhsSQL = "(" + rhsSQL + ")"
+		}
+		return rhsSQL, params, nil
 	}
 	if q, ok := l.Rhs.(*Query); ok {
 		sq := NewSubquery(q)

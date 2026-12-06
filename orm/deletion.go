@@ -1239,10 +1239,7 @@ func materializeQueryModels(ctx context.Context, db *conn.DB, q *Query) ([]Model
 		}
 	}
 
-	var results []Model
-	var extraResults []map[string]any
-	dbAlias := db.Alias()
-
+	var bufferedRows [][]any
 	for rows.Next() {
 		rawVals := make([]any, colCount)
 		ptrs := make([]any, colCount)
@@ -1252,6 +1249,18 @@ func materializeQueryModels(ctx context.Context, db *conn.DB, q *Query) ([]Model
 		if err := rows.Scan(ptrs...); err != nil {
 			return nil, nil, db.TranslateError(err)
 		}
+		bufferedRows = append(bufferedRows, rawVals)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, db.TranslateError(err)
+	}
+	_ = rows.Close()
+
+	var results []Model
+	var extraResults []map[string]any
+	dbAlias := db.Alias()
+
+	for _, rawVals := range bufferedRows {
 		inst, err := instantiateFromKlassInfo(compiler.KlassInfo, compiler.Select, rawVals, b, dbAlias, true)
 		if err != nil {
 			return nil, nil, err
@@ -1283,9 +1292,6 @@ func materializeQueryModels(ctx context.Context, db *conn.DB, q *Query) ([]Model
 			}
 			extraResults = append(extraResults, em)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, db.TranslateError(err)
 	}
 	return results, extraResults, nil
 }

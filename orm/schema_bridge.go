@@ -43,7 +43,7 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 			}
 			idxName := backend.NamesDigestLen(8, meta.DBTable, f.Column())
 			spec.Indexes = append(spec.Indexes, backend.IndexSpec{
-				Name:    fmt.Sprintf("%s_%s_%s_idx", meta.DBTable, f.Column(), idxName),
+				Name:    truncateDDLName(b, fmt.Sprintf("%s_%s_%s_idx", meta.DBTable, f.Column(), idxName)),
 				Table:   meta.DBTable,
 				Columns: []string{f.Column()},
 			})
@@ -65,7 +65,7 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 		}
 		digest := backend.NamesDigestLen(8, append([]string{meta.DBTable}, cols...)...)
 		spec.Constraints = append(spec.Constraints, backend.ConstraintSpec{
-			Name:    fmt.Sprintf("%s_%s_%s_uniq", meta.DBTable, strings.Join(cols, "_"), digest),
+			Name:    truncateDDLName(b, fmt.Sprintf("%s_%s_%s_uniq", meta.DBTable, strings.Join(cols, "_"), digest)),
 			Type:    backend.ConstraintUnique,
 			Columns: cols,
 		})
@@ -103,7 +103,7 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 			cs.CheckSQL = compiled
 		}
 		if cs.Name == "" {
-			cs.Name = fmt.Sprintf("%s_%s_chk", meta.DBTable, backend.NamesDigestLen(8, meta.DBTable, string(c.Kind), strings.Join(cs.Columns, "_"), cs.CheckSQL))
+			cs.Name = truncateDDLName(b, fmt.Sprintf("%s_%s_chk", meta.DBTable, backend.NamesDigestLen(8, meta.DBTable, string(c.Kind), strings.Join(cs.Columns, "_"), cs.CheckSQL)))
 		}
 		spec.Constraints = append(spec.Constraints, cs)
 	}
@@ -439,4 +439,13 @@ func topologicalModelOrder(reg *Registry) ([]*ModelMeta, map[*ModelMeta]map[stri
 		}
 	}
 	return ordered, cyclicFKs
+}
+
+func truncateDDLName(b backend.Backend, name string) string {
+	if b != nil {
+		if maxLen := b.Operations().MaxNameLength(); maxLen > 0 {
+			return b.Operations().TruncateName(name, maxLen)
+		}
+	}
+	return name
 }

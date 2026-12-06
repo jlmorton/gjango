@@ -34,6 +34,36 @@ type ModelState struct {
 	Annotations            map[string]any
 	Extra                  map[string]any
 	UpdateFields           []string
+	UnsetFields            map[string]struct{}
+}
+
+// MarkFieldUnset marks attname as explicitly unset on creation.
+func (s *ModelState) MarkFieldUnset(attname string) {
+	if s.UnsetFields == nil {
+		s.UnsetFields = make(map[string]struct{})
+	}
+	s.UnsetFields[attname] = struct{}{}
+}
+
+// IsFieldUnset reports whether attname was explicitly marked unset.
+func (s *ModelState) IsFieldUnset(attname string) bool {
+	if s.UnsetFields == nil {
+		return false
+	}
+	_, ok := s.UnsetFields[attname]
+	return ok
+}
+
+// ClearFieldUnset clears attname from UnsetFields.
+func (s *ModelState) ClearFieldUnset(attname string) {
+	if s.UnsetFields != nil {
+		delete(s.UnsetFields, attname)
+	}
+}
+
+// ClearUnsetFields clears UnsetFields after persistence.
+func (s *ModelState) ClearUnsetFields() {
+	s.UnsetFields = nil
 }
 
 // SetExtra stores an extra() select value on the instance state.
@@ -828,6 +858,7 @@ func saveParents(
 			if err := model.SetFieldValue(link.Attname(), parentPK); err != nil {
 				return false, err
 			}
+			model.State().ClearFieldUnset(link.Attname())
 			model.State().DeleteCachedField(link.Name())
 		}
 	}

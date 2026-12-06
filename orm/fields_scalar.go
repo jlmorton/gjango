@@ -871,7 +871,14 @@ func (f *DateTimeField) FromDBValue(val any, _ Expression, _ backend.Backend) (a
 	if val == nil {
 		return nil, nil
 	}
-	return f.GetPrepValue(val)
+	prepped, err := f.GetPrepValue(val)
+	if err != nil || prepped == nil {
+		return prepped, err
+	}
+	if t, ok := prepped.(time.Time); ok {
+		return t.UTC(), nil
+	}
+	return prepped, nil
 }
 func (f *DateTimeField) PreSave(model Model, add bool) (any, error) {
 	if f.AutoNow || (add && f.AutoNowAdd) {

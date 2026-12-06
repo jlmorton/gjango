@@ -3,6 +3,7 @@ package orm
 import (
 	"fmt"
 	"hash/fnv"
+	"math"
 	"strings"
 	"time"
 
@@ -244,7 +245,32 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 	if val == nil {
 		return "NULL", nil, nil
 	}
-	return compiler.NextPlaceholder(), []any{val}, nil
+	ph := compiler.NextPlaceholder()
+	if b != nil && b.Vendor() == "postgresql" {
+		switch n := val.(type) {
+		case bool:
+			ph += "::boolean"
+		case int8, int16, int32, uint8, uint16:
+			ph += "::integer"
+		case int:
+			if n >= math.MinInt32 && n <= math.MaxInt32 {
+				ph += "::integer"
+			} else {
+				ph += "::bigint"
+			}
+		case int64:
+			if n >= math.MinInt32 && n <= math.MaxInt32 {
+				ph += "::integer"
+			} else {
+				ph += "::bigint"
+			}
+		case uint, uint32, uint64:
+			ph += "::bigint"
+		case float32, float64:
+			ph += "::double precision"
+		}
+	}
+	return ph, []any{val}, nil
 }
 
 func (v *Value) RelabeledClone(map[string]string) Expression { return v.Clone() }
@@ -569,6 +595,7 @@ func (e *ExpressionWrapper) SetSourceExpressions(exprs []Expression) {
 		e.Expr = exprs[0]
 	}
 }
+func (e *ExpressionWrapper) Conditional() bool                { return e.Expr != nil && e.Expr.Conditional() }
 func (e *ExpressionWrapper) ContainsAggregate() bool        { return e.Expr != nil && e.Expr.ContainsAggregate() }
 func (e *ExpressionWrapper) ContainsOverClause() bool       { return e.Expr != nil && e.Expr.ContainsOverClause() }
 func (e *ExpressionWrapper) ContainsColumnReferences() bool { return e.Expr != nil && e.Expr.ContainsColumnReferences() }
@@ -1063,6 +1090,7 @@ func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[st
 func (s *Subquery) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	subCompiler := NewSQLCompiler(s.Query, b)
 	subCompiler.ParamOffset = compiler.ParamCount
+	subCompiler.ParamCount = compiler.ParamCount
 	sqlStr, params, err := subCompiler.AsSQL(true, false)
 	if err != nil {
 		return "", nil, err

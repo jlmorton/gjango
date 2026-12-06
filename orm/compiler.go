@@ -484,7 +484,11 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				desc = !desc
 			}
 			if ann, ok := q.Annotations[fieldPath]; ok {
-				ob := NewOrderBy(NewRef(fieldPath, ann), desc)
+				orderExpr := Expression(NewRef(fieldPath, ann))
+				if !ann.ContainsAggregate() && !ann.ContainsOverClause() {
+					orderExpr = ann
+				}
+				ob := NewOrderBy(orderExpr, desc)
 				sqlStr, params, err := c.Compile(ob)
 				if err != nil {
 					return nil, err
@@ -545,6 +549,15 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if q.Reversed {
 				obRes = obRes.ReverseOrdering()
 			}
+			if q.Distinct && len(q.DistinctFields) == 0 {
+				if fExpr, ok := v.Expr.(*FExpr); ok {
+					if _, inAnn := c.Annotations[fExpr.Name]; inAnn && !c.hasSelectedColumnNamed(fExpr.Name) {
+						obCopy := *obRes
+						obCopy.Expr = NewRef(fExpr.Name, obRes.Expr)
+						obRes = &obCopy
+					}
+				}
+			}
 			sqlStr, params, err := c.Compile(obRes)
 			if err != nil {
 				return nil, err
@@ -588,6 +601,15 @@ func stripOrderByDirection(sqlStr string) string {
 		}
 	}
 	return sqlStr
+}
+
+func (c *SQLCompiler) hasSelectedColumnNamed(name string) bool {
+	for _, si := range c.Select {
+		if si.Target != nil && (si.Target.Column() == name || si.Target.Name() == name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *SQLCompiler) findOrderingName(
@@ -1053,6 +1075,9 @@ func (c *SQLInsertCompiler) prepareValue(field Field, val any) (any, error) {
 }
 
 func (c *SQLInsertCompiler) preSaveVal(field Field, obj Model) (any, error) {
+	if obj.State().IsFieldUnset(field.Attname()) {
+		return nil, nil
+	}
 	if pending, ok := obj.State().GetPendingExpr(field.Name(), field.Attname()); ok {
 		return pending, nil
 	}
