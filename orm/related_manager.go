@@ -81,9 +81,12 @@ type RelatedManager struct {
 	db          *conn.DB
 	instance    Model
 	rel         *ManyToOneRel
+	relField    RelatedField
 	fk          *ForeignKey
+	fo          *ForeignObject
 	targetField Field
 	targetVal   any
+	targetKey   string
 	cacheName   string
 	mgrCfg      relatedManagerConfig
 }
@@ -102,12 +105,50 @@ func NewRelatedManager(db *conn.DB, instance Model, rel *ManyToOneRel, opts ...R
 	if rel == nil || rel.FieldRel == nil {
 		return nil, dberr.NewFieldError("RelatedManager requires a non-nil ManyToOneRel", nil)
 	}
-	fk, ok := asFK(rel.FieldRel)
-	if !ok {
-		return nil, dberr.NewFieldError("ManyToOneRel field must be a ForeignKey", nil)
-	}
 	if !isModelPKSet(instance, instance.ModelMeta()) {
 		return nil, dberr.NewFieldError(fmt.Sprintf("'%s' instance needs to have a primary key value before this relationship can be used.", instance.ModelMeta().ObjectName), nil)
+	}
+	cacheName := rel.AccessorName()
+	if cacheName == "" {
+		cacheName = rel.QueryName()
+	}
+
+	if fo, isFO := rel.FieldRel.(*ForeignObject); isFO {
+		pairs := fo.RelatedFields()
+		foreignFields := make([]Field, len(pairs))
+		for i, p := range pairs {
+			foreignFields[i] = p[1]
+		}
+		vals, key, ok := extractTupleFields(instance, foreignFields)
+		var targetField Field
+		if len(foreignFields) > 0 {
+			targetField = foreignFields[0]
+		}
+		var targetVal any
+		if ok {
+			if len(vals) == 1 {
+				targetVal = vals[0]
+			} else {
+				targetVal = vals
+			}
+		}
+		return &RelatedManager{
+			db:          db,
+			instance:    instance,
+			rel:         rel,
+			relField:    fo,
+			fo:          fo,
+			targetField: targetField,
+			targetVal:   targetVal,
+			targetKey:   key,
+			cacheName:   cacheName,
+			mgrCfg:      cfg,
+		}, nil
+	}
+
+	fk, ok := asFK(rel.FieldRel)
+	if !ok {
+		return nil, dberr.NewFieldError("ManyToOneRel field must be a ForeignKey or ForeignObject", nil)
 	}
 	tf := fk.resolveTargetField()
 	var targetVal any
@@ -127,14 +168,11 @@ func NewRelatedManager(db *conn.DB, instance Model, rel *ManyToOneRel, opts ...R
 	} else {
 		targetVal = instance.PK()
 	}
-	cacheName := rel.AccessorName()
-	if cacheName == "" {
-		cacheName = rel.QueryName()
-	}
 	return &RelatedManager{
 		db:          db,
 		instance:    instance,
 		rel:         rel,
+		relField:    fk,
 		fk:          fk,
 		targetField: tf,
 		targetVal:   targetVal,
@@ -198,14 +236,23 @@ func (m *RelatedManager) GetQuerySet() *QuerySet[Model] {
 	if m.targetVal == nil {
 		return qs.None()
 	}
-	qs = qs.Filter(KV{m.fk.Name(): m.instance})
+	relFieldName := m.relField.Name()
+	qs = qs.Filter(KV{relFieldName: m.instance})
 	if m.targetVal != nil && m.db != nil && m.db.Features() != nil && m.db.Features().InterpretsEmptyStringsAsNulls() {
 		if s, ok := m.targetVal.(string); ok && s == "" {
 			return qs.None()
 		}
 	}
-	qs.knownRelatedObjects = map[Field]map[any]Model{
-		m.fk: {normalizePKForCompare(m.targetVal): m.instance},
+	if m.fo != nil {
+		if m.targetKey != "" {
+			qs.knownRelatedObjects = map[Field]map[any]Model{
+				m.fo: {m.targetKey: m.instance},
+			}
+		}
+	} else if m.fk != nil {
+		qs.knownRelatedObjects = map[Field]map[any]Model{
+			m.fk: {normalizePKForCompare(m.targetVal): m.instance},
+		}
 	}
 	return qs
 }
@@ -250,6 +297,9 @@ func (m *RelatedManager) AddWithOptions(ctx context.Context, objs []Model, bulk 
 		if obj == nil || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 			return dberr.NewFieldError(fmt.Sprintf("%q instance expected, got %T", m.rel.RelatedModel().ObjectName, obj), nil)
 		}
+		if m.fo != nil {
+			return setForeignObjectField(obj, m.fo, m.instance)
+		}
 		if err := obj.SetFieldValue(m.fk.Attname(), m.targetVal); err != nil {
 			return err
 		}
@@ -268,9 +318,27 @@ func (m *RelatedManager) AddWithOptions(ctx context.Context, objs []Model, bulk 
 			}
 			pks = append(pks, obj.PK())
 		}
+		updatesKV := KV{}
+		if m.fo != nil {
+			for _, p := range m.fo.RelatedFields() {
+				v, err := m.instance.GetFieldValue(p[1].Attname())
+				if err == nil {
+					if u, isNil, uerr := unwrapValue(v); uerr == nil {
+						if isNil {
+							v = nil
+						} else {
+							v = u
+						}
+					}
+					updatesKV[p[0].Name()] = v
+				}
+			}
+		} else {
+			updatesKV[m.fk.Name()] = m.instance
+		}
 		_, err := NewQuerySet[Model](m.db, m.rel.RelatedModel()).
 			Filter(KV{"pk__in": pks}).
-			Update(ctx, KV{m.fk.Name(): m.instance})
+			Update(ctx, updatesKV)
 		return err
 	}
 
@@ -295,8 +363,8 @@ func (m *RelatedManager) Remove(ctx context.Context, objs ...Model) error {
 
 // RemoveWithOptions disassociates objs using bulk UPDATE (bulk=true) or per-object Save (bulk=false).
 func (m *RelatedManager) RemoveWithOptions(ctx context.Context, objs []Model, bulk bool) error {
-	if !m.fk.IsNull() {
-		return dberr.NewFieldError(fmt.Sprintf("Cannot remove from non-nullable ForeignKey %s.%s.", m.rel.RelatedModel().ObjectName, m.fk.Name()), nil)
+	if !m.relField.IsNull() {
+		return dberr.NewFieldError(fmt.Sprintf("Cannot remove from non-nullable ForeignKey %s.%s.", m.rel.RelatedModel().ObjectName, m.relField.Name()), nil)
 	}
 	if len(objs) == 0 {
 		return nil
@@ -305,15 +373,27 @@ func (m *RelatedManager) RemoveWithOptions(ctx context.Context, objs []Model, bu
 		return err
 	}
 	expectedConcrete := m.rel.RelatedModel().GetConcreteModel()
-	expectedKey := normalizePKForCompare(m.targetVal)
 	oldIDs := make([]any, 0, len(objs))
 	for _, obj := range objs {
 		if obj == nil || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 			return dberr.NewFieldError(fmt.Sprintf("%q instance expected, got %T", m.rel.RelatedModel().ObjectName, obj), nil)
 		}
-		val, err := obj.GetFieldValue(m.fk.Attname())
-		if err != nil || normalizePKForCompare(val) != expectedKey {
-			return dberr.NewDoesNotExistError(m.rel.RelatedModel().ObjectName, fmt.Sprintf("%v is not related to %v", obj.PK(), m.instance.PK()), nil)
+		if m.fo != nil {
+			pairs := m.fo.RelatedFields()
+			localFields := make([]Field, len(pairs))
+			for i, p := range pairs {
+				localFields[i] = p[0]
+			}
+			_, objKey, ok := extractTupleFields(obj, localFields)
+			if !ok || objKey != m.targetKey {
+				return dberr.NewDoesNotExistError(m.rel.RelatedModel().ObjectName, fmt.Sprintf("%v is not related to %v", obj.PK(), m.instance.PK()), nil)
+			}
+		} else {
+			expectedKey := normalizePKForCompare(m.targetVal)
+			val, err := obj.GetFieldValue(m.fk.Attname())
+			if err != nil || normalizePKForCompare(val) != expectedKey {
+				return dberr.NewDoesNotExistError(m.rel.RelatedModel().ObjectName, fmt.Sprintf("%v is not related to %v", obj.PK(), m.instance.PK()), nil)
+			}
 		}
 		oldIDs = append(oldIDs, obj.PK())
 	}
@@ -327,8 +407,12 @@ func (m *RelatedManager) RemoveWithOptions(ctx context.Context, objs []Model, bu
 				continue
 			}
 		}
-		_ = obj.SetFieldValue(m.fk.Attname(), nil)
-		obj.State().DeleteCachedField(m.fk.Name())
+		if m.fo != nil {
+			_ = setForeignObjectField(obj, m.fo, nil)
+		} else {
+			_ = obj.SetFieldValue(m.fk.Attname(), nil)
+		}
+		obj.State().DeleteCachedField(m.relField.Name())
 	}
 	return nil
 }
@@ -340,8 +424,8 @@ func (m *RelatedManager) Clear(ctx context.Context) error {
 
 // ClearWithOptions clears all related objects using bulk UPDATE or per-object Save.
 func (m *RelatedManager) ClearWithOptions(ctx context.Context, bulk bool) error {
-	if !m.fk.IsNull() {
-		return dberr.NewFieldError(fmt.Sprintf("Cannot clear non-nullable ForeignKey %s.%s.", m.rel.RelatedModel().ObjectName, m.fk.Name()), nil)
+	if !m.relField.IsNull() {
+		return dberr.NewFieldError(fmt.Sprintf("Cannot clear non-nullable ForeignKey %s.%s.", m.rel.RelatedModel().ObjectName, m.relField.Name()), nil)
 	}
 	if err := m.checkFKVal(); err != nil {
 		return err
@@ -353,9 +437,17 @@ func (m *RelatedManager) ClearWithOptions(ctx context.Context, bulk bool) error 
 func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model], bulk bool) (map[string]struct{}, error) {
 	m.removePrefetchedObjects()
 	hasFilter := m.mgrCfg.managerFilter != nil || (m.rel.RelatedModel() != nil && m.rel.RelatedModel().DefaultManagerFilter != nil && !m.mgrCfg.isBase)
+	clearUpdates := KV{}
+	if m.fo != nil {
+		for _, p := range m.fo.RelatedFields() {
+			clearUpdates[p[0].Name()] = nil
+		}
+	} else {
+		clearUpdates[m.fk.Name()] = nil
+	}
 	if bulk {
 		if !hasFilter {
-			_, err := qs.Update(ctx, KV{m.fk.Name(): nil})
+			_, err := qs.Update(ctx, clearUpdates)
 			return nil, err
 		}
 		objs, err := qs.Fetch(ctx)
@@ -371,7 +463,7 @@ func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model],
 			cleared[pkKey(obj.ModelMeta(), obj)] = struct{}{}
 			pks = append(pks, obj.PK())
 		}
-		if _, err := NewBaseManager[Model](m.db, m.rel.RelatedModel()).Filter(KV{"pk__in": pks}).Update(ctx, KV{m.fk.Name(): nil}); err != nil {
+		if _, err := NewBaseManager[Model](m.db, m.rel.RelatedModel()).Filter(KV{"pk__in": pks}).Update(ctx, clearUpdates); err != nil {
 			return nil, err
 		}
 		return cleared, nil
@@ -384,12 +476,26 @@ func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model],
 	spFalse := false
 	err = conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		for _, obj := range objs {
-			if err := obj.SetFieldValue(m.fk.Attname(), nil); err != nil {
-				return err
-			}
-			obj.State().DeleteCachedField(m.fk.Name())
-			if err := Save(txCtx, m.db, obj, WithUpdateFields(m.fk.Name())); err != nil {
-				return err
+			if m.fo != nil {
+				if err := setForeignObjectField(obj, m.fo, nil); err != nil {
+					return err
+				}
+				obj.State().DeleteCachedField(m.fo.Name())
+				var uFields []string
+				for _, p := range m.fo.RelatedFields() {
+					uFields = append(uFields, p[0].Name())
+				}
+				if err := Save(txCtx, m.db, obj, WithUpdateFields(uFields...)); err != nil {
+					return err
+				}
+			} else {
+				if err := obj.SetFieldValue(m.fk.Attname(), nil); err != nil {
+					return err
+				}
+				obj.State().DeleteCachedField(m.fk.Name())
+				if err := Save(txCtx, m.db, obj, WithUpdateFields(m.fk.Name())); err != nil {
+					return err
+				}
 			}
 			cleared[pkKey(obj.ModelMeta(), obj)] = struct{}{}
 		}
@@ -511,8 +617,8 @@ type ManyRelatedManager struct {
 	prefetchCacheName string
 	sourceFieldName   string
 	targetFieldName   string
-	sourceField       *ForeignKey
-	targetField       *ForeignKey
+	sourceField       RelatedField
+	targetField       RelatedField
 	symmetrical       bool
 	coreFilters       KV
 	sourceVal         any
@@ -617,7 +723,27 @@ func newManyRelatedManager(db *conn.DB, instance Model, rel *ManyToManyRel, reve
 	}
 	mgr.mgrCfg = cfg
 
-	tf := mgr.sourceField.resolveTargetField()
+	pairs := mgr.sourceField.RelatedFields()
+	if len(pairs) > 1 {
+		foreignFields := make([]Field, len(pairs))
+		for i, p := range pairs {
+			foreignFields[i] = p[1]
+		}
+		vals, _, ok := extractTupleFields(instance, foreignFields)
+		if !ok {
+			return nil, dberr.NewFieldError(fmt.Sprintf("%s needs values for %q before using M2M relation", instance.ModelMeta().ObjectName, mgr.sourceFieldName), nil)
+		}
+		mgr.sourceVal = vals
+		mgr.coreFilters = KV{mgr.queryFieldName: instance}
+		return mgr, nil
+	}
+
+	var tf Field
+	if len(pairs) == 1 {
+		tf = pairs[0][1]
+	} else if fk, ok := asFK(mgr.sourceField); ok {
+		tf = fk.resolveTargetField()
+	}
 	var sourceVal any
 	if tf != nil {
 		v, err := instance.GetFieldValue(tf.Attname())
@@ -705,7 +831,11 @@ func (m *ManyRelatedManager) constrainedTarget() *QuerySet[Model] {
 	if m.mgrCfg.managerFilter != nil || (m.targetModel != nil && m.targetModel.DefaultManagerFilter != nil && !m.mgrCfg.isBase) {
 		return nil
 	}
-	if !m.targetField.DBConstraint || m.db == nil || m.db.Features() == nil || !m.db.Features().SupportsForeignKeys() {
+	tgtFK, ok := asFK(m.targetField)
+	if !ok || !tgtFK.DBConstraint || m.db == nil || m.db.Features() == nil || !m.db.Features().SupportsForeignKeys() {
+		return nil
+	}
+	if _, srcIsFK := asFK(m.sourceField); !srcIsFK {
 		return nil
 	}
 	qs := NewQuerySet[Model](m.db, m.through).Filter(KV{m.sourceFieldName: m.sourceVal})
@@ -760,17 +890,22 @@ func (m *ManyRelatedManager) AddWithDefaults(ctx context.Context, throughDefault
 	if len(objs) == 0 {
 		return nil
 	}
-	if _, err := m.extractTargetIDs(m.targetField, objs); err != nil {
+	srcFK, srcOK := asFK(m.sourceField)
+	tgtFK, tgtOK := asFK(m.targetField)
+	if !srcOK || !tgtOK {
+		return dberr.NewFieldError("Cannot use Add() on a ManyToManyField backed by ForeignObject; create through model instances directly.", nil)
+	}
+	if _, err := m.extractTargetIDs(tgtFK, objs); err != nil {
 		return err
 	}
 	m.removePrefetchedObjects()
 	spFalse := false
 	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
-		if err := m.addItems(txCtx, m.sourceField, m.targetField, m.sourceVal, throughDefaults, objs); err != nil {
+		if err := m.addItems(txCtx, srcFK, tgtFK, m.sourceVal, throughDefaults, objs); err != nil {
 			return err
 		}
 		if m.symmetrical {
-			if err := m.addItems(txCtx, m.targetField, m.sourceField, m.sourceVal, throughDefaults, objs); err != nil {
+			if err := m.addItems(txCtx, tgtFK, srcFK, m.sourceVal, throughDefaults, objs); err != nil {
 				return err
 			}
 		}
@@ -981,7 +1116,11 @@ func (m *ManyRelatedManager) hasTargetManagerFilter() bool {
 }
 
 func (m *ManyRelatedManager) visibleTargetIDs(ctx context.Context, candidateIDs []any) ([]any, error) {
-	targetRH := m.targetField.resolveTargetField()
+	tgtFK, ok := asFK(m.targetField)
+	if !ok {
+		return nil, dberr.NewFieldError("Cannot query visible target IDs on a ManyToManyField backed by ForeignObject.", nil)
+	}
+	targetRH := tgtFK.resolveTargetField()
 	targetAtt := "pk"
 	if targetRH != nil {
 		targetAtt = targetRH.Attname()
@@ -998,8 +1137,12 @@ func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 	if len(objs) == 0 {
 		return nil
 	}
+	tgtFK, ok := asFK(m.targetField)
+	if !ok {
+		return dberr.NewFieldError("Cannot use Remove() on a ManyToManyField backed by ForeignObject.", nil)
+	}
 	m.removePrefetchedObjects()
-	ids, err := m.extractTargetIDs(m.targetField, objs)
+	ids, err := m.extractTargetIDs(tgtFK, objs)
 	if err != nil {
 		return err
 	}
@@ -1077,7 +1220,11 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 		}
 	}
 	copied := append([]any(nil), objs...)
-	newIDs, err := m.extractTargetIDs(m.targetField, copied)
+	tgtFK, ok := asFK(m.targetField)
+	if !ok {
+		return dberr.NewFieldError("Cannot use Set() on a ManyToManyField backed by ForeignObject.", nil)
+	}
+	newIDs, err := m.extractTargetIDs(tgtFK, copied)
 	if err != nil {
 		return err
 	}
@@ -1091,7 +1238,7 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 			return m.AddWithDefaults(txCtx, cfg.throughDefaults, copied...)
 		}
 
-		targetRH := m.targetField.resolveTargetField()
+		targetRH := tgtFK.resolveTargetField()
 		targetAtt := "pk"
 		if targetRH != nil {
 			targetAtt = targetRH.Attname()

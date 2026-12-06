@@ -240,6 +240,9 @@ func (j *Join) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 
 	onClause := strings.Join(conds, " AND ")
 	if onClause == "" {
+		if j.JoinField != nil {
+			return "", nil, dberr.NewFieldError("Join generated an empty ON clause.", nil)
+		}
 		onClause = "1 = 1"
 	}
 	return fmt.Sprintf("%s %s ON (%s)", j.JoinType.String(), tableExpr, onClause), params, nil

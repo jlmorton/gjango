@@ -274,6 +274,8 @@ func prefetchOneLevel(
 		return prefetchForwardFK(ctx, db, instances, rel, toAttr, asAttr, customQS)
 	case *OneToOneField:
 		return prefetchForwardFK(ctx, db, instances, &rel.ForeignKey, toAttr, asAttr, customQS)
+	case *ForeignObject:
+		return prefetchForwardForeignObject(ctx, db, instances, rel, toAttr, asAttr, customQS)
 	case *OneToOneRel:
 		return prefetchReverseO2O(ctx, db, instances, rel, toAttr, asAttr, customQS)
 	case *ManyToOneRel:
@@ -477,6 +479,150 @@ func prefetchReverseO2O(
 	return append(alreadyCached, relModels...), additionalLookups, nil
 }
 
+func extractTupleFields(m Model, fields []Field) ([]any, string, bool) {
+	vals := make([]any, len(fields))
+	keyParts := make([]string, len(fields))
+	for i, f := range fields {
+		if f == nil {
+			return nil, "", false
+		}
+		raw, err := m.GetFieldValue(f.Attname())
+		if err != nil || raw == nil {
+			return nil, "", false
+		}
+		if n, isWrapper := isNullWrapperEmpty(raw); isWrapper && n {
+			return nil, "", false
+		}
+		if u, isNil, uerr := unwrapValue(raw); uerr == nil {
+			if isNil {
+				return nil, "", false
+			}
+			raw = u
+		}
+		norm := normalizePKForCompare(raw)
+		vals[i] = raw
+		keyParts[i] = fmt.Sprintf("%T:%#v", norm, norm)
+	}
+	return vals, strings.Join(keyParts, "|"), true
+}
+
+func compositeValueKey(vals []any) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		norm := normalizePKForCompare(v)
+		parts[i] = fmt.Sprintf("%T:%#v", norm, norm)
+	}
+	return strings.Join(parts, "|")
+}
+
+func prefetchForwardForeignObject(
+	ctx context.Context,
+	db *conn.DB,
+	instances []Model,
+	fo *ForeignObject,
+	cacheName string,
+	asAttr bool,
+	customQS AnyQuerySet,
+) ([]Model, []*PrefetchSpec, error) {
+	targetMeta := fo.TargetMeta
+	pairs := fo.RelatedFields()
+	if targetMeta == nil || len(pairs) == 0 {
+		return nil, nil, dberr.NewFieldError(fmt.Sprintf("ForeignObject %q has unresolved target", fo.Name()), nil)
+	}
+	localFields := make([]Field, len(pairs))
+	foreignFields := make([]Field, len(pairs))
+	for i, p := range pairs {
+		localFields[i] = p[0]
+		foreignFields[i] = p[1]
+	}
+
+	var toFetch []Model
+	var alreadyCached []Model
+	var tupleVals [][]any
+	seenVals := make(map[string]struct{})
+
+	for _, inst := range instances {
+		if !asAttr && customQS == nil && !inst.State().IsAutoParentCached(fo.Name()) {
+			if cached, ok := inst.State().GetCachedField(fo.Name()); ok {
+				if cm, ok := cached.(Model); ok && cm != nil {
+					alreadyCached = append(alreadyCached, cm)
+				}
+				continue
+			}
+		}
+		toFetch = append(toFetch, inst)
+		vals, k, ok := extractTupleFields(inst, localFields)
+		if !ok {
+			continue
+		}
+		if _, seen := seenVals[k]; !seen {
+			seenVals[k] = struct{}{}
+			tupleVals = append(tupleVals, vals)
+		}
+	}
+
+	if len(toFetch) == 0 {
+		return alreadyCached, nil, nil
+	}
+
+	var relModels []Model
+	var additionalLookups []*PrefetchSpec
+	if len(tupleVals) > 0 {
+		qs := buildPrefetchBaseQS(db, targetMeta, customQS, true)
+		additionalLookups = clonePrefetchSpecs(qs.PrefetchLookups())
+		qs.prefetchLookups = nil
+		qs.query.ClearOrdering(true, true)
+		if len(pairs) == 1 {
+			singleVals := make([]any, len(tupleVals))
+			for i, tv := range tupleVals {
+				singleVals[i] = tv[0]
+			}
+			qs = qs.Filter(KV{foreignFields[0].Name() + LookupSep + "in": singleVals})
+		} else {
+			lhsExprs := make([]Expression, len(foreignFields))
+			for i, ff := range foreignFields {
+				lhsExprs[i] = F(ff.Name())
+			}
+			qs = qs.Filter(&TupleLookup{
+				Name:      "in",
+				LHSExprs:  lhsExprs,
+				RHSTuples: tupleVals,
+			})
+		}
+		if fo.ExtraDescriptorFilter != nil {
+			for _, extra := range fo.ExtraDescriptorFilter(nil) {
+				qs = qs.Filter(extra)
+			}
+		}
+		var err error
+		relModels, err = qs.Fetch(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	byKey := make(map[string]Model, len(relModels))
+	for _, rm := range relModels {
+		if _, k, ok := extractTupleFields(rm, foreignFields); ok {
+			byKey[k] = rm
+		}
+	}
+
+	for _, inst := range toFetch {
+		var match Model
+		if _, k, ok := extractTupleFields(inst, localFields); ok {
+			match = byKey[k]
+		}
+		if asAttr {
+			inst.State().SetCachedField(cacheName, match)
+		} else {
+			inst.State().SetCachedField(fo.Name(), match)
+		}
+	}
+
+	return append(alreadyCached, relModels...), additionalLookups, nil
+}
+
 func prefetchReverseM2O(
 	ctx context.Context,
 	db *conn.DB,
@@ -486,6 +632,9 @@ func prefetchReverseM2O(
 	asAttr bool,
 	customQS AnyQuerySet,
 ) ([]Model, []*PrefetchSpec, error) {
+	if fo, isFO := rel.FieldRel.(*ForeignObject); isFO {
+		return prefetchReverseM2OForeignObject(ctx, db, instances, rel, fo, cacheName, asAttr, customQS)
+	}
 	fk, ok := asFK(rel.FieldRel)
 	if !ok {
 		return nil, nil, dberr.NewFieldError("ManyToOneRel field is not a ForeignKey", nil)
@@ -581,6 +730,117 @@ func prefetchReverseM2O(
 	return append(alreadyCached, relModels...), additionalLookups, nil
 }
 
+func prefetchReverseM2OForeignObject(
+	ctx context.Context,
+	db *conn.DB,
+	instances []Model,
+	rel *ManyToOneRel,
+	fo *ForeignObject,
+	cacheName string,
+	asAttr bool,
+	customQS AnyQuerySet,
+) ([]Model, []*PrefetchSpec, error) {
+	pairs := fo.RelatedFields()
+	if len(pairs) == 0 {
+		return nil, nil, dberr.NewFieldError(fmt.Sprintf("ForeignObject %q has no related field pairs", fo.Name()), nil)
+	}
+	localFields := make([]Field, len(pairs))
+	foreignFields := make([]Field, len(pairs))
+	for i, p := range pairs {
+		localFields[i] = p[0]
+		foreignFields[i] = p[1]
+	}
+
+	storeKey := cacheName
+	if !asAttr {
+		storeKey = rel.AccessorName()
+		if storeKey == "" {
+			storeKey = rel.QueryName()
+		}
+	}
+
+	var toFetch []Model
+	var alreadyCached []Model
+	var srcTuples [][]any
+	seen := make(map[string]struct{})
+	for _, inst := range instances {
+		if cached, ok := inst.State().Prefetched(storeKey); ok {
+			alreadyCached = append(alreadyCached, cached...)
+			continue
+		}
+		toFetch = append(toFetch, inst)
+		vals, k, ok := extractTupleFields(inst, foreignFields)
+		if !ok {
+			continue
+		}
+		if _, exists := seen[k]; !exists {
+			seen[k] = struct{}{}
+			srcTuples = append(srcTuples, vals)
+		}
+	}
+
+	if len(toFetch) == 0 {
+		return alreadyCached, nil, nil
+	}
+
+	var relModels []Model
+	var additionalLookups []*PrefetchSpec
+	if len(srcTuples) > 0 {
+		qs := buildPrefetchBaseQS(db, rel.RelatedModel(), customQS, false)
+		additionalLookups = clonePrefetchSpecs(qs.PrefetchLookups())
+		qs.prefetchLookups = nil
+		var filterVal any = srcTuples
+		if len(pairs) == 1 {
+			single := make([]any, len(srcTuples))
+			for i, tv := range srcTuples {
+				single[i] = tv[0]
+			}
+			filterVal = single
+		}
+		qs = qs.Filter(KV{fo.Name() + LookupSep + "in": filterVal})
+		var err error
+		relModels, err = qs.Fetch(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	instByKey := make(map[string]Model, len(toFetch))
+	for _, inst := range toFetch {
+		if _, k, ok := extractTupleFields(inst, foreignFields); ok {
+			instByKey[k] = inst
+		}
+	}
+
+	hasChildPrefetch := hasChildPrefetchFor(additionalLookups, fo.Name())
+	grouped := make(map[string][]Model)
+	for _, rm := range relModels {
+		if _, k, ok := extractTupleFields(rm, localFields); ok {
+			grouped[k] = append(grouped[k], rm)
+			if !hasChildPrefetch {
+				if parent, exists := instByKey[k]; exists {
+					if _, cached := rm.State().GetCachedField(fo.Name()); !cached {
+						rm.State().SetCachedField(fo.Name(), parent)
+					}
+				}
+			}
+		}
+	}
+
+	for _, inst := range toFetch {
+		var list []Model
+		if _, k, ok := extractTupleFields(inst, foreignFields); ok {
+			list = grouped[k]
+		}
+		if list == nil {
+			list = []Model{}
+		}
+		inst.State().SetPrefetched(storeKey, list)
+	}
+
+	return append(alreadyCached, relModels...), additionalLookups, nil
+}
+
 func prefetchM2M(
 	ctx context.Context,
 	db *conn.DB,
@@ -592,20 +852,20 @@ func prefetchM2M(
 	customQS AnyQuerySet,
 ) ([]Model, []*PrefetchSpec, error) {
 	m2m := rel.FieldRel
-	fromFK, toFK := m2m.throughLinkFields()
-	if fromFK == nil || toFK == nil {
+	fromRel, toRel := m2m.throughLinkFields()
+	if fromRel == nil || toRel == nil {
 		return nil, nil, dberr.NewFieldError(fmt.Sprintf("could not resolve through link fields for %s", m2m.Name()), nil)
 	}
 
 	var targetMeta *ModelMeta
 	var queryFieldName string
 	var defaultCacheName string
-	var sourceFK *ForeignKey
+	var sourceRel RelatedField
 	if !reverse {
 		targetMeta = rel.ModelMeta
 		queryFieldName = rel.QueryName()
 		defaultCacheName = m2m.Name()
-		sourceFK = fromFK
+		sourceRel = fromRel
 	} else {
 		targetMeta = rel.RelatedModelMeta
 		queryFieldName = m2m.Name()
@@ -613,7 +873,7 @@ func prefetchM2M(
 		if defaultCacheName == "" {
 			defaultCacheName = rel.QueryName()
 		}
-		sourceFK = toFK
+		sourceRel = toRel
 	}
 
 	storeKey := cacheName
@@ -621,14 +881,21 @@ func prefetchM2M(
 		storeKey = defaultCacheName
 	}
 
-	sourceTargetField := sourceFK.resolveTargetField()
-	if sourceTargetField == nil {
-		sourceTargetField = instances[0].ModelMeta().PK
+	pairs := sourceRel.RelatedFields()
+	if len(pairs) == 0 {
+		return nil, nil, dberr.NewFieldError(fmt.Sprintf("prefetch M2M could not resolve link pairs for %s", sourceRel.Name()), nil)
+	}
+	localFields := make([]Field, len(pairs))
+	foreignFields := make([]Field, len(pairs))
+	for i, p := range pairs {
+		localFields[i] = p[0]
+		foreignFields[i] = p[1]
 	}
 
 	var toFetch []Model
 	var alreadyCached []Model
-	srcVals := make([]any, 0, len(instances))
+	var srcVals []any
+	var srcTuples [][]any
 	seen := make(map[string]struct{})
 	for _, inst := range instances {
 		if cached, ok := inst.State().Prefetched(storeKey); ok {
@@ -636,14 +903,17 @@ func prefetchM2M(
 			continue
 		}
 		toFetch = append(toFetch, inst)
-		val, err := inst.GetFieldValue(sourceTargetField.Attname())
-		if err != nil || val == nil {
+		vals, k, ok := extractTupleFields(inst, foreignFields)
+		if !ok {
 			continue
 		}
-		k := fmt.Sprintf("%T:%#v", normalizePKForCompare(val), normalizePKForCompare(val))
-		if _, ok := seen[k]; !ok {
+		if _, exists := seen[k]; !exists {
 			seen[k] = struct{}{}
-			srcVals = append(srcVals, val)
+			if len(pairs) == 1 {
+				srcVals = append(srcVals, vals[0])
+			} else {
+				srcTuples = append(srcTuples, vals)
+			}
 		}
 	}
 
@@ -651,7 +921,7 @@ func prefetchM2M(
 		return alreadyCached, nil, nil
 	}
 
-	if len(srcVals) == 0 {
+	if (len(pairs) == 1 && len(srcVals) == 0) || (len(pairs) > 1 && len(srcTuples) == 0) {
 		for _, inst := range toFetch {
 			inst.State().SetPrefetched(storeKey, []Model{})
 		}
@@ -666,32 +936,46 @@ func prefetchM2M(
 		return nil, nil, err
 	}
 
-	filterPath := queryFieldName + LookupSep + sourceTargetField.Name() + LookupSep + "in"
-	if err := qs.query.AddQWithReuse(Q(Predicate{Path: filterPath, Value: srcVals}), true); err != nil {
-		return nil, nil, err
+	if len(pairs) == 1 {
+		filterPath := queryFieldName + LookupSep + foreignFields[0].Name() + LookupSep + "in"
+		if err := qs.query.AddQWithReuse(Q(Predicate{Path: filterPath, Value: srcVals}), true); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		filterPath := queryFieldName + LookupSep + "in"
+		if err := qs.query.AddQWithReuse(Q(Predicate{Path: filterPath, Value: srcTuples}), true); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	// Identify the through table alias in qs.query so we can select sourceFK.Column() alongside target columns.
+	// Identify the through table alias in qs.query so we can select source link column(s) alongside target columns.
 	q := qs.query
 	throughTable := rel.Through.GetConcreteModel().DBTable
-	if sourceFK.ModelMeta() != nil {
-		throughTable = sourceFK.ModelMeta().GetConcreteModel().DBTable
+	if sourceRel.ModelMeta() != nil {
+		throughTable = sourceRel.ModelMeta().GetConcreteModel().DBTable
 	}
 	aliases := q.TableMap[throughTable]
 	if len(aliases) == 0 {
 		return nil, nil, dberr.NewFieldError(fmt.Sprintf("prefetch M2M could not locate through table alias for %s", throughTable), nil)
 	}
 	throughAlias := aliases[len(aliases)-1]
-	if err := applyPrefetchWindowOnly(qs, qsDB, NewCol(throughAlias, sourceFK, sourceFK)); err != nil {
+	if err := applyPrefetchWindowOnly(qs, qsDB, NewCol(throughAlias, localFields[0], localFields[0])); err != nil {
 		return nil, nil, err
 	}
 
 	qn := qsDB.Backend().Operations().QuoteName
-	const extraKey = "_prefetch_related_val"
-	q.ExtraSelect[extraKey] = ExtraSelectItem{
-		SQL: fmt.Sprintf("%s.%s", qn(throughAlias), qn(sourceFK.Column())),
+	extraKeys := make([]string, len(localFields))
+	for i, lf := range localFields {
+		ek := "_prefetch_related_val"
+		if i > 0 || len(localFields) > 1 {
+			ek = fmt.Sprintf("_prefetch_related_val_%d", i)
+		}
+		extraKeys[i] = ek
+		q.ExtraSelect[ek] = ExtraSelectItem{
+			SQL: fmt.Sprintf("%s.%s", qn(throughAlias), qn(lf.Column())),
+		}
+		q.ExtraSelectOrder = append(q.ExtraSelectOrder, ek)
 	}
-	q.ExtraSelectOrder = append(q.ExtraSelectOrder, extraKey)
 
 	relModels, extraRows, err := materializeQueryModels(ctx, qsDB, q)
 	if err != nil {
@@ -703,20 +987,25 @@ func prefetchM2M(
 		if i >= len(extraRows) {
 			break
 		}
-		rawSrc := extraRows[i][extraKey]
-		if sourceTargetField != nil {
-			if conv, err := sourceTargetField.FromDBValue(rawSrc, nil, qsDB.Backend()); err == nil {
-				rawSrc = conv
+		rowVals := make([]any, len(extraKeys))
+		for j, ek := range extraKeys {
+			rawSrc := extraRows[i][ek]
+			if foreignFields[j] != nil {
+				if conv, cErr := foreignFields[j].FromDBValue(rawSrc, nil, qsDB.Backend()); cErr == nil {
+					rawSrc = conv
+				}
 			}
+			rowVals[j] = rawSrc
 		}
-		k := fmt.Sprintf("%T:%#v", normalizePKForCompare(rawSrc), normalizePKForCompare(rawSrc))
+		k := compositeValueKey(rowVals)
 		grouped[k] = append(grouped[k], rm)
 	}
 
 	for _, inst := range toFetch {
-		val, _ := inst.GetFieldValue(sourceTargetField.Attname())
-		k := fmt.Sprintf("%T:%#v", normalizePKForCompare(val), normalizePKForCompare(val))
-		list := grouped[k]
+		var list []Model
+		if _, k, ok := extractTupleFields(inst, foreignFields); ok {
+			list = grouped[k]
+		}
 		if list == nil {
 			list = []Model{}
 		}
@@ -1428,7 +1717,10 @@ func (m *ManyRelatedManager) GetPrefetchQuerysets(instances []Model, querysets .
 	if err != nil {
 		return PrefetchResult{}, err
 	}
-	tf := m.sourceField.resolveTargetField()
+	var tf Field
+	if fr := m.sourceField.ForeignRelatedFields(); len(fr) > 0 {
+		tf = fr[0]
+	}
 	if tf == nil {
 		tf = m.instance.ModelMeta().PK
 	}

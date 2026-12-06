@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -524,8 +525,15 @@ func (f *ForeignKey) GetJoiningFields(reverseJoin bool) [][2]Field {
 // ForeignObject represents a non-concrete multi-column relation (Django's models.ForeignObject).
 type ForeignObject struct {
 	ForeignKey
-	FromFields []string
-	ToFields   []string
+	FromFields              []string
+	ToFields                []string
+	ExtraRestriction        func(tableAlias, parentAlias string) (Expression, error)
+	ReverseExtraRestriction func(tableAlias, parentAlias string) (Expression, error)
+	ExtraDescriptorFilter   func(Model) []any
+	SkipSetLocalFields      bool
+	EmptyJoiningFields      bool
+	ForwardPathDirect       *bool
+	ForwardTargetPK         bool
 }
 
 // NewForeignObject constructs a ForeignObject relation on a model.
@@ -546,6 +554,10 @@ func (f *ForeignObject) Clone() Field {
 	cp := *f
 	cp.FromFields = append([]string(nil), f.FromFields...)
 	cp.ToFields = append([]string(nil), f.ToFields...)
+	if f.ForwardPathDirect != nil {
+		d := *f.ForwardPathDirect
+		cp.ForwardPathDirect = &d
+	}
 	return &cp
 }
 
@@ -578,6 +590,9 @@ func (f *ForeignObject) RelatedFields() [][2]Field {
 }
 
 func (f *ForeignObject) GetJoiningFields(reverseJoin bool) [][2]Field {
+	if f.EmptyJoiningFields {
+		return nil
+	}
 	pairs := f.RelatedFields()
 	if !reverseJoin {
 		return pairs
@@ -589,14 +604,41 @@ func (f *ForeignObject) GetJoiningFields(reverseJoin bool) [][2]Field {
 	return rev
 }
 
+func (f *ForeignObject) ExtraJoinCondition(_ *Query, tableAlias, parentAlias string) (Expression, error) {
+	if f.ExtraRestriction == nil {
+		return nil, nil
+	}
+	return f.ExtraRestriction(tableAlias, parentAlias)
+}
+
+func (f *ForeignObject) HasExtraRestriction() bool {
+	return f.ExtraRestriction != nil
+}
+
+func (f *ForeignObject) PathInfos() []PathInfo {
+	return f.GetPathInfo(nil)
+}
+
+func (f *ForeignObject) ReversePathInfos() []PathInfo {
+	return f.GetReversePathInfo(nil)
+}
+
 func (f *ForeignObject) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	direct := true
+	if f.ForwardPathDirect != nil {
+		direct = *f.ForwardPathDirect
+	}
+	targets := f.ForeignRelatedFields()
+	if f.ForwardTargetPK && f.TargetMeta != nil && f.TargetMeta.PK != nil {
+		targets = []Field{f.TargetMeta.PK}
+	}
 	return []PathInfo{{
 		FromOpts:         f.Meta,
 		ToOpts:           f.TargetMeta,
-		TargetFields:     f.ForeignRelatedFields(),
+		TargetFields:     targets,
 		JoinField:        f,
 		M2M:              false,
-		Direct:           true,
+		Direct:           direct,
 		FilteredRelation: filteredRelation,
 	}}
 }
@@ -606,15 +648,219 @@ func (f *ForeignObject) GetReversePathInfo(filteredRelation *FilteredRelation) [
 	if f.Meta != nil && f.Meta.PK != nil {
 		targetFields = []Field{f.Meta.PK}
 	}
+	var jf RelatedField = f
+	if f.ReverseExtraRestriction != nil || f.EmptyJoiningFields {
+		jf = &reverseForeignObjectJoinField{fo: f}
+	}
 	return []PathInfo{{
 		FromOpts:         f.TargetMeta,
 		ToOpts:           f.Meta,
 		TargetFields:     targetFields,
-		JoinField:        f,
+		JoinField:        jf,
 		M2M:              false,
 		Direct:           false,
 		FilteredRelation: filteredRelation,
 	}}
+}
+
+type reverseForeignObjectJoinField struct {
+	ForeignObject
+	fo *ForeignObject
+}
+
+func (r *reverseForeignObjectJoinField) Name() string        { return r.fo.Name() }
+func (r *reverseForeignObjectJoinField) Attname() string     { return r.fo.Attname() }
+func (r *reverseForeignObjectJoinField) TargetModelMeta() *ModelMeta { return r.fo.Meta }
+func (r *reverseForeignObjectJoinField) GetJoiningFields(reverseJoin bool) [][2]Field {
+	if r.fo.EmptyJoiningFields {
+		return nil
+	}
+	return r.fo.GetJoiningFields(reverseJoin)
+}
+func (r *reverseForeignObjectJoinField) ExtraJoinCondition(_ *Query, tableAlias, parentAlias string) (Expression, error) {
+	if r.fo.ReverseExtraRestriction == nil {
+		return nil, nil
+	}
+	return r.fo.ReverseExtraRestriction(tableAlias, parentAlias)
+}
+func (r *reverseForeignObjectJoinField) HasExtraRestriction() bool {
+	return r.fo.ReverseExtraRestriction != nil
+}
+func (r *reverseForeignObjectJoinField) ForeignRelatedFields() []Field {
+	pairs := r.fo.RelatedFields()
+	out := make([]Field, 0, len(pairs))
+	for _, p := range pairs {
+		out = append(out, p[0])
+	}
+	return out
+}
+
+// GetForeignObject returns the cached or DB-fetched related model for a ForeignObject field.
+func GetForeignObject(ctx context.Context, db *conn.DB, inst Model, fieldName string) (Model, error) {
+	if inst == nil || inst.ModelMeta() == nil {
+		return nil, dberr.NewFieldError("GetForeignObject requires a non-nil model instance", nil)
+	}
+	meta := inst.ModelMeta()
+	f, err := meta.GetField(fieldName)
+	if err != nil {
+		return nil, err
+	}
+	fo, ok := f.(*ForeignObject)
+	if !ok {
+		return nil, dberr.NewFieldError(fmt.Sprintf("%s.%s is not a ForeignObject", meta.ObjectName, fieldName), nil)
+	}
+	if cached, hasCached := inst.State().GetCachedField(fo.Name()); hasCached {
+		if cached == nil {
+			if fo.IsNull() {
+				return nil, nil
+			}
+			return nil, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s has no %s.", meta.ObjectName, fo.Name()), nil)
+		}
+		if cm, isModel := cached.(Model); isModel {
+			if isNilModel(cm) {
+				if fo.IsNull() {
+					return nil, nil
+				}
+				return nil, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s has no %s.", meta.ObjectName, fo.Name()), nil)
+			}
+			return cm, nil
+		}
+	}
+	if fo.TargetMeta == nil {
+		return nil, dberr.NewFieldError(fmt.Sprintf("%s.%s has unresolved TargetMeta", meta.ObjectName, fo.Name()), nil)
+	}
+
+	pairs := fo.RelatedFields()
+	if len(pairs) == 0 {
+		return nil, dberr.NewFieldError(fmt.Sprintf("%s.%s has no related field pairs", meta.ObjectName, fo.Name()), nil)
+	}
+	filterKV := make(KV, len(pairs))
+	for _, p := range pairs {
+		ff, tf := p[0], p[1]
+		raw, gErr := inst.GetFieldValue(ff.Attname())
+		if gErr != nil || raw == nil {
+			if fo.IsNull() {
+				return nil, nil
+			}
+			return nil, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s has no %s.", meta.ObjectName, fo.Name()), nil)
+		}
+		u, isNil, uErr := unwrapValue(raw)
+		if uErr == nil {
+			if isNil {
+				if fo.IsNull() {
+					return nil, nil
+				}
+				return nil, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s has no %s.", meta.ObjectName, fo.Name()), nil)
+			}
+			raw = u
+		}
+		if strings.HasSuffix(tf.InternalType(), "AutoField") && isZeroNumeric(raw) {
+			if fo.IsNull() {
+				return nil, nil
+			}
+			return nil, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s has no %s.", meta.ObjectName, fo.Name()), nil)
+		}
+		filterKV[tf.Name()] = raw
+	}
+	if db == nil {
+		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	qs := NewBaseManager[Model](db, fo.TargetMeta).Filter(filterKV)
+	if fo.ExtraDescriptorFilter != nil {
+		for _, extra := range fo.ExtraDescriptorFilter(inst) {
+			qs = qs.Filter(extra)
+		}
+	}
+	res, gErr := qs.Get(ctx)
+	if gErr != nil {
+		if errors.Is(gErr, dberr.ErrObjectDoesNotExist) {
+			inst.State().SetCachedField(fo.Name(), nil)
+			if fo.IsNull() {
+				return nil, nil
+			}
+			return nil, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s has no %s.", meta.ObjectName, fo.Name()), gErr)
+		}
+		return nil, gErr
+	}
+	inst.State().SetCachedField(fo.Name(), res)
+	return res, nil
+}
+
+// SetForeignObject assigns val to a ForeignObject field on inst, updating local concrete fields
+// (unless fo.SkipSetLocalFields is true) and caching the related model.
+func SetForeignObject(inst Model, fieldName string, val Model) error {
+	if inst == nil || inst.ModelMeta() == nil {
+		return dberr.NewFieldError("SetForeignObject requires a non-nil model instance", nil)
+	}
+	meta := inst.ModelMeta()
+	f, err := meta.GetField(fieldName)
+	if err != nil {
+		return err
+	}
+	fo, ok := f.(*ForeignObject)
+	if !ok {
+		return dberr.NewFieldError(fmt.Sprintf("%s.%s is not a ForeignObject", meta.ObjectName, fieldName), nil)
+	}
+	return setForeignObjectField(inst, fo, val)
+}
+
+func setForeignObjectField(inst Model, fo *ForeignObject, val Model) error {
+	if val == nil || isNilModel(val) {
+		inst.State().SetCachedField(fo.Name(), nil)
+		if !fo.SkipSetLocalFields {
+			for _, p := range fo.RelatedFields() {
+				ff := p[0]
+				if ff.Attname() == fo.Name() {
+					continue
+				}
+				_ = inst.SetFieldValue(ff.Attname(), nil)
+			}
+		}
+		return nil
+	}
+	if fo.TargetMeta != nil {
+		rmMeta := val.ModelMeta()
+		if rmMeta == nil || !rmMeta.IsSubclass(fo.TargetMeta) {
+			return dberr.NewFieldError(fmt.Sprintf("Cannot assign %v: \"%s.%s\" must be a %q instance.", val, inst.ModelMeta().ObjectName, fo.Name(), fo.TargetMeta.ObjectName), nil)
+		}
+	}
+	inst.State().SetCachedField(fo.Name(), val)
+	if !fo.SkipSetLocalFields {
+		for _, p := range fo.RelatedFields() {
+			ff, tf := p[0], p[1]
+			v, err := val.GetFieldValue(tf.Attname())
+			if err != nil {
+				v = val.PK()
+			} else if u, isNil, uerr := unwrapValue(v); uerr == nil {
+				if isNil {
+					v = nil
+				} else {
+					v = u
+				}
+			}
+			if err := inst.SetFieldValue(ff.Attname(), v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isZeroNumeric(v any) bool {
+	switch x := v.(type) {
+	case int:
+		return x == 0
+	case int64:
+		return x == 0
+	case int32:
+		return x == 0
+	case uint64:
+		return x == 0
+	case uint:
+		return x == 0
+	default:
+		return false
+	}
 }
 
 func (f *ForeignKey) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
@@ -779,10 +1025,12 @@ func (f *ManyToManyField) GetChoices(ctx context.Context, db *conn.DB, includeBl
 	if f.TargetMeta == nil {
 		return nil, dberr.NewFieldError(fmt.Sprintf("ManyToManyField %q has no TargetMeta", f.FieldName), nil)
 	}
-	_, toFK := f.throughLinkFields()
+	_, toRel := f.throughLinkFields()
 	var targetField Field
-	if toFK != nil {
-		targetField = toFK.resolveTargetField()
+	if toRel != nil {
+		if ff := toRel.ForeignRelatedFields(); len(ff) > 0 {
+			targetField = ff[0]
+		}
 	}
 	if targetField == nil {
 		targetField = f.TargetMeta.PK
@@ -811,19 +1059,19 @@ func (f *ManyToManyField) GetChoices(ctx context.Context, db *conn.DB, includeBl
 	return out, nil
 }
 
-func (f *ManyToManyField) throughLinkFields() (fromFK, toFK *ForeignKey) {
+func (f *ManyToManyField) throughLinkFields() (fromRel, toRel RelatedField) {
 	if f.Through == nil {
 		return nil, nil
 	}
 	if f.ThroughFields[0] != "" && f.ThroughFields[1] != "" {
 		if ff, err := f.Through.GetField(f.ThroughFields[0]); err == nil {
-			fromFK, _ = asFK(ff)
+			fromRel, _ = asRelField(ff)
 		}
 		if tf, err := f.Through.GetField(f.ThroughFields[1]); err == nil {
-			toFK, _ = asFK(tf)
+			toRel, _ = asRelField(tf)
 		}
-		if fromFK != nil && toFK != nil {
-			return fromFK, toFK
+		if fromRel != nil && toRel != nil {
+			return fromRel, toRel
 		}
 	}
 	throughConcrete := f.Through.GetConcreteModel()
@@ -837,27 +1085,40 @@ func (f *ManyToManyField) throughLinkFields() (fromFK, toFK *ForeignKey) {
 	if f.TargetMeta != nil {
 		tgtConcrete = f.TargetMeta.GetConcreteModel()
 	}
-	for _, lf := range throughConcrete.ConcreteFields {
+	for _, lf := range throughConcrete.Fields {
 		if o2o, ok := lf.(*OneToOneField); ok && o2o.ParentLink {
 			continue
 		}
-		fk, ok := asFK(lf)
+		rf, ok := asRelField(lf)
 		if !ok {
 			continue
 		}
-		var fkTargetConcrete *ModelMeta
-		if fk.TargetMeta != nil {
-			fkTargetConcrete = fk.TargetMeta.GetConcreteModel()
+		var rfTargetConcrete *ModelMeta
+		if rf.TargetModelMeta() != nil {
+			rfTargetConcrete = rf.TargetModelMeta().GetConcreteModel()
 		}
-		if fromFK == nil && (fk.TargetMeta == f.Meta || (srcConcrete != nil && fkTargetConcrete == srcConcrete)) {
-			fromFK = fk
+		if fromRel == nil && (rf.TargetModelMeta() == f.Meta || (srcConcrete != nil && rfTargetConcrete == srcConcrete)) {
+			fromRel = rf
 			continue
 		}
-		if toFK == nil && (fk.TargetMeta == f.TargetMeta || (tgtConcrete != nil && fkTargetConcrete == tgtConcrete)) {
-			toFK = fk
+		if toRel == nil && (rf.TargetModelMeta() == f.TargetMeta || (tgtConcrete != nil && rfTargetConcrete == tgtConcrete)) {
+			toRel = rf
 		}
 	}
-	return fromFK, toFK
+	return fromRel, toRel
+}
+
+func asRelField(f Field) (RelatedField, bool) {
+	switch v := f.(type) {
+	case *ForeignKey:
+		return v, true
+	case *OneToOneField:
+		return v, true
+	case *ForeignObject:
+		return v, true
+	default:
+		return nil, false
+	}
 }
 
 func asFK(f Field) (*ForeignKey, bool) {

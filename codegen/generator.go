@@ -836,6 +836,25 @@ func buildModelData(
 			}
 			continue
 		}
+		if f.Virtual && f.Relation != nil && (f.Relation.Kind == "fk" || f.Relation.Kind == "o2o") {
+			if !m.Proxy && !isInheritedField(rm, f) {
+				if isCustomFieldClass(f.FieldClass) {
+					md.CustomFieldClasses = append(md.CustomFieldClasses, customFieldClassData{
+						Name:       f.Name,
+						FieldClass: f.FieldClass,
+					})
+				}
+				expr, comment := buildForeignObjectExpr(f, allByLabel, imps, hu)
+				md.LocalFieldExprs = append(md.LocalFieldExprs, fieldExprData{Expr: expr, Comment: comment})
+			}
+			refName := allocUniqueName(usedFieldRefNames, toPascalCase(f.Name))
+			md.FieldRefs = append(md.FieldRefs, fieldRefData{
+				GoName: refName,
+				GoType: "any",
+				Path:   f.Name,
+			})
+			continue
+		}
 		if isVirtualField(f) {
 			continue
 		}
@@ -1855,6 +1874,43 @@ func buildRelFieldExpr(
 		return fmt.Sprintf("%s(%q, %q)", ctor, f.Name, targetLabel)
 	}
 	return fmt.Sprintf("%s(%q, %q, %s)", ctor, f.Name, targetLabel, strings.Join(relOpts, ", "))
+}
+
+func buildForeignObjectExpr(
+	f *ir.FieldIR,
+	allByLabel map[string]*resolvedModel,
+	imps map[string]importSpec,
+	hu *helperUsage,
+) (string, string) {
+	var comment string
+	if isCustomFieldClass(f.FieldClass) {
+		comment = "FieldClass: " + f.FieldClass
+	}
+	rel := f.Relation
+	targetLabel := resolveTargetLabel(rel.TargetApp, rel.TargetModel, allByLabel)
+	fromLit := formatStringSlice(rel.FromFields)
+	toLit := formatStringSlice(rel.ToFields)
+
+	var relOpts []string
+	if rel.OnDelete != "" {
+		relOpts = append(relOpts, buildOnDeleteOption(rel.OnDelete, imps))
+	}
+	if rel.RelatedName != "" {
+		relOpts = append(relOpts, fmt.Sprintf("orm.WithRelatedName(%q)", rel.RelatedName))
+	}
+	if rel.RelatedQueryName != "" {
+		relOpts = append(relOpts, fmt.Sprintf("orm.WithRelatedQueryName(%q)", rel.RelatedQueryName))
+	}
+	if !rel.DBConstraint {
+		relOpts = append(relOpts, "orm.WithDBConstraint(false)")
+	}
+	for _, fo := range buildFieldOptions(f, true, allByLabel, imps, hu) {
+		relOpts = append(relOpts, fmt.Sprintf("orm.WithRelFieldOption(%s)", fo))
+	}
+	if len(relOpts) == 0 {
+		return fmt.Sprintf("orm.NewForeignObject(%q, %q, %s, %s)", f.Name, targetLabel, fromLit, toLit), comment
+	}
+	return fmt.Sprintf("orm.NewForeignObject(%q, %q, %s, %s, %s)", f.Name, targetLabel, fromLit, toLit, strings.Join(relOpts, ", ")), comment
 }
 
 func buildM2MFieldExpr(

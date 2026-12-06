@@ -373,8 +373,9 @@ func (c *SQLCompiler) appendSelectRelated(
 
 	getFieldChoices := func() string {
 		var choices []string
-		for _, f := range meta.ConcreteFields {
-			if f.IsRelation() {
+		for _, f := range meta.Fields {
+			switch f.(type) {
+			case *ForeignKey, *OneToOneField, *ForeignObject:
 				choices = append(choices, f.Name())
 			}
 		}
@@ -421,12 +422,12 @@ func (c *SQLCompiler) appendSelectRelated(
 		return cols, childKI
 	}
 
-	fieldsFound := make(map[string]bool, len(meta.ConcreteFields)+len(meta.RelatedObjects))
+	fieldsFound := make(map[string]bool, len(meta.Fields)+len(meta.RelatedObjects))
 
-	for _, f := range meta.ConcreteFields {
-		fieldsFound[f.Name()] = true
+	for _, f := range meta.Fields {
 		if restricted {
 			if !f.IsRelation() {
+				fieldsFound[f.Name()] = true
 				if _, inReq := relMap[f.Name()]; inReq {
 					return dberr.NewFieldError(
 						fmt.Sprintf("Non-relational field given in select_related: '%s'. Choices are: %s", f.Name(), getFieldChoices()),
@@ -443,9 +444,12 @@ func (c *SQLCompiler) appendSelectRelated(
 			fk = v
 		case *OneToOneField:
 			fk = &v.ForeignKey
+		case *ForeignObject:
+			fk = &v.ForeignKey
 		default:
 			continue
 		}
+		fieldsFound[f.Name()] = true
 		if fk.TargetMeta == nil || fk.ParentLink {
 			continue
 		}

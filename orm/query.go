@@ -826,7 +826,11 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 				}
 				stepPath = append(stepPath, rf.GetPathInfo(nil)...)
 				finalField = v
-				targets = rf.ForeignRelatedFields()
+				if len(stepPath) > 0 && len(stepPath[len(stepPath)-1].TargetFields) > 0 {
+					targets = stepPath[len(stepPath)-1].TargetFields
+				} else {
+					targets = rf.ForeignRelatedFields()
+				}
 			} else {
 				// Scalar concrete field
 				if v.ModelMeta() != nil && v.ModelMeta() != curOpts.GetConcreteModel() {
@@ -1080,6 +1084,17 @@ func (q *Query) TrimJoins(targets []Field, joins []string, path []PathInfo) ([]F
 		if len(outJoins) <= 1 || !info.Direct || info.FilteredRelation != nil || info.JoinField == nil {
 			break
 		}
+		popped := outJoins[len(outJoins)-1]
+		if j, ok := q.AliasMap[popped].(*Join); ok && (j.ExtraCond != nil || j.ExtraCondErr != nil) {
+			break
+		}
+		if hasExtra, ok := info.JoinField.(interface{ HasExtraRestriction() bool }); ok && hasExtra.HasExtraRestriction() {
+			break
+		}
+		joinPairs := info.JoinField.GetJoiningFields(false)
+		if len(joinPairs) == 0 {
+			break
+		}
 		foreignFields := info.JoinField.ForeignRelatedFields()
 		foreignCols := make(map[string]struct{}, len(foreignFields))
 		for _, ff := range foreignFields {
@@ -1113,7 +1128,6 @@ func (q *Query) TrimJoins(targets []Field, joins []string, path []PathInfo) ([]F
 			break
 		}
 		outTargets = replaced
-		popped := outJoins[len(outJoins)-1]
 		outJoins = outJoins[:len(outJoins)-1]
 		q.UnrefAlias(popped, 1)
 	}
@@ -1801,14 +1815,66 @@ func (q *Query) buildFilterPredicate(
 		return nil, nil, dberr.NewFieldError(fmt.Sprintf("filter %q resolved to no target columns", pred.Path), nil)
 	}
 
-	lhsExpr, err := joinInfo.TransformFunc(targets[0], targetAlias)
-	if err != nil {
-		return nil, nil, err
-	}
+	var cond Lookup
+	if len(targets) > 1 {
+		if len(resolvedLookups) != 1 {
+			return nil, nil, unsupportedLookupError(nil, joinInfo.FinalField, resolvedLookups, resolvedLookups[0], false)
+		}
+		lookupName := resolvedLookups[0]
+		switch lookupName {
+		case "exact", "in", "lt", "lte", "gt", "gte", "isnull":
+		default:
+			return nil, nil, unsupportedLookupError(nil, joinInfo.FinalField, resolvedLookups, lookupName, false)
+		}
+		lhsExprs := make([]Expression, len(targets))
+		for i, t := range targets {
+			le, lErr := joinInfo.TransformFunc(t, targetAlias)
+			if lErr != nil {
+				return nil, nil, lErr
+			}
+			lhsExprs[i] = le
+		}
+		relFieldName := ""
+		if joinInfo.FinalField != nil {
+			relFieldName = joinInfo.FinalField.Name()
+		} else if resolvedCount > 0 {
+			relFieldName = parts[resolvedCount-1]
+		}
+		rhsVal := val
+		if lookupName == "exact" {
+			if rhsVal == nil {
+				lookupName = "isnull"
+				rhsVal = true
+			} else if rm, isM := rhsVal.(Model); isM && isNilModel(rm) {
+				lookupName = "isnull"
+				rhsVal = true
+			}
+		}
+		tl := &TupleLookup{
+			Name:         lookupName,
+			LHSExprs:     lhsExprs,
+			RHSRaw:       rhsVal,
+			LHSStr:       fmt.Sprintf("'%s'", relFieldName),
+			TargetFields: joinInfo.Targets,
+			TargetMeta:   joinInfo.Opts,
+			FromRelation: true,
+		}
+		tl.validateAndPrep(q)
+		resExpr, rErr := tl.ResolveExpression(q, allowJoins, canReuse, summarize, false)
+		if rErr != nil {
+			return nil, nil, rErr
+		}
+		cond = resExpr.(Lookup)
+	} else {
+		lhsExpr, err := joinInfo.TransformFunc(targets[0], targetAlias)
+		if err != nil {
+			return nil, nil, err
+		}
 
-	cond, err := q.buildLookup(resolvedLookups, lhsExpr, val)
-	if err != nil {
-		return nil, nil, err
+		cond, err = q.buildLookup(resolvedLookups, lhsExpr, val)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	clause := NewWhereNode(cond)
@@ -1820,10 +1886,29 @@ func (q *Query) buildFilterPredicate(
 		requireOuter = true
 		if lookupType != "isnull" {
 			lastJoin := q.AliasMap[joinList[len(joinList)-1]]
-			if targets[0].IsNull() || (lastJoin != nil && lastJoin.GetJoinType() == types.LOUTER) {
-				isNullCtor, _ := lookupRegistryLookup("isnull")
-				col := targets[0].GetCol(targetAlias)
-				clause.Add(isNullCtor(col, false), types.AND)
+			hasNullTarget := false
+			for _, t := range targets {
+				if t.IsNull() {
+					hasNullTarget = true
+					break
+				}
+			}
+			if hasNullTarget || (lastJoin != nil && lastJoin.GetJoinType() == types.LOUTER) {
+				if len(targets) == 1 {
+					isNullCtor, _ := lookupRegistryLookup("isnull")
+					col := targets[0].GetCol(targetAlias)
+					clause.Add(isNullCtor(col, false), types.AND)
+				} else {
+					cols := make([]Expression, len(targets))
+					for i, t := range targets {
+						cols[i] = t.GetCol(targetAlias)
+					}
+					clause.Add(&TupleLookup{
+						Name:      "isnull",
+						LHSExprs:  cols,
+						RHSIsNull: false,
+					}, types.AND)
+				}
 			}
 			if valCol, ok := val.(*Col); ok && valCol.Target != nil && valCol.Target.IsNull() {
 				isNullCtor, _ := lookupRegistryLookup("isnull")
@@ -1841,6 +1926,16 @@ func (q *Query) buildFilterPredicate(
 
 // TrimStart trims leading single-valued hops in a subquery for split_exclude.
 func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool, Field) {
+	prefix, louter, fields := q.TrimStartFields(namesWithPath)
+	if len(fields) > 0 {
+		return prefix, louter, fields[0]
+	}
+	return prefix, louter, nil
+}
+
+// TrimStartFields trims leading single-valued hops in a subquery for split_exclude,
+// returning all outer correlation fields for composite ForeignObject relations.
+func (q *Query) TrimStartFields(namesWithPath []NamePath) (string, bool, []Field) {
 	if len(namesWithPath) == 0 {
 		return "", false, nil
 	}
@@ -1886,19 +1981,21 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool, Field) {
 		}
 	}
 
-	var outerCorrField Field
+	var outerCorrFields []Field
 	if trimmedPaths > 0 && len(allPaths) > 0 {
 		prevStep := allPaths[trimmedPaths-1]
 		if prevStep.JoinField != nil {
-			pairs := prevStep.JoinField.GetJoiningFields(!prevStep.Direct)
-			if len(pairs) > 0 {
-				outerCorrField = pairs[0][0]
+			for _, pair := range prevStep.JoinField.GetJoiningFields(!prevStep.Direct) {
+				if pair[0] != nil {
+					outerCorrFields = append(outerCorrFields, pair[0])
+				}
 			}
 		}
 	} else if multiStep.JoinField != nil {
-		pairs := multiStep.JoinField.GetJoiningFields(!multiStep.Direct)
-		if len(pairs) > 0 {
-			outerCorrField = pairs[0][0]
+		for _, pair := range multiStep.JoinField.GetJoiningFields(!multiStep.Direct) {
+			if pair[0] != nil {
+				outerCorrFields = append(outerCorrFields, pair[0])
+			}
 		}
 	}
 
@@ -1916,8 +2013,14 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool, Field) {
 				}
 				if multiStep.JoinField != nil {
 					pairs := multiStep.JoinField.GetJoiningFields(!multiStep.Direct)
-					if len(pairs) > 0 && pairs[0][1] != nil {
-						q.Select = []Expression{pairs[0][1].GetCol(firstJoinAlias)}
+					var sel []Expression
+					for _, p := range pairs {
+						if p[1] != nil {
+							sel = append(sel, p[1].GetCol(firstJoinAlias))
+						}
+					}
+					if len(sel) > 0 {
+						q.Select = sel
 						q.DefaultCols = false
 					}
 				} else if len(multiStep.TargetFields) > 0 {
@@ -1927,8 +2030,14 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool, Field) {
 			} else {
 				if multiStep.JoinField != nil {
 					pairs := multiStep.JoinField.GetJoiningFields(!multiStep.Direct)
-					if len(pairs) > 0 && pairs[0][0] != nil {
-						q.Select = []Expression{pairs[0][0].GetCol(prevAlias)}
+					var sel []Expression
+					for _, p := range pairs {
+						if p[0] != nil {
+							sel = append(sel, p[0].GetCol(prevAlias))
+						}
+					}
+					if len(sel) > 0 {
+						q.Select = sel
 						q.DefaultCols = false
 					}
 				}
@@ -1953,7 +2062,7 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool, Field) {
 		}
 	}
 
-	return strings.Join(prefixParts, LookupSep), containsLouter, outerCorrField
+	return strings.Join(prefixParts, LookupSep), containsLouter, outerCorrFields
 }
 
 // SplitExclude converts negated multi-valued relation filters (e.g. ~Q(tags__name="go"))
@@ -1974,36 +2083,53 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 	}
 	inner.ClearOrdering(true, true)
 
-	// Build correlation column on the inner multi-valued table before outer aliases are bumped.
-	trimmedPrefix, containsLouter, outerField := inner.TrimStart(namesWithPath)
+	// Build correlation column(s) on the inner multi-valued table before outer aliases are bumped.
+	trimmedPrefix, containsLouter, outerFields := inner.TrimStartFields(namesWithPath)
 	if len(inner.Select) == 0 && len(namesWithPath) > 0 {
 		lastPath := namesWithPath[len(namesWithPath)-1].Path
 		if len(lastPath) > 0 {
 			innerAlias := inner.GetInitialAlias()
 			pairs := lastPath[0].JoinField.GetJoiningFields(!lastPath[0].Direct)
-			if len(pairs) > 0 {
-				innerCol := pairs[0][1].GetCol(innerAlias)
-				inner.Select = []Expression{innerCol}
+			var sel []Expression
+			for _, p := range pairs {
+				if p[1] != nil {
+					sel = append(sel, p[1].GetCol(innerAlias))
+				}
+			}
+			if len(sel) > 0 {
+				inner.Select = sel
 				inner.DefaultCols = false
 			}
 		}
 	}
 
 	if len(inner.Select) > 0 {
-		if innerCol, ok := inner.Select[0].(*Col); ok {
-			outerAlias := q.GetInitialAlias()
-			if outerField == nil && len(namesWithPath) > 0 && len(namesWithPath[0].Path) > 0 {
-				pairs := namesWithPath[0].Path[0].JoinField.GetJoiningFields(!namesWithPath[0].Path[0].Direct)
-				if len(pairs) > 0 {
-					outerField = pairs[0][0]
+		outerAlias := q.GetInitialAlias()
+		if len(outerFields) == 0 && len(namesWithPath) > 0 && len(namesWithPath[0].Path) > 0 {
+			pairs := namesWithPath[0].Path[0].JoinField.GetJoiningFields(!namesWithPath[0].Path[0].Direct)
+			for _, p := range pairs {
+				if p[0] != nil {
+					outerFields = append(outerFields, p[0])
 				}
 			}
-			if outerField == nil && q.Model != nil {
-				outerField = q.Model.PK
+		}
+		if len(outerFields) == 0 && q.Model != nil && q.Model.PK != nil {
+			outerFields = []Field{q.Model.PK}
+		}
+		exactCtor, _ := lookupRegistryLookup("exact")
+		for idx, selExpr := range inner.Select {
+			innerCol, ok := selExpr.(*Col)
+			if !ok {
+				continue
+			}
+			var outerField Field
+			if idx < len(outerFields) {
+				outerField = outerFields[idx]
+			} else if len(outerFields) > 0 {
+				outerField = outerFields[0]
 			}
 			if outerField != nil {
 				outerCol := &outerColRef{Col: outerField.GetCol(outerAlias)}
-				exactCtor, _ := lookupRegistryLookup("exact")
 				inner.Where.Add(exactCtor(innerCol, outerCol), types.AND)
 			}
 		}

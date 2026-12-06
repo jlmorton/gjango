@@ -408,6 +408,56 @@ func (r *Registry) finalizeForeignObject(source *ModelMeta, fo *ForeignObject) e
 		fo.TargetMeta = target
 	}
 	fo.Meta = source
+	var toField Field
+	if len(fo.ToFields) > 0 && fo.ToFields[0] != "" {
+		if tf, err := target.GetField(fo.ToFields[0]); err == nil {
+			toField = tf
+		}
+	}
+	if toField == nil {
+		toField = target.PK
+	}
+	fo.TargetField = toField
+
+	relName := fo.RelatedName
+	hidden := false
+	if strings.HasSuffix(relName, "+") {
+		hidden = true
+	} else if relName != "" {
+		relName = formatRelatedName(relName, source)
+	} else if target.DefaultRelatedName != "" {
+		relName = formatRelatedName(target.DefaultRelatedName, source)
+	} else {
+		relName = source.ModelName + "_set"
+	}
+	relQueryName := fo.RelatedQueryName
+	if relQueryName != "" {
+		relQueryName = formatRelatedName(relQueryName, source)
+	} else if fo.RelatedName != "" && !hidden {
+		relQueryName = formatRelatedName(fo.RelatedName, source)
+	} else {
+		relQueryName = source.ModelName
+	}
+
+	concreteTarget := target.GetConcreteModel()
+	if concreteTarget == nil {
+		concreteTarget = target
+	}
+	fieldName := ""
+	if toField != nil {
+		fieldName = toField.Name()
+	}
+	rel := &ManyToOneRel{
+		FieldRel:         fo,
+		ModelMeta:        concreteTarget,
+		RelatedModelMeta: source,
+		FieldName:        fieldName,
+		RelName:          relName,
+		RelQueryName:     relQueryName,
+		Hidden:           hidden,
+	}
+	fo.RemoteRel = rel
+	concreteTarget.RelatedObjects = appendRelUnique(concreteTarget.RelatedObjects, rel)
 	return nil
 }
 

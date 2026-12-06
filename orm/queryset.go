@@ -1175,6 +1175,19 @@ func (qs *QuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 				if _, cached := m.State().GetCachedField(relField.Name()); cached {
 					continue
 				}
+				if fo, isFO := relField.(*ForeignObject); isFO {
+					pairs := fo.RelatedFields()
+					localFields := make([]Field, len(pairs))
+					for i, p := range pairs {
+						localFields[i] = p[0]
+					}
+					if _, key, ok := extractTupleFields(m, localFields); ok {
+						if relObj, exists := objMap[key]; exists {
+							m.State().SetCachedField(fo.Name(), relObj)
+						}
+					}
+					continue
+				}
 				if len(objMap) == 1 && m.State().IsDeferred(relField.Attname()) {
 					for _, relObj := range objMap {
 						if relObj != nil {
@@ -2245,6 +2258,16 @@ func applyModelAttrsWithDB(ctx context.Context, db *conn.DB, inst Model, meta *M
 }
 
 func assignFieldOrRelatedModel(inst Model, f Field, val any) error {
+	if fo, ok := f.(*ForeignObject); ok {
+		if val == nil {
+			return setForeignObjectField(inst, fo, nil)
+		}
+		relModel, isModel := val.(Model)
+		if !isModel {
+			return dberr.NewFieldError(fmt.Sprintf("Cannot assign %T to ForeignObject %q", val, fo.Name()), nil)
+		}
+		return setForeignObjectField(inst, fo, relModel)
+	}
 	if fk, ok := asFK(f); ok {
 		if relModel, isModel := val.(Model); isModel {
 			if isNilModel(relModel) {

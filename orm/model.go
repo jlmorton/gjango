@@ -688,6 +688,46 @@ func prepareRelatedFieldsForSave(ctx context.Context, db *conn.DB, model Model, 
 			state.DeleteCachedFKVal(f.Name())
 		}
 	}
+	for _, f := range meta.LocalFields {
+		fo, isFO := f.(*ForeignObject)
+		if !isFO || fo.SkipSetLocalFields {
+			continue
+		}
+		cached, ok := state.GetCachedField(fo.Name())
+		if !ok || cached == nil {
+			continue
+		}
+		relModel, isModel := cached.(Model)
+		if !isModel || isNilModel(relModel) {
+			continue
+		}
+		if !isModelPKSetForRelation(relModel, relModel.ModelMeta()) {
+			return dberr.NewFieldError(fmt.Sprintf("save() prohibited to prevent data loss due to unsaved related object '%s'.", fo.Name()), nil)
+		}
+		for _, p := range fo.RelatedFields() {
+			ff, tf := p[0], p[1]
+			if updateFields != nil {
+				_, byName := updateFields[ff.Name()]
+				_, byAtt := updateFields[ff.Attname()]
+				if !byName && !byAtt {
+					continue
+				}
+			}
+			curVal, err := model.GetFieldValue(ff.Attname())
+			if err != nil {
+				continue
+			}
+			targetVal, err := relModel.GetFieldValue(tf.Attname())
+			if err != nil {
+				targetVal = relModel.PK()
+			}
+			if isFKFieldValueEmpty(tf, curVal) && !isFKFieldValueEmpty(tf, targetVal) {
+				if err := model.SetFieldValue(ff.Attname(), targetVal); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	for _, gfk := range meta.GenericForeignKeys {
 		if gfk == nil {
 			continue

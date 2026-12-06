@@ -364,6 +364,15 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 	idVal := m.{{ .IDFieldGoName }}.V
 	{{- else }}
 	idVal := m.{{ .IDFieldGoName }}
+	{{- if or (eq .IDBaseGoType "int64") (eq .IDBaseGoType "int") (eq .IDBaseGoType "int32") }}
+	if m.State().Adding && idVal == 0 {
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" $model.ObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .FieldName }}), nil)
+	}
+	{{- else if eq .IDBaseGoType "string" }}
+	if m.State().Adding && idVal == "" {
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" $model.ObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .FieldName }}), nil)
+	}
+	{{- end }}
 	{{- end }}
 	if cached, ok := orm.GetCachedAncestorField(m, {{ printf "%q" .FieldName }}, {{ printf "%q" .Attname }}); ok {
 		if cached == nil {
