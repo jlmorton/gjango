@@ -81,6 +81,7 @@ type BaseField struct {
 	MaxLength     int
 	MaxDigits     int
 	DecimalPlaces int
+	ArraySize     int
 	AutoNow       bool
 	AutoNowAdd    bool
 	Meta          *ModelMeta
@@ -190,6 +191,10 @@ func WithMaxDigits(n int) FieldOption {
 
 func WithDecimalPlaces(n int) FieldOption {
 	return func(f *BaseField) { f.DecimalPlaces = n }
+}
+
+func WithArraySize(n int) FieldOption {
+	return func(f *BaseField) { f.ArraySize = n }
 }
 
 func WithAutoNow() FieldOption {

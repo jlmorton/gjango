@@ -1071,6 +1071,7 @@ func TestAllScalarFieldPrepsAndDBTypes(t *testing.T) {
 		{orm.NewFileField("file"), "uploads/a.txt"},
 		{orm.NewFilePathField("fpath"), "/tmp/a.txt"},
 		{orm.NewGeneratedField("gen", orm.NewRawSQL("1 + 1", nil), orm.NewIntegerField(""), true), 2},
+		{orm.NewArrayField("tags", orm.NewCharField("", orm.WithMaxLength(32))), []string{"a", "b,c"}},
 	}
 
 	for _, tc := range fields {
@@ -1093,5 +1094,38 @@ func TestAllScalarFieldPrepsAndDBTypes(t *testing.T) {
 				t.Fatalf("FromDBValue error for %s: %v", tc.f.Name(), err)
 			}
 		})
+	}
+}
+
+func TestArrayFieldPostgresLiteralRoundTrip(t *testing.T) {
+	strArr := orm.NewArrayField("tags", orm.NewCharField("", orm.WithMaxLength(32)))
+	got, err := strArr.FromDBValue(`{alpha,"beta,gamma","quote\"here","",NULL}`, nil, nil)
+	if err != nil {
+		t.Fatalf("FromDBValue failed: %v", err)
+	}
+	elems, ok := got.([]any)
+	if !ok || len(elems) != 5 {
+		t.Fatalf("unexpected elements: %#v", got)
+	}
+	if elems[0] != "alpha" || elems[1] != "beta,gamma" || elems[2] != `quote"here` || elems[3] != "" || elems[4] != nil {
+		t.Fatalf("unexpected decoded values: %#v", elems)
+	}
+
+	empty, err := strArr.FromDBValue(`{}`, nil, nil)
+	if err != nil {
+		t.Fatalf("FromDBValue({}) failed: %v", err)
+	}
+	if e, ok := empty.([]any); !ok || len(e) != 0 {
+		t.Fatalf("expected empty []any, got %#v", empty)
+	}
+
+	intArr := orm.NewArrayField("nums", orm.NewIntegerField(""))
+	gotInts, err := intArr.FromDBValue(`{1,2,-3}`, nil, nil)
+	if err != nil {
+		t.Fatalf("int FromDBValue failed: %v", err)
+	}
+	intElems := gotInts.([]any)
+	if intElems[0] != int64(1) || intElems[1] != int64(2) || intElems[2] != int64(-3) {
+		t.Fatalf("unexpected int elements: %#v", intElems)
 	}
 }

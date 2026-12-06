@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -1381,3 +1382,310 @@ func (f *GeneratedField) GetCol(alias string) *Col                          { re
 func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
 func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
 func (f *GeneratedField) Clone() Field                                      { cp := *f; return &cp }
+
+// ArrayField represents Django's PostgreSQL ArrayField.
+type ArrayField struct {
+	BaseField
+	BaseFieldElem Field
+}
+
+// NewArrayField constructs an ArrayField wrapping baseField.
+func NewArrayField(name string, baseField Field, opts ...FieldOption) *ArrayField {
+	return &ArrayField{
+		BaseField:     newBaseField(name, opts...),
+		BaseFieldElem: baseField,
+	}
+}
+
+func (f *ArrayField) InternalType() string { return "ArrayField" }
+
+func (f *ArrayField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	elems, err := f.extractElems(u)
+	if err != nil {
+		return nil, err
+	}
+	if f.BaseFieldElem == nil {
+		return elems, nil
+	}
+	out := make([]any, len(elems))
+	for i, elem := range elems {
+		if elem == nil {
+			out[i] = nil
+			continue
+		}
+		v, err := f.BaseFieldElem.GetPrepValue(elem)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = v
+	}
+	return out, nil
+}
+
+func (f *ArrayField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	if _, ok := u.(Expression); ok {
+		return u, nil
+	}
+	elems, err := f.extractElems(u)
+	if err != nil {
+		return nil, err
+	}
+	prepped := make([]any, len(elems))
+	for i, elem := range elems {
+		if elem == nil {
+			prepped[i] = nil
+			continue
+		}
+		if f.BaseFieldElem != nil {
+			v, err := f.BaseFieldElem.GetDBPrepValue(elem, b, prepared)
+			if err != nil {
+				return nil, err
+			}
+			prepped[i] = v
+		} else {
+			prepped[i] = elem
+		}
+	}
+	if b != nil && b.Vendor() == "postgresql" {
+		return formatPGArrayLiteral(prepped), nil
+	}
+	raw, err := json.Marshal(prepped)
+	if err != nil {
+		return nil, err
+	}
+	return string(raw), nil
+}
+
+func (f *ArrayField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+
+func (f *ArrayField) FromDBValue(val any, expr Expression, b backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	elems, err := f.extractElems(val)
+	if err != nil {
+		return nil, err
+	}
+	if f.BaseFieldElem == nil {
+		return elems, nil
+	}
+	out := make([]any, len(elems))
+	for i, elem := range elems {
+		if elem == nil {
+			out[i] = nil
+			continue
+		}
+		v, err := f.BaseFieldElem.FromDBValue(elem, expr, b)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = v
+	}
+	return out, nil
+}
+
+func (f *ArrayField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+
+func (f *ArrayField) DBType(b backend.Backend) string {
+	if b != nil && b.Vendor() == "postgresql" && f.BaseFieldElem != nil {
+		baseType := f.BaseFieldElem.DBType(b)
+		if baseType != "" {
+			if f.ArraySize > 0 {
+				return fmt.Sprintf("%s[%d]", baseType, f.ArraySize)
+			}
+			return baseType + "[]"
+		}
+		return "text[]"
+	}
+	return "text"
+}
+
+func (f *ArrayField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	spec := f.buildColumnSpec(f, b)
+	if b != nil && b.Vendor() == "postgresql" {
+		spec.Type = f.DBType(b)
+	} else {
+		spec.Type = "TextField"
+	}
+	return spec, nil
+}
+
+func (f *ArrayField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *ArrayField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *ArrayField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *ArrayField) Clone() Field                                      { cp := *f; return &cp }
+
+func (f *ArrayField) extractElems(val any) ([]any, error) {
+	switch v := val.(type) {
+	case string:
+		return parseArrayString(v)
+	case []byte:
+		return parseArrayString(string(v))
+	case []any:
+		return v, nil
+	}
+	rv := reflect.ValueOf(val)
+	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = rv.Index(i).Interface()
+		}
+		return out, nil
+	}
+	return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to array", val), "invalid", nil)
+}
+
+func parseArrayString(s string) ([]any, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var out []any
+		if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+		return parsePGArrayLiteral(trimmed)
+	}
+	return nil, dberr.NewValidationError(fmt.Sprintf("invalid array literal %q", s), "invalid", nil)
+}
+
+func parsePGArrayLiteral(s string) ([]any, error) {
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return nil, dberr.NewValidationError(fmt.Sprintf("invalid postgres array %q", s), "invalid", nil)
+	}
+	inner := s[1 : len(s)-1]
+	if inner == "" {
+		return []any{}, nil
+	}
+	var out []any
+	i := 0
+	for i < len(inner) {
+		if inner[i] == '"' {
+			i++
+			var buf strings.Builder
+			closed := false
+			for i < len(inner) {
+				ch := inner[i]
+				if ch == '\\' && i+1 < len(inner) {
+					buf.WriteByte(inner[i+1])
+					i += 2
+					continue
+				}
+				if ch == '"' {
+					i++
+					closed = true
+					break
+				}
+				buf.WriteByte(ch)
+				i++
+			}
+			if !closed {
+				return nil, dberr.NewValidationError(fmt.Sprintf("unterminated quoted element in postgres array %q", s), "invalid", nil)
+			}
+			out = append(out, buf.String())
+			if i < len(inner) {
+				if inner[i] != ',' {
+					return nil, dberr.NewValidationError(fmt.Sprintf("expected ',' in postgres array %q", s), "invalid", nil)
+				}
+				i++
+			}
+		} else if inner[i] == '{' {
+			depth := 0
+			start := i
+			inQuote := false
+			for i < len(inner) {
+				ch := inner[i]
+				if ch == '\\' && inQuote && i+1 < len(inner) {
+					i += 2
+					continue
+				}
+				if ch == '"' {
+					inQuote = !inQuote
+				} else if !inQuote {
+					if ch == '{' {
+						depth++
+					} else if ch == '}' {
+						depth--
+						if depth == 0 {
+							i++
+							break
+						}
+					}
+				}
+				i++
+			}
+			out = append(out, inner[start:i])
+			if i < len(inner) && inner[i] == ',' {
+				i++
+			}
+		} else {
+			start := i
+			for i < len(inner) && inner[i] != ',' {
+				i++
+			}
+			token := inner[start:i]
+			if strings.EqualFold(token, "NULL") {
+				out = append(out, nil)
+			} else {
+				out = append(out, token)
+			}
+			if i < len(inner) && inner[i] == ',' {
+				i++
+				if i == len(inner) {
+					out = append(out, "")
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func formatPGArrayLiteral(elems []any) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, elem := range elems {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		if elem == nil {
+			b.WriteString("NULL")
+			continue
+		}
+		var str string
+		switch v := elem.(type) {
+		case string:
+			str = v
+		case []byte:
+			str = string(v)
+		default:
+			str = fmt.Sprint(v)
+		}
+		b.WriteByte('"')
+		for j := 0; j < len(str); j++ {
+			if str[j] == '\\' || str[j] == '"' {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(str[j])
+		}
+		b.WriteByte('"')
+	}
+	b.WriteByte('}')
+	return b.String()
+}
