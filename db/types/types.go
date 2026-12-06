@@ -667,6 +667,14 @@ func parseSQLInterval(s string) (time.Duration, bool) {
 		if s == "" {
 			return sign * time.Duration(days) * 24 * time.Hour, true
 		}
+	} else if sp := strings.IndexByte(s, ' '); sp >= 0 {
+		dayPart := strings.TrimSpace(s[:sp])
+		d, err := strconv.ParseInt(dayPart, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		days = d
+		s = strings.TrimSpace(s[sp+1:])
 	}
 
 	parts := strings.Split(s, ":")
@@ -738,6 +746,33 @@ type Decimal = decimal.Decimal
 
 // NullDecimal is a nullable Decimal wrapper.
 type NullDecimal = Null[Decimal]
+
+// FormatDurationDjango formats d in Django's "[DD] HH:MM:SS[.ffffff]" duration serialization format.
+func FormatDurationDjango(d Duration) string {
+	td := d.Std()
+	prefix := ""
+	if td < 0 {
+		prefix = "-"
+		td = -td
+	}
+	usTotal := td / time.Microsecond
+	us := usTotal % 1_000_000
+	secsTotal := usTotal / 1_000_000
+	secs := secsTotal % 60
+	minsTotal := secsTotal / 60
+	mins := minsTotal % 60
+	hoursTotal := minsTotal / 60
+	hours := hoursTotal % 24
+	days := hoursTotal / 24
+	core := fmt.Sprintf("%02d:%02d:%02d", hours, mins, secs)
+	if days > 0 {
+		core = fmt.Sprintf("%d %s", days, core)
+	}
+	if us > 0 {
+		core = fmt.Sprintf("%s.%06d", core, us)
+	}
+	return prefix + core
+}
 
 // ParseDecimal parses a decimal string.
 func ParseDecimal(s string) (Decimal, error) {

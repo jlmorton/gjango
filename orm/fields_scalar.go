@@ -793,14 +793,33 @@ func (f *DecimalField) GetPrepValue(val any) (any, error) {
 	case types.Decimal:
 		return v, nil
 	case string:
-		return types.ParseDecimal(strings.TrimSpace(v))
+		trimmed := strings.TrimSpace(v)
+		parsed, perr := types.ParseDecimal(trimmed)
+		if perr != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("“%s” value must be a decimal number.", v), "invalid", nil)
+		}
+		return parsed, nil
 	case []byte:
-		return types.ParseDecimal(strings.TrimSpace(string(v)))
+		trimmed := strings.TrimSpace(string(v))
+		parsed, perr := types.ParseDecimal(trimmed)
+		if perr != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("“%s” value must be a decimal number.", string(v)), "invalid", nil)
+		}
+		return parsed, nil
 	case int:
 		return types.NewDecimalFromInt(int64(v), 0), nil
 	case int64:
 		return types.NewDecimalFromInt(v, 0), nil
 	case float64:
+		if math.IsNaN(v) {
+			return nil, dberr.NewValidationError("“nan” value must be a decimal number.", "invalid", nil)
+		}
+		if math.IsInf(v, 1) {
+			return nil, dberr.NewValidationError("“inf” value must be a decimal number.", "invalid", nil)
+		}
+		if math.IsInf(v, -1) {
+			return nil, dberr.NewValidationError("“-inf” value must be a decimal number.", "invalid", nil)
+		}
 		return types.ParseDecimal(strconv.FormatFloat(v, 'f', -1, 64))
 	default:
 		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to Decimal", val), "invalid", nil)
@@ -838,14 +857,33 @@ func (f *DecimalField) FromDBValue(val any, _ Expression, b backend.Backend) (an
 		return nil, nil
 	}
 	if b != nil && b.Vendor() == "sqlite" {
-		switch fv := val.(type) {
+		var fv float64
+		var isFloat bool
+		switch x := val.(type) {
 		case float64:
-			return types.ParseDecimal(strconv.FormatFloat(fv, 'g', 15, 64))
+			fv, isFloat = x, true
 		case float32:
-			return types.ParseDecimal(strconv.FormatFloat(float64(fv), 'g', 15, 64))
+			fv, isFloat = float64(x), true
+		}
+		if isFloat {
+			dec, err := types.ParseDecimal(strconv.FormatFloat(fv, 'g', 15, 64))
+			if err != nil {
+				return nil, err
+			}
+			if f.DecimalPlaces > 0 {
+				return types.ParseDecimal(dec.StringFixed(int32(f.DecimalPlaces)))
+			}
+			return dec, nil
 		}
 	}
-	return f.GetPrepValue(val)
+	res, err := f.GetPrepValue(val)
+	if err != nil {
+		return nil, err
+	}
+	if dec, ok := res.(types.Decimal); ok && f.DecimalPlaces > 0 && -dec.Exponent() < int32(f.DecimalPlaces) {
+		return types.ParseDecimal(dec.StringFixed(int32(f.DecimalPlaces)))
+	}
+	return res, nil
 }
 func (f *DecimalField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
 func (f *DecimalField) DBType(b backend.Backend) string {

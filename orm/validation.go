@@ -217,8 +217,12 @@ func (v *DecimalValidator) Validate(val any) error {
 		)
 	}
 	if v.DecimalPlaces >= 0 && decimals > v.DecimalPlaces {
+		noun := "decimal places"
+		if v.DecimalPlaces == 1 {
+			noun = "decimal place"
+		}
 		return dberr.NewValidationError(
-			fmt.Sprintf("Ensure that there are no more than %d decimal places.", v.DecimalPlaces),
+			fmt.Sprintf("Ensure that there are no more than %d %s.", v.DecimalPlaces, noun),
 			"max_decimal_places",
 			nil,
 		)
@@ -704,8 +708,14 @@ func decimalToPython(f *DecimalField, val any) (any, error) {
 	case int64:
 		return decimal.NewFromInt(v), nil
 	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, dberr.NewValidationError(fmt.Sprintf("“%v” value must be a decimal number.", v), "invalid", nil)
+		if math.IsNaN(v) {
+			return nil, dberr.NewValidationError("“nan” value must be a decimal number.", "invalid", nil)
+		}
+		if math.IsInf(v, 1) {
+			return nil, dberr.NewValidationError("“inf” value must be a decimal number.", "invalid", nil)
+		}
+		if math.IsInf(v, -1) {
+			return nil, dberr.NewValidationError("“-inf” value must be a decimal number.", "invalid", nil)
 		}
 		d := decimal.NewFromFloat(v)
 		if f.MaxDigits > 0 {
