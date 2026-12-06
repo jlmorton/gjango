@@ -5,12 +5,111 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
 	"github.com/go-django-orm/go-django-orm/db/conn"
 	"github.com/go-django-orm/go-django-orm/db/dberr"
 	"github.com/go-django-orm/go-django-orm/db/types"
 )
+
+type deleteSignalEntry struct {
+	id     uint64
+	sender *ModelMeta
+	fn     DeleteHook
+}
+
+var (
+	deleteSignalsMu      sync.RWMutex
+	nextDeleteSignalID   uint64
+	preDeleteReceivers   []deleteSignalEntry
+	postDeleteReceivers  []deleteSignalEntry
+)
+
+// ConnectPreDelete registers a global or per-sender pre-delete signal receiver
+// and returns a function that disconnects it.
+func ConnectPreDelete(sender *ModelMeta, fn DeleteHook) func() {
+	if fn == nil {
+		return func() {}
+	}
+	deleteSignalsMu.Lock()
+	nextDeleteSignalID++
+	id := nextDeleteSignalID
+	preDeleteReceivers = append(preDeleteReceivers, deleteSignalEntry{id: id, sender: sender, fn: fn})
+	deleteSignalsMu.Unlock()
+	return func() {
+		deleteSignalsMu.Lock()
+		defer deleteSignalsMu.Unlock()
+		for i, e := range preDeleteReceivers {
+			if e.id == id {
+				preDeleteReceivers = append(preDeleteReceivers[:i], preDeleteReceivers[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+// ConnectPostDelete registers a global or per-sender post-delete signal receiver
+// and returns a function that disconnects it.
+func ConnectPostDelete(sender *ModelMeta, fn DeleteHook) func() {
+	if fn == nil {
+		return func() {}
+	}
+	deleteSignalsMu.Lock()
+	nextDeleteSignalID++
+	id := nextDeleteSignalID
+	postDeleteReceivers = append(postDeleteReceivers, deleteSignalEntry{id: id, sender: sender, fn: fn})
+	deleteSignalsMu.Unlock()
+	return func() {
+		deleteSignalsMu.Lock()
+		defer deleteSignalsMu.Unlock()
+		for i, e := range postDeleteReceivers {
+			if e.id == id {
+				postDeleteReceivers = append(postDeleteReceivers[:i], postDeleteReceivers[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+func hasRegisteredDeleteSignals(meta *ModelMeta) bool {
+	deleteSignalsMu.RLock()
+	defer deleteSignalsMu.RUnlock()
+	concrete := meta
+	if meta != nil {
+		concrete = meta.GetConcreteModel()
+	}
+	for _, e := range preDeleteReceivers {
+		if e.sender == nil || e.sender == meta || (concrete != nil && e.sender.GetConcreteModel() == concrete) {
+			return true
+		}
+	}
+	for _, e := range postDeleteReceivers {
+		if e.sender == nil || e.sender == meta || (concrete != nil && e.sender.GetConcreteModel() == concrete) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchingDeleteReceivers(list []deleteSignalEntry, meta *ModelMeta) []DeleteHook {
+	deleteSignalsMu.RLock()
+	defer deleteSignalsMu.RUnlock()
+	if len(list) == 0 {
+		return nil
+	}
+	concrete := meta
+	if meta != nil {
+		concrete = meta.GetConcreteModel()
+	}
+	var out []DeleteHook
+	for _, e := range list {
+		if e.sender == nil || e.sender == meta || (concrete != nil && e.sender.GetConcreteModel() == concrete) {
+			out = append(out, e.fn)
+		}
+	}
+	return out
+}
 
 // DeleteOption configures Collector / Delete behavior.
 type DeleteOption func(*deleteConfig)
@@ -191,7 +290,7 @@ func (c *Collector) CollectQuery(ctx context.Context, q *Query) error {
 }
 
 func (c *Collector) hasSignalListeners(meta *ModelMeta) bool {
-	return c.PreDeleteHook != nil || c.PostDeleteHook != nil
+	return c.PreDeleteHook != nil || c.PostDeleteHook != nil || hasRegisteredDeleteSignals(meta)
 }
 
 // CanFastDelete reports whether target (*ModelMeta, Model, *Query, or AnyQuerySet)
@@ -228,6 +327,9 @@ func (c *Collector) CanFastDelete(target any, fromField *ForeignKey) bool {
 		return false
 	}
 	concrete := meta.GetConcreteModel()
+	if len(concrete.GenericRelations) > 0 {
+		return false
+	}
 	for _, link := range concrete.Parents {
 		if link == nil || &link.ForeignKey != fromField {
 			return false
@@ -252,7 +354,14 @@ func getCandidateRelationsToDelete(meta *ModelMeta, keepParents bool) []ReverseR
 	var out []ReverseRelation
 	seen := make(map[ReverseRelation]struct{})
 	addRels := func(m *ModelMeta) {
-		for _, rel := range m.RelatedObjects {
+		if m == nil {
+			return
+		}
+		target := m.GetConcreteModel()
+		if target == nil {
+			target = m
+		}
+		for _, rel := range target.RelatedObjects {
 			if rel == nil || rel.IsManyToMany() {
 				continue
 			}
@@ -269,6 +378,38 @@ func getCandidateRelationsToDelete(meta *ModelMeta, keepParents bool) []ReverseR
 		}
 	}
 	return out
+}
+
+func referencedFieldsForDelete(meta *ModelMeta) []string {
+	if meta == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var fields []string
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			fields = append(fields, name)
+		}
+	}
+	for _, rel := range getCandidateRelationsToDelete(meta, false) {
+		fk, ok := asFK(rel.Field())
+		if !ok {
+			continue
+		}
+		for _, rf := range fk.ForeignRelatedFields() {
+			add(rf.Attname())
+		}
+	}
+	if len(meta.GetConcreteModel().GenericRelations) > 0 {
+		for _, pkf := range meta.PKFields() {
+			add(pkf.Attname())
+		}
+	}
+	return fields
 }
 
 func (c *Collector) add(objs []Model, source *ModelMeta, nullable bool, reverseDependency bool) []Model {
@@ -532,6 +673,12 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 				continue
 			}
 
+			if !subQ.SelectRelatedAll && len(subQ.SelectRelated) == 0 && !c.hasSignalListeners(relMeta) {
+				if refFields := referencedFieldsForDelete(relMeta); len(refFields) > 0 {
+					subQ.AddDeferredLoading(refFields, false)
+				}
+			}
+
 			subObjs, _, err := materializeQueryModels(ctx, c.DB, subQ)
 			if err != nil {
 				return err
@@ -550,7 +697,7 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 				}); err != nil {
 					return err
 				}
-				if fk.IsNull() {
+				if fk.IsNull() && (c.DB == nil || c.DB.Features() == nil || !c.DB.Features().CanDeferConstraintChecks()) {
 					c.addFieldUpdate(fk, nil, nil, subObjs)
 				}
 			case types.PROTECT:
@@ -604,6 +751,30 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 				return err
 			}
 			c.FastDeletes = append(c.FastDeletes, subQ)
+		}
+	}
+
+	for _, gr := range concreteMeta.GenericRelations {
+		if gr == nil {
+			continue
+		}
+		subQ, err := gr.BulkRelatedObjectsQuery(ctx, c.DB, meta, newObjs)
+		if err != nil {
+			return err
+		}
+		subObjs, _, err := materializeQueryModels(ctx, c.DB, subQ)
+		if err != nil {
+			return err
+		}
+		if len(subObjs) > 0 {
+			if err := c.collect(ctx, subObjs, collectOptions{
+				source:           meta,
+				nullable:         true,
+				collectRelated:   true,
+				failOnRestricted: false,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -783,14 +954,23 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 
 	spFalse := false
 	err := conn.Atomic(ctx, c.DB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
-		// 1. PreDelete hooks
-		if c.PreDeleteHook != nil {
-			for _, meta := range c.dataOrder {
-				if meta.AutoCreated {
-					continue
-				}
-				for _, obj := range c.Data[meta] {
+		// 1. PreDelete hooks & signals
+		for _, meta := range c.dataOrder {
+			if meta.AutoCreated {
+				continue
+			}
+			receivers := matchingDeleteReceivers(preDeleteReceivers, meta)
+			if c.PreDeleteHook == nil && len(receivers) == 0 {
+				continue
+			}
+			for _, obj := range c.Data[meta] {
+				if c.PreDeleteHook != nil {
 					if err := c.PreDeleteHook(txCtx, meta, obj); err != nil {
+						return err
+					}
+				}
+				for _, fn := range receivers {
+					if err := fn(txCtx, meta, obj); err != nil {
 						return err
 					}
 				}
@@ -885,10 +1065,20 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 			if count > 0 {
 				deletedCounter[meta.Label()] += count
 			}
-			if c.PostDeleteHook != nil && !meta.AutoCreated {
-				for _, obj := range instances {
-					if err := c.PostDeleteHook(txCtx, meta, obj); err != nil {
-						return err
+			if !meta.AutoCreated {
+				receivers := matchingDeleteReceivers(postDeleteReceivers, meta)
+				if c.PostDeleteHook != nil || len(receivers) > 0 {
+					for _, obj := range instances {
+						if c.PostDeleteHook != nil {
+							if err := c.PostDeleteHook(txCtx, meta, obj); err != nil {
+								return err
+							}
+						}
+						for _, fn := range receivers {
+							if err := fn(txCtx, meta, obj); err != nil {
+								return err
+							}
+						}
 					}
 				}
 			}

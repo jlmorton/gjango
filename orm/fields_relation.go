@@ -2,6 +2,8 @@ package orm
 
 import (
 	"fmt"
+	"strings"
+	"sync"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
 	"github.com/go-django-orm/go-django-orm/db/dberr"
@@ -220,11 +222,47 @@ type ForeignKey struct {
 	RemoteRel        ReverseRelation
 }
 
+var (
+	onDeleteSetMu        sync.RWMutex
+	onDeleteSetCallbacks = make(map[string]func() any)
+)
+
+// RegisterOnDeleteSet registers a callable factory for ON DELETE SET(<name>) or "<ModelLabel>::<field>".
+func RegisterOnDeleteSet(name string, fn func() any) {
+	key := strings.TrimSpace(name)
+	onDeleteSetMu.Lock()
+	defer onDeleteSetMu.Unlock()
+	if fn == nil {
+		delete(onDeleteSetCallbacks, key)
+		return
+	}
+	onDeleteSetCallbacks[key] = fn
+}
+
+// GetRegisteredOnDeleteSet retrieves a callable registered via RegisterOnDeleteSet.
+func GetRegisteredOnDeleteSet(name string) (func() any, bool) {
+	key := strings.TrimSpace(name)
+	onDeleteSetMu.RLock()
+	defer onDeleteSetMu.RUnlock()
+	fn, ok := onDeleteSetCallbacks[key]
+	return fn, ok
+}
+
 // EvalOnDeleteSet evaluates the value to assign for OnDelete == types.SET,
 // returning (val, isCallable).
 func (f *ForeignKey) EvalOnDeleteSet() (any, bool) {
 	if f.OnDeleteSetFunc != nil {
 		return f.OnDeleteSetFunc(), true
+	}
+	if s, ok := f.OnDeleteSetVal.(string); ok && s != "" {
+		if fn, found := GetRegisteredOnDeleteSet(s); found {
+			return fn(), true
+		}
+	}
+	if f.Meta != nil {
+		if fn, found := GetRegisteredOnDeleteSet(f.Meta.Label() + "::" + f.FieldName); found {
+			return fn(), true
+		}
 	}
 	return f.OnDeleteSetVal, false
 }
