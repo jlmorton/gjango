@@ -121,8 +121,11 @@ type ModelMeta struct {
 	Indexes            []IndexDef
 	DBTableComment     string
 	DBTablespace       string
+	Swappable          string
+	Swapped            string
 
-	New             func() Model
+	New                    func() Model
+	AbsoluteURLFunc        func(model Model) string
 	BeforeSave             func(ctx context.Context, model Model, adding bool) error
 	AfterSave              func(ctx context.Context, model Model, created bool) error
 	CustomSave             func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
@@ -152,6 +155,44 @@ func (m *ModelMeta) Label() string {
 // LabelLower returns "<app_label>.<model_name>".
 func (m *ModelMeta) LabelLower() string {
 	return m.AppLabel + "." + m.ModelName
+}
+
+// ResolvedSwapped returns the target model label if m is swappable and swapped in settings,
+// or "" if not swapped (matching Django's Options.swapped, case-insensitively).
+func (m *ModelMeta) ResolvedSwapped(settings map[string]string) string {
+	if m == nil {
+		return ""
+	}
+	if m.Swappable != "" && settings != nil {
+		if val, ok := settings[m.Swappable]; ok && val != "" {
+			if strings.EqualFold(val, m.LabelLower()) {
+				return ""
+			}
+			return val
+		}
+	}
+	if m.Swapped != "" && !strings.EqualFold(m.Swapped, m.LabelLower()) {
+		return m.Swapped
+	}
+	return ""
+}
+
+// GetAbsoluteURL invokes an override from overrides[model.ModelMeta().LabelLower()] if present,
+// otherwise falling back to ModelMeta.AbsoluteURLFunc.
+func GetAbsoluteURL(model Model, overrides map[string]func(Model) string) (string, bool) {
+	if model == nil || model.ModelMeta() == nil {
+		return "", false
+	}
+	meta := model.ModelMeta()
+	if overrides != nil {
+		if fn, ok := overrides[meta.LabelLower()]; ok && fn != nil {
+			return fn(model), true
+		}
+	}
+	if meta.AbsoluteURLFunc != nil {
+		return meta.AbsoluteURLFunc(model), true
+	}
+	return "", false
 }
 
 // IsCompositePK reports whether the model has a composite primary key.

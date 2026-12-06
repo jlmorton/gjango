@@ -1386,6 +1386,38 @@ func (f *ManyToManyField) GetReversePathInfo(filteredRelation *FilteredRelation)
 	return f.getPathInfo(false, filteredRelation)
 }
 
+// M2MDBTable returns the database table name of the intermediary model.
+func (f *ManyToManyField) M2MDBTable() string {
+	if f.Through != nil && f.Through.DBTable != "" {
+		return f.Through.DBTable
+	}
+	if f.DBTable != "" {
+		return f.DBTable
+	}
+	if f.Meta != nil {
+		return f.Meta.DBTable + "_" + f.Name()
+	}
+	return ""
+}
+
+// M2MColumnName returns the column name on the intermediary table pointing to the source model.
+func (f *ManyToManyField) M2MColumnName() string {
+	fromRel, _ := f.throughLinkFields()
+	if fromRel != nil {
+		return fromRel.Column()
+	}
+	return ""
+}
+
+// M2MReverseName returns the column name on the intermediary table pointing to the target model.
+func (f *ManyToManyField) M2MReverseName() string {
+	_, toRel := f.throughLinkFields()
+	if toRel != nil {
+		return toRel.Column()
+	}
+	return ""
+}
+
 // --- Reverse Relation Descriptors ---
 
 // ManyToOneRel represents the reverse side of a ForeignKey on the target model.

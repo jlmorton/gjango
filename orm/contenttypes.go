@@ -185,6 +185,26 @@ func GetOrCreateContentTypeForModel(ctx context.Context, db *conn.DB, meta *Mode
 	return ct, err
 }
 
+// UpdateContentTypes creates ContentType rows for all non-abstract, non-proxy,
+// non-swapped models in reg (skipping models whose ResolvedSwapped(settings) != "").
+func UpdateContentTypes(ctx context.Context, db *conn.DB, reg *Registry, settings map[string]string) error {
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	for _, m := range reg.AllModels() {
+		if m.Abstract || m.Proxy || m.AutoCreated {
+			continue
+		}
+		if m.ResolvedSwapped(settings) != "" {
+			continue
+		}
+		if _, err := GetOrCreateContentTypeForModel(ctx, db, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *ContentType) ModelMeta() *ModelMeta {
 	return ContentTypeMeta
 }
