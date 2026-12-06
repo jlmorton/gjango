@@ -1,0 +1,1362 @@
+package orm
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// SelectItem represents a single column or expression in the SELECT list.
+type SelectItem struct {
+	Expr     Expression
+	Alias    string
+	SQL      string
+	Params   []any
+	Target   Field
+	ColAlias string
+}
+
+// OrderByItem represents a compiled ORDER BY term.
+type OrderByItem struct {
+	Expr       Expression
+	SQL        string
+	Params     []any
+	Descending bool
+}
+
+// KlassInfo maps selected column indices to models and select_related children.
+type KlassInfo struct {
+	Model          *ModelMeta
+	Field          Field
+	SelectFields   []int
+	RelatedKlasses []*KlassInfo
+}
+
+// SQLCompiler compiles a Query into parameterized SQL and executes SELECT queries.
+type SQLCompiler struct {
+	Query        *Query
+	Backend      backend.Backend
+	ParamCount   int
+	ParamOffset  int
+	ColCount     int
+	Select       []SelectItem
+	OrderBy      []OrderByItem
+	GroupBy      []SelectItem
+	KlassInfo    *KlassInfo
+	Annotations  map[string]int
+	ElideEmpty   bool
+	WhereNode    *WhereNode
+	HavingNode   *WhereNode
+	QualifyNode  *WhereNode
+}
+
+// NewSQLCompiler constructs a SQLCompiler for query and backend b.
+func NewSQLCompiler(q *Query, b backend.Backend) *SQLCompiler {
+	return &SQLCompiler{
+		Query:   q,
+		Backend: b,
+	}
+}
+
+// NextPlaceholder increments ParamCount and returns the backend's 1-based placeholder.
+func (c *SQLCompiler) NextPlaceholder() string {
+	c.ParamCount++
+	if c.Backend != nil {
+		return c.Backend.Operations().Placeholder(c.ParamCount)
+	}
+	return "?"
+}
+
+// RewriteOperationPlaceholders advances ParamCount for extra operation parameters and
+// rewrites unquoted '?' placeholders when backend uses numbered placeholders ($1, $2, ...).
+func (c *SQLCompiler) RewriteOperationPlaceholders(sqlStr string, numExtra int) string {
+	if c.Backend == nil || c.Backend.Operations().Placeholder(1) == "?" {
+		c.ParamCount += numExtra
+		return sqlStr
+	}
+	// Replace '?' outside single quotes sequentially.
+	var sb strings.Builder
+	inQuote := false
+	for i := 0; i < len(sqlStr); i++ {
+		ch := sqlStr[i]
+		if ch == '\'' {
+			inQuote = !inQuote
+			sb.WriteByte(ch)
+			continue
+		}
+		if ch == '?' && !inQuote {
+			sb.WriteString(c.NextPlaceholder())
+			continue
+		}
+		sb.WriteByte(ch)
+	}
+	return sb.String()
+}
+
+// QuoteNameUnlessAlias quotes name unless it is an already-quoted or synthetic alias.
+func (c *SQLCompiler) QuoteNameUnlessAlias(name string) string {
+	if c.Backend != nil {
+		return c.Backend.Operations().QuoteName(name)
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// Compile compiles an Expression node into SQL and parameters.
+func (c *SQLCompiler) Compile(node Expression) (string, []any, error) {
+	if node == nil {
+		return "", nil, nil
+	}
+	return node.AsSQL(c, c.Backend)
+}
+
+// PreSQLSetup initializes Select, OrderBy, GroupBy, and Where/Having/Qualify splits.
+func (c *SQLCompiler) PreSQLSetup(withColAliases bool) ([]SelectItem, []OrderByItem, []SelectItem, error) {
+	c.Query.GetInitialAlias()
+	sel, klass, annIdx, err := c.GetSelect(withColAliases)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	c.Select = sel
+	c.KlassInfo = klass
+	c.Annotations = annIdx
+
+	orderBy, err := c.GetOrderBy()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	c.OrderBy = orderBy
+
+	groupBy, err := c.GetGroupBy(sel, orderBy)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	c.GroupBy = groupBy
+	return sel, orderBy, groupBy, nil
+}
+
+// GetSelect computes the SELECT list, KlassInfo tree (including select_related), and annotation indices.
+func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, map[string]int, error) {
+	var items []SelectItem
+	annIdx := make(map[string]int)
+	q := c.Query
+	meta := q.GetMeta()
+	var klassInfo *KlassInfo
+
+	if q.DefaultCols && meta != nil && !q.ValuesMode {
+		cols, ki := c.getDefaultCols(meta, q.GetInitialAlias(), 0)
+		klassInfo = ki
+		seenColNames := make(map[string]struct{}, len(cols))
+		for i, col := range cols {
+			var colAlias string
+			if withColAliases && col.Target != nil {
+				cn := col.Target.Column()
+				if _, dup := seenColNames[cn]; dup {
+					colAlias = fmt.Sprintf("col%d", i+1)
+				} else {
+					seenColNames[cn] = struct{}{}
+				}
+			}
+			items = append(items, SelectItem{
+				Expr:     col,
+				Target:   col.Target,
+				ColAlias: colAlias,
+			})
+		}
+		if q.SelectRelatedAll || len(q.SelectRelated) > 0 {
+			c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, &items, klassInfo)
+		}
+	} else {
+		for i, expr := range q.Select {
+			var colAlias string
+			if i < len(q.ValuesSelect) {
+				colAlias = q.ValuesSelect[i]
+			} else if withColAliases {
+				colAlias = fmt.Sprintf("col%d", i+1)
+			}
+			var target Field
+			if col, ok := expr.(*Col); ok {
+				target = col.Target
+			}
+			items = append(items, SelectItem{
+				Expr:     expr,
+				Target:   target,
+				ColAlias: colAlias,
+			})
+		}
+	}
+
+	// Extra select
+	for _, k := range q.ExtraSelectOrder {
+		es := q.ExtraSelect[k]
+		items = append(items, SelectItem{
+			Expr:     NewRawSQL(es.SQL, es.Params),
+			ColAlias: k,
+		})
+	}
+
+	// Annotations (excluding already selected in ValuesMode)
+	for _, k := range q.AnnotationOrder {
+		if q.AnnotationMask != nil && !q.AnnotationMask[k] {
+			continue
+		}
+		if q.ValuesMode && containsString(q.ValuesSelect, k) {
+			continue
+		}
+		annExpr := q.Annotations[k]
+		annIdx[k] = len(items)
+		items = append(items, SelectItem{
+			Expr:     annExpr,
+			ColAlias: k,
+		})
+	}
+
+	c.ColCount = len(items)
+	return items, klassInfo, annIdx, nil
+}
+
+func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, depth int) ([]*Col, *KlassInfo) {
+	q := c.Query
+	var cols []*Col
+	var indices []int
+	onlyFields, isDefer := q.DeferredLoading.Fields, q.DeferredLoading.ExistingIsDefer
+	hasDeferredConfig := len(onlyFields) > 0
+
+	pkNames := make(map[string]struct{})
+	for _, pkf := range meta.PKFields() {
+		pkNames[pkf.Name()] = struct{}{}
+		pkNames[pkf.Attname()] = struct{}{}
+	}
+
+	localAlias := alias
+	for idx, f := range meta.ConcreteFields {
+		if hasDeferredConfig && depth == 0 {
+			_, inSet := onlyFields[f.Name()]
+			if !inSet {
+				_, inSet = onlyFields[f.Attname()]
+			}
+			_, isPK := pkNames[f.Name()]
+			if isDefer && inSet && !isPK {
+				continue
+			}
+			if !isDefer && !inSet && !isPK {
+				continue
+			}
+		}
+
+		// If field belongs to an ancestor model in MTI, join parent table if needed.
+		colAlias := localAlias
+		if f.ModelMeta() != nil && f.ModelMeta() != meta.GetConcreteModel() {
+			path := meta.GetPathToParent(f.ModelMeta())
+			curAlias := localAlias
+			for _, step := range path {
+				join := &Join{
+					TableName:   step.ToOpts.DBTable,
+					ParentAlias: curAlias,
+					JoinType:    types.INNER,
+					JoinField:   step.JoinField,
+					JoinFields:  step.JoinField.GetJoiningFields(false),
+					Direct:      true,
+					Nullable:    false,
+				}
+				curAlias = q.Join(join, nil)
+			}
+			colAlias = curAlias
+		}
+		cols = append(cols, f.GetCol(colAlias))
+		indices = append(indices, idx)
+	}
+	ki := &KlassInfo{
+		Model:        meta,
+		SelectFields: indices,
+	}
+	return cols, ki
+}
+
+func (c *SQLCompiler) appendSelectRelated(
+	meta *ModelMeta,
+	parentAlias string,
+	relMap map[string]any,
+	selectAll bool,
+	depth int,
+	items *[]SelectItem,
+	parentKlass *KlassInfo,
+) {
+	maxDepth := c.Query.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = 5
+	}
+	if depth >= maxDepth {
+		return
+	}
+
+	for _, f := range meta.ConcreteFields {
+		var fk *ForeignKey
+		switch v := f.(type) {
+		case *ForeignKey:
+			fk = v
+		case *OneToOneField:
+			fk = &v.ForeignKey
+		default:
+			continue
+		}
+		if fk.TargetMeta == nil {
+			continue
+		}
+		var subMap map[string]any
+		var include bool
+		if selectAll {
+			include = true
+		} else if relMap != nil {
+			if rawSub, ok := relMap[fk.Name()]; ok {
+				include = true
+				subMap, _ = rawSub.(map[string]any)
+			}
+		}
+		if !include {
+			continue
+		}
+		joinType := types.INNER
+		if fk.IsNull() {
+			joinType = types.LOUTER
+		}
+		join := &Join{
+			TableName:   fk.TargetMeta.GetConcreteModel().DBTable,
+			ParentAlias: parentAlias,
+			JoinType:    joinType,
+			JoinField:   fk,
+			JoinFields:  fk.GetJoiningFields(false),
+			Direct:      true,
+			Nullable:    fk.IsNull(),
+		}
+		targetAlias := c.Query.Join(join, nil)
+		startIdx := len(*items)
+		cols, childKI := c.getDefaultCols(fk.TargetMeta, targetAlias, depth+1)
+		childKI.Field = f
+		childKI.SelectFields = make([]int, len(cols))
+		for i, col := range cols {
+			childKI.SelectFields[i] = startIdx + i
+			*items = append(*items, SelectItem{
+				Expr:   col,
+				Target: col.Target,
+			})
+		}
+		parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
+		if selectAll || len(subMap) > 0 {
+			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, items, childKI)
+		}
+	}
+}
+
+// GetOrderBy compiles the ORDER BY expressions from Query.OrderBy or ModelMeta.Ordering.
+func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
+	q := c.Query
+	var rawOrdering []any
+	if len(q.OrderBy) > 0 {
+		rawOrdering = q.OrderBy
+	} else if q.DefaultOrdering && q.Model != nil && len(q.Model.Ordering) > 0 {
+		for _, o := range q.Model.Ordering {
+			rawOrdering = append(rawOrdering, o)
+		}
+	}
+	if len(rawOrdering) == 0 {
+		return nil, nil
+	}
+
+	var result []OrderByItem
+	for _, item := range rawOrdering {
+		switch v := item.(type) {
+		case string:
+			if v == "?" {
+				randSQL := "RANDOM()"
+				if c.Backend != nil {
+					randSQL = c.Backend.Operations().RandomFunctionSQL()
+				}
+				result = append(result, OrderByItem{
+					SQL: randSQL,
+				})
+				continue
+			}
+			desc := false
+			fieldPath := v
+			if strings.HasPrefix(fieldPath, "-") {
+				desc = true
+				fieldPath = fieldPath[1:]
+			} else if strings.HasPrefix(fieldPath, "+") {
+				fieldPath = fieldPath[1:]
+			}
+			var resolved Expression
+			if ann, ok := q.Annotations[fieldPath]; ok {
+				resolved = NewRef(fieldPath, ann)
+			} else {
+				var err error
+				resolved, err = q.ResolveRef(fieldPath, true, nil, false)
+				if err != nil {
+					return nil, err
+				}
+			}
+			ob := NewOrderBy(resolved, desc)
+			sqlStr, params, err := c.Compile(ob)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, OrderByItem{
+				Expr:       ob,
+				SQL:        sqlStr,
+				Params:     params,
+				Descending: desc,
+			})
+		case *OrderBy:
+			res, err := v.ResolveExpression(q, true, nil, false, false)
+			if err != nil {
+				return nil, err
+			}
+			sqlStr, params, err := c.Compile(res)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, OrderByItem{
+				Expr:       res,
+				SQL:        sqlStr,
+				Params:     params,
+				Descending: res.(*OrderBy).Descending,
+			})
+		case Expression:
+			res, err := v.ResolveExpression(q, true, nil, false, false)
+			if err != nil {
+				return nil, err
+			}
+			ob := NewOrderBy(res, false)
+			sqlStr, params, err := c.Compile(ob)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, OrderByItem{
+				Expr:   ob,
+				SQL:    sqlStr,
+				Params: params,
+			})
+		default:
+			return nil, dberr.NewFieldError(fmt.Sprintf("unsupported OrderBy item %T", item), nil)
+		}
+	}
+	return result, nil
+}
+
+// GetGroupBy computes GROUP BY items when aggregates or explicit GroupBy are present.
+func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem) ([]SelectItem, error) {
+	q := c.Query
+	needsGroupBy := q.GroupByAll || len(q.GroupBy) > 0
+	if !needsGroupBy {
+		for _, item := range selectItems {
+			if item.Expr != nil && item.Expr.ContainsAggregate() {
+				needsGroupBy = true
+				break
+			}
+		}
+	}
+	if !needsGroupBy && q.Where != nil && q.Where.ContainsAggregate() {
+		needsGroupBy = true
+	}
+	if !needsGroupBy {
+		return nil, nil
+	}
+
+	var cols []*Col
+	seen := make(map[string]struct{})
+	addCol := func(col *Col) {
+		if col == nil || col.Target == nil {
+			return
+		}
+		key := col.Alias + "." + col.Target.Column()
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		cols = append(cols, col)
+	}
+
+	if len(q.GroupBy) > 0 {
+		for _, g := range q.GroupBy {
+			for _, col := range g.GetGroupByCols() {
+				addCol(col)
+			}
+		}
+	} else {
+		for _, item := range selectItems {
+			if item.Expr == nil || item.Expr.ContainsAggregate() {
+				continue
+			}
+			for _, col := range item.Expr.GetGroupByCols() {
+				addCol(col)
+			}
+		}
+	}
+
+	for _, ob := range orderBy {
+		if ob.Expr == nil || ob.Expr.ContainsAggregate() {
+			continue
+		}
+		for _, col := range ob.Expr.GetGroupByCols() {
+			addCol(col)
+		}
+	}
+
+	// If GROUP BY has columns, also collapse to PK when grouping by the primary key of the base table.
+	if len(cols) == 0 {
+		return nil, nil
+	}
+
+	out := make([]SelectItem, 0, len(cols))
+	for _, col := range cols {
+		sqlStr, params, err := c.Compile(col)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, SelectItem{
+			Expr:   col,
+			SQL:    sqlStr,
+			Params: params,
+		})
+	}
+	return out, nil
+}
+
+// GetFromClause builds the FROM and JOIN clauses for active aliases (refcount > 0).
+func (c *SQLCompiler) GetFromClause() ([]string, []any, error) {
+	var result []string
+	var params []any
+	q := c.Query
+	for _, alias := range q.AliasOrder {
+		if q.AliasRefcount[alias] <= 0 {
+			continue
+		}
+		entry, ok := q.AliasMap[alias]
+		if !ok {
+			continue
+		}
+		sqlStr, p, err := entry.AsSQL(c, c.Backend)
+		if err != nil {
+			return nil, nil, err
+		}
+		result = append(result, sqlStr)
+		params = append(params, p...)
+	}
+	return result, params, nil
+}
+
+// AsSQL compiles the Query into a complete SELECT SQL statement and parameter slice.
+func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any, error) {
+	q := c.Query
+	if len(q.CombinedQueries) > 0 && q.Combinator != "" {
+		return c.compileCombinedQuery(withLimits)
+	}
+
+	if q.IsEmpty() {
+		return "", nil, dberr.ErrEmptyResultSet
+	}
+
+	selItems, orderBy, groupBy, err := c.PreSQLSetup(withColAliases)
+	if err != nil {
+		return "", nil, err
+	}
+
+	whereNode, havingNode, qualifyNode, err := q.Where.SplitHavingQualify(false, len(groupBy) > 0)
+	if err != nil {
+		return "", nil, err
+	}
+	c.WhereNode = whereNode
+	c.HavingNode = havingNode
+	c.QualifyNode = qualifyNode
+
+	// Compile SELECT expressions
+	var selectSQLs []string
+	var params []any
+	for _, item := range selItems {
+		exprSQL, exprParams, err := c.Compile(item.Expr)
+		if err != nil {
+			return "", nil, err
+		}
+		if item.Expr != nil {
+			exprSQL, exprParams = item.Expr.SelectFormat(c, exprSQL, exprParams)
+		}
+		if item.ColAlias != "" {
+			exprSQL = fmt.Sprintf("%s AS %s", exprSQL, c.Backend.Operations().QuoteName(item.ColAlias))
+		}
+		selectSQLs = append(selectSQLs, exprSQL)
+		params = append(params, exprParams...)
+	}
+
+	var result []string
+	result = append(result, "SELECT")
+	if q.Distinct {
+		if len(q.DistinctFields) > 0 && c.Backend != nil && c.Backend.Features().CanDistinctOnFields() {
+			quoted := make([]string, len(q.DistinctFields))
+			for i, df := range q.DistinctFields {
+				quoted[i] = c.Backend.Operations().QuoteName(df)
+			}
+			result = append(result, fmt.Sprintf("DISTINCT ON (%s)", strings.Join(quoted, ", ")))
+		} else {
+			result = append(result, "DISTINCT")
+		}
+	}
+	if len(selectSQLs) == 0 {
+		result = append(result, "1")
+	} else {
+		result = append(result, strings.Join(selectSQLs, ", "))
+	}
+
+	// FROM & JOIN
+	fromClauses, fromParams, err := c.GetFromClause()
+	if err != nil {
+		return "", nil, err
+	}
+	if len(fromClauses) > 0 {
+		result = append(result, "FROM", strings.Join(fromClauses, " "))
+		params = append(params, fromParams...)
+	}
+
+	// WHERE
+	if whereNode != nil && len(whereNode.Children) > 0 {
+		whereSQL, whereParams, err := c.Compile(whereNode)
+		if err == nil && whereSQL != "" {
+			result = append(result, "WHERE", whereSQL)
+			params = append(params, whereParams...)
+		} else if err != nil && err != dberr.ErrFullResultSet {
+			return "", nil, err
+		}
+	}
+
+	// GROUP BY
+	if len(groupBy) > 0 {
+		gbSQLs := make([]string, 0, len(groupBy))
+		for _, gb := range groupBy {
+			gbSQLs = append(gbSQLs, gb.SQL)
+			params = append(params, gb.Params...)
+		}
+		result = append(result, "GROUP BY", strings.Join(gbSQLs, ", "))
+	}
+
+	// HAVING
+	if havingNode != nil && len(havingNode.Children) > 0 {
+		havingSQL, havingParams, err := c.Compile(havingNode)
+		if err == nil && havingSQL != "" {
+			result = append(result, "HAVING", havingSQL)
+			params = append(params, havingParams...)
+		} else if err != nil && err != dberr.ErrFullResultSet {
+			return "", nil, err
+		}
+	}
+
+	// QUALIFY
+	if qualifyNode != nil && len(qualifyNode.Children) > 0 {
+		qSQL, qParams, err := c.Compile(qualifyNode)
+		if err == nil && qSQL != "" {
+			result = append(result, "QUALIFY", qSQL)
+			params = append(params, qParams...)
+		} else if err != nil && err != dberr.ErrFullResultSet {
+			return "", nil, err
+		}
+	}
+
+	// ORDER BY
+	if len(orderBy) > 0 {
+		obSQLs := make([]string, 0, len(orderBy))
+		for _, ob := range orderBy {
+			obSQLs = append(obSQLs, ob.SQL)
+			params = append(params, ob.Params...)
+		}
+		result = append(result, "ORDER BY", strings.Join(obSQLs, ", "))
+	}
+
+	// LIMIT / OFFSET
+	if withLimits && (q.HighMark != nil || q.LowMark > 0) {
+		limit := int64(-1)
+		if q.HighMark != nil {
+			limit = *q.HighMark - q.LowMark
+			if limit < 0 {
+				limit = 0
+			}
+		}
+		if c.Backend != nil {
+			loSQL := c.Backend.Operations().LimitOffsetSQL(limit, q.LowMark)
+			if loSQL != "" {
+				result = append(result, loSQL)
+			}
+		} else if limit >= 0 {
+			result = append(result, fmt.Sprintf("LIMIT %d", limit))
+		}
+	}
+
+	// FOR UPDATE
+	if q.SelectForUpdate && c.Backend != nil && c.Backend.Features().SupportsSelectForUpdate() {
+		fuSQL := c.Backend.Operations().ForUpdateSQL(q.ForUpdateNowait, q.ForUpdateSkipLock, q.ForUpdateOf, q.ForUpdateNoKey)
+		if fuSQL != "" {
+			result = append(result, fuSQL)
+		}
+	}
+
+	return strings.Join(result, " "), params, nil
+}
+
+func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, error) {
+	q := c.Query
+	op := strings.ToUpper(q.Combinator)
+	if op == "INTERSECTION" {
+		op = "INTERSECT"
+	} else if op == "DIFFERENCE" {
+		op = "EXCEPT"
+	}
+	if q.CombinatorAll {
+		op += " ALL"
+	}
+	var parts []string
+	var params []any
+	useParens := c.Backend != nil && c.Backend.Features().SupportsParenthesesInCompound()
+	for _, sub := range q.CombinedQueries {
+		sc := NewSQLCompiler(sub, c.Backend)
+		sc.ParamOffset = c.ParamCount
+		sc.ParamCount = c.ParamCount
+		sqlStr, p, err := sc.AsSQL(true, false)
+		if err == dberr.ErrEmptyResultSet {
+			continue
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		c.ParamCount = sc.ParamCount
+		if useParens {
+			parts = append(parts, "("+sqlStr+")")
+		} else {
+			parts = append(parts, sqlStr)
+		}
+		params = append(params, p...)
+	}
+	if len(parts) == 0 {
+		return "", nil, dberr.ErrEmptyResultSet
+	}
+	combined := strings.Join(parts, " "+op+" ")
+	if ob, err := c.GetOrderBy(); err == nil && len(ob) > 0 {
+		obSQLs := make([]string, 0, len(ob))
+		for _, o := range ob {
+			obSQLs = append(obSQLs, o.SQL)
+			params = append(params, o.Params...)
+		}
+		combined += " ORDER BY " + strings.Join(obSQLs, ", ")
+	}
+	if withLimits && (q.HighMark != nil || q.LowMark > 0) && c.Backend != nil {
+		limit := int64(-1)
+		if q.HighMark != nil {
+			limit = *q.HighMark - q.LowMark
+		}
+		if lo := c.Backend.Operations().LimitOffsetSQL(limit, q.LowMark); lo != "" {
+			combined += " " + lo
+		}
+	}
+	return combined, params, nil
+}
+
+// --- SQLInsertCompiler ---
+
+// SQLInsertCompiler compiles and executes INSERT queries.
+type SQLInsertCompiler struct {
+	*SQLCompiler
+	InsertQuery *InsertQuery
+}
+
+// NewSQLInsertCompiler constructs a SQLInsertCompiler.
+func NewSQLInsertCompiler(iq *InsertQuery, b backend.Backend) *SQLInsertCompiler {
+	return &SQLInsertCompiler{
+		SQLCompiler: NewSQLCompiler(iq.Query, b),
+		InsertQuery: iq,
+	}
+}
+
+func (c *SQLInsertCompiler) prepareValue(field Field, val any) (any, error) {
+	if expr, ok := val.(Expression); ok {
+		res, err := expr.ResolveExpression(c.Query, false, nil, false, true)
+		if err != nil {
+			return nil, err
+		}
+		if res.ContainsColumnReferences() {
+			return nil, dberr.NewFieldError(fmt.Sprintf("Failed to insert expression on %s: F() expressions can only be used to update, not to insert.", field.Name()), nil)
+		}
+		if res.ContainsAggregate() {
+			return nil, dberr.NewFieldError(fmt.Sprintf("Aggregate functions are not allowed in insert (%s)", field.Name()), nil)
+		}
+		if res.ContainsOverClause() {
+			return nil, dberr.NewFieldError(fmt.Sprintf("Window expressions are not allowed in insert (%s)", field.Name()), nil)
+		}
+		return res, nil
+	}
+	return field.GetDBPrepSave(val, c.Backend)
+}
+
+func (c *SQLInsertCompiler) preSaveVal(field Field, obj Model) (any, error) {
+	if pending, ok := obj.State().GetPendingExpr(field.Name(), field.Attname()); ok {
+		return pending, nil
+	}
+	if c.InsertQuery.Raw {
+		return obj.GetFieldValue(field.Attname())
+	}
+	return field.PreSave(obj, true)
+}
+
+func (c *SQLInsertCompiler) fieldAsSQL(field Field, val any) (string, []any, error) {
+	if field == nil {
+		return fmt.Sprint(val), nil, nil
+	}
+	if expr, ok := val.(Expression); ok {
+		return c.Compile(expr)
+	}
+	if val == nil {
+		return "NULL", nil, nil
+	}
+	return c.NextPlaceholder(), []any{val}, nil
+}
+
+// AsSQL builds one or more SQL INSERT statements for InsertQuery.
+func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragment, error) {
+	iq := c.InsertQuery
+	meta := iq.GetMeta()
+	qn := c.Backend.Operations().QuoteName
+
+	fields := iq.Fields
+	emptyInsert := len(fields) == 0
+	if emptyInsert && meta.PK != nil {
+		fields = []Field{meta.PK}
+	}
+
+	colNames := make([]string, len(fields))
+	for i, f := range fields {
+		colNames[i] = qn(f.Column())
+	}
+	header := fmt.Sprintf("INSERT INTO %s (%s)", qn(meta.GetConcreteModel().DBTable), strings.Join(colNames, ", "))
+
+	var placeholderRows [][]string
+	var paramRows [][]any
+
+	if emptyInsert {
+		pkDefault := "NULL"
+		if c.Backend.Features().SupportsDefaultKeywordInInsert() {
+			pkDefault = "DEFAULT"
+		}
+		for range iq.Objs {
+			placeholderRows = append(placeholderRows, []string{pkDefault})
+			paramRows = append(paramRows, nil)
+		}
+	} else {
+		for _, obj := range iq.Objs {
+			var rowPH []string
+			var rowParams []any
+			for _, f := range fields {
+				rawVal, err := c.preSaveVal(f, obj)
+				if err != nil {
+					return nil, err
+				}
+				// If field has db_default and value is nil (and field is not nullable or no Go default), emit DEFAULT / db_default
+				if f.HasDBDefault() && rawVal == nil && !f.IsNull() {
+					rawVal = NewDatabaseDefault(f)
+				}
+				prepped, err := c.prepareValue(f, rawVal)
+				if err != nil {
+					return nil, err
+				}
+				ph, p, err := c.fieldAsSQL(f, prepped)
+				if err != nil {
+					return nil, err
+				}
+				rowPH = append(rowPH, ph)
+				rowParams = append(rowParams, p...)
+			}
+			placeholderRows = append(placeholderRows, rowPH)
+			paramRows = append(paramRows, rowParams)
+		}
+	}
+
+	var returningSQL string
+	if len(returningFields) > 0 && c.Backend.Features().CanReturnColumnsFromInsert() {
+		retCols := make([]string, len(returningFields))
+		for i, rf := range returningFields {
+			retCols[i] = qn(rf.Column())
+		}
+		returningSQL = " RETURNING " + strings.Join(retCols, ", ")
+	}
+
+	canBulk := c.Backend.Features().HasBulkInsert() &&
+		(len(returningFields) == 0 || c.Backend.Features().CanReturnColumnsFromBulkInsert())
+
+	if canBulk && len(placeholderRows) > 0 {
+		var valueTuples []string
+		var allParams []any
+		for i, phRow := range placeholderRows {
+			valueTuples = append(valueTuples, fmt.Sprintf("(%s)", strings.Join(phRow, ", ")))
+			allParams = append(allParams, paramRows[i]...)
+		}
+		sqlStr := fmt.Sprintf("%s VALUES %s%s", header, strings.Join(valueTuples, ", "), returningSQL)
+		return []backend.SQLFragment{{SQL: sqlStr, Args: allParams}}, nil
+	}
+
+	fragments := make([]backend.SQLFragment, len(placeholderRows))
+	for i, phRow := range placeholderRows {
+		sqlStr := fmt.Sprintf("%s VALUES (%s)%s", header, strings.Join(phRow, ", "), returningSQL)
+		fragments[i] = backend.SQLFragment{SQL: sqlStr, Args: paramRows[i]}
+	}
+	return fragments, nil
+}
+
+// ExecuteSQL executes the INSERT and returns any returned column values (via RETURNING or LastInsertID).
+func (c *SQLInsertCompiler) ExecuteSQL(ctx context.Context, exec backend.Executor, returningFields []Field) ([][]any, error) {
+	fragments, err := c.AsSQL(returningFields)
+	if err != nil {
+		return nil, err
+	}
+	if len(fragments) == 0 {
+		return nil, nil
+	}
+
+	if len(returningFields) > 0 && c.Backend.Features().CanReturnColumnsFromInsert() {
+		var out [][]any
+		for _, frag := range fragments {
+			rows, err := exec.QueryContext(ctx, frag.SQL, frag.Args...)
+			if err != nil {
+				return nil, c.Backend.TranslateError(err)
+			}
+			for rows.Next() {
+				vals := make([]any, len(returningFields))
+				ptrs := make([]any, len(returningFields))
+				for i := range vals {
+					ptrs[i] = &vals[i]
+				}
+				if err := rows.Scan(ptrs...); err != nil {
+					_ = rows.Close()
+					return nil, c.Backend.TranslateError(err)
+				}
+				for i, rf := range returningFields {
+					conv, err := rf.FromDBValue(vals[i], nil, c.Backend)
+					if err != nil {
+						_ = rows.Close()
+						return nil, err
+					}
+					vals[i] = conv
+				}
+				out = append(out, vals)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, c.Backend.TranslateError(err)
+			}
+			_ = rows.Close()
+		}
+		return out, nil
+	}
+
+	for _, frag := range fragments {
+		if _, err := exec.ExecContext(ctx, frag.SQL, frag.Args...); err != nil {
+			return nil, c.Backend.TranslateError(err)
+		}
+	}
+
+	if len(returningFields) > 0 && returningFields[0].IsAutoField() {
+		meta := c.InsertQuery.GetMeta()
+		id, err := c.Backend.Operations().LastInsertID(ctx, exec, meta.GetConcreteModel().DBTable, returningFields[0].Column())
+		if err != nil {
+			return nil, err
+		}
+		return [][]any{{id}}, nil
+	}
+	return nil, nil
+}
+
+// --- SQLUpdateCompiler ---
+
+// SQLUpdateCompiler compiles and executes UPDATE queries.
+type SQLUpdateCompiler struct {
+	*SQLCompiler
+	UpdateQuery *UpdateQuery
+}
+
+// NewSQLUpdateCompiler constructs a SQLUpdateCompiler.
+func NewSQLUpdateCompiler(uq *UpdateQuery, b backend.Backend) *SQLUpdateCompiler {
+	return &SQLUpdateCompiler{
+		SQLCompiler: NewSQLCompiler(uq.Query, b),
+		UpdateQuery: uq,
+	}
+}
+
+// PreSQLSetup rewrites multi-table WHERE clauses into a pk__in subquery when needed.
+func (c *SQLUpdateCompiler) PreSQLSetup(ctx context.Context, exec backend.Executor) error {
+	uq := c.UpdateQuery
+	uq.GetInitialAlias()
+	count := uq.CountActiveTables()
+	if len(uq.RelatedUpdates) == 0 && count == 1 {
+		return nil
+	}
+	selQ := uq.Query.Clone()
+	selQ.SelectRelated = nil
+	selQ.ClearOrdering(true, true)
+	selQ.ClearSelectClause()
+	meta := selQ.GetMeta()
+	fields := []string{meta.PK.Attname()}
+	type relIdx struct {
+		model *ModelMeta
+		idx   int
+	}
+	var relatedIndices []relIdx
+	for relModel := range uq.RelatedUpdates {
+		relatedIndices = append(relatedIndices, relIdx{model: relModel, idx: len(fields)})
+		fields = append(fields, relModel.PK.Attname())
+	}
+	if err := selQ.AddFields(fields, false); err != nil {
+		return err
+	}
+
+	uq.Where = NewWhereNode()
+	if len(uq.RelatedUpdates) > 0 && exec != nil {
+		sc := NewSQLCompiler(selQ, c.Backend)
+		sqlStr, args, err := sc.AsSQL(true, false)
+		if err != nil {
+			return err
+		}
+		rows, err := exec.QueryContext(ctx, sqlStr, args...)
+		if err != nil {
+			return c.Backend.TranslateError(err)
+		}
+		defer rows.Close()
+		var idents []any
+		relatedIDs := make(map[*ModelMeta][]any)
+		for rows.Next() {
+			vals := make([]any, len(fields))
+			ptrs := make([]any, len(fields))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				return c.Backend.TranslateError(err)
+			}
+			idents = append(idents, vals[0])
+			for _, ri := range relatedIndices {
+				relatedIDs[ri.model] = append(relatedIDs[ri.model], vals[ri.idx])
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return c.Backend.TranslateError(err)
+		}
+		uq.RelatedIDs = relatedIDs
+		return uq.AddFilter("pk__in", idents)
+	}
+	return uq.AddFilter("pk__in", selQ)
+}
+
+// AsSQL builds the UPDATE SQL statement and parameters.
+func (c *SQLUpdateCompiler) AsSQL() (string, []any, error) {
+	uq := c.UpdateQuery
+	uq.GetInitialAlias()
+	if len(uq.Values) == 0 {
+		return "", nil, nil
+	}
+	qn := c.Backend.Operations().QuoteName
+	var setClauses []string
+	var params []any
+
+	for _, item := range uq.Values {
+		field := item.Field
+		val := item.Val
+		if expr, ok := val.(Expression); ok {
+			res, err := expr.ResolveExpression(uq.Query, false, nil, false, true)
+			if err != nil {
+				return "", nil, err
+			}
+			if res.ContainsAggregate() {
+				return "", nil, dberr.NewFieldError(fmt.Sprintf("Aggregate functions are not allowed in update (%s)", field.Name()), nil)
+			}
+			if res.ContainsOverClause() {
+				return "", nil, dberr.NewFieldError(fmt.Sprintf("Window expressions are not allowed in update (%s)", field.Name()), nil)
+			}
+			val = res
+		} else if m, ok := val.(Model); ok {
+			if field.IsRelation() {
+				val = m.PK()
+			} else {
+				return "", nil, dberr.NewFieldError(fmt.Sprintf("Tried to update field %s with a model instance", field.Name()), nil)
+			}
+		}
+
+		prepped, err := field.GetDBPrepSave(val, c.Backend)
+		if err != nil {
+			return "", nil, err
+		}
+		colQuoted := qn(field.Column())
+		if expr, ok := prepped.(Expression); ok {
+			exprSQL, exprParams, err := c.Compile(expr)
+			if err != nil {
+				return "", nil, err
+			}
+			setClauses = append(setClauses, fmt.Sprintf("%s = %s", colQuoted, exprSQL))
+			params = append(params, exprParams...)
+		} else if prepped == nil {
+			setClauses = append(setClauses, fmt.Sprintf("%s = NULL", colQuoted))
+		} else {
+			setClauses = append(setClauses, fmt.Sprintf("%s = %s", colQuoted, c.NextPlaceholder()))
+			params = append(params, prepped)
+		}
+	}
+
+	table := uq.GetMeta().GetConcreteModel().DBTable
+	result := []string{
+		fmt.Sprintf("UPDATE %s SET %s", qn(table), strings.Join(setClauses, ", ")),
+	}
+
+	if uq.Where != nil && len(uq.Where.Children) > 0 {
+		whereSQL, whereParams, err := c.Compile(uq.Where)
+		if err == nil && whereSQL != "" {
+			result = append(result, "WHERE "+whereSQL)
+			params = append(params, whereParams...)
+		} else if err != nil && err != dberr.ErrFullResultSet {
+			return "", nil, err
+		}
+	}
+
+	return strings.Join(result, " "), params, nil
+}
+
+// ExecuteSQL executes the UPDATE (and any related parent updates) and returns rows affected.
+func (c *SQLUpdateCompiler) ExecuteSQL(ctx context.Context, exec backend.Executor) (int64, error) {
+	if err := c.PreSQLSetup(ctx, exec); err != nil {
+		return 0, err
+	}
+	sqlStr, params, err := c.AsSQL()
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var totalAffected int64
+	if sqlStr != "" {
+		res, err := exec.ExecContext(ctx, sqlStr, params...)
+		if err != nil {
+			return 0, c.Backend.TranslateError(err)
+		}
+		n, err := res.RowsAffected()
+		if err == nil {
+			totalAffected = n
+		}
+	}
+	for _, rq := range c.UpdateQuery.GetRelatedUpdates() {
+		n, err := NewSQLUpdateCompiler(rq, c.Backend).ExecuteSQL(ctx, exec)
+		if err != nil {
+			return totalAffected, err
+		}
+		if sqlStr == "" && totalAffected == 0 {
+			totalAffected = n
+		}
+	}
+	return totalAffected, nil
+}
+
+// --- SQLDeleteCompiler ---
+
+// SQLDeleteCompiler compiles and executes DELETE queries.
+type SQLDeleteCompiler struct {
+	*SQLCompiler
+	DeleteQuery *DeleteQuery
+}
+
+// NewSQLDeleteCompiler constructs a SQLDeleteCompiler.
+func NewSQLDeleteCompiler(dq *DeleteQuery, b backend.Backend) *SQLDeleteCompiler {
+	return &SQLDeleteCompiler{
+		SQLCompiler: NewSQLCompiler(dq.Query, b),
+		DeleteQuery: dq,
+	}
+}
+
+func (c *SQLDeleteCompiler) singleAlias() bool {
+	c.DeleteQuery.GetInitialAlias()
+	return c.DeleteQuery.CountActiveTables() == 1
+}
+
+// AsSQL builds the DELETE SQL statement and parameters.
+func (c *SQLDeleteCompiler) AsSQL() (string, []any, error) {
+	dq := c.DeleteQuery
+	if dq.IsEmpty() {
+		return "", nil, dberr.ErrEmptyResultSet
+	}
+	if c.singleAlias() {
+		return c.asSQLForQuery(dq.Query)
+	}
+	inner := dq.Query.Clone()
+	inner.ClearSelectClause()
+	inner.ClearOrdering(true, true)
+	pk := dq.GetMeta().PK
+	inner.Select = []Expression{pk.GetCol(dq.GetInitialAlias())}
+
+	outer := NewQuery(dq.GetMeta())
+	if err := outer.AddFilter("pk__in", inner); err != nil {
+		return "", nil, err
+	}
+	return c.asSQLForQuery(outer)
+}
+
+func (c *SQLDeleteCompiler) asSQLForQuery(q *Query) (string, []any, error) {
+	qn := c.Backend.Operations().QuoteName
+	table := q.GetMeta().GetConcreteModel().DBTable
+	del := fmt.Sprintf("DELETE FROM %s", qn(table))
+	if q.Where == nil || len(q.Where.Children) == 0 {
+		return del, nil, nil
+	}
+	whereSQL, params, err := c.Compile(q.Where)
+	if err == dberr.ErrFullResultSet {
+		return del, nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if whereSQL == "" {
+		return del, nil, nil
+	}
+	return fmt.Sprintf("%s WHERE %s", del, whereSQL), params, nil
+}
+
+// ExecuteSQL executes the DELETE and returns the number of rows deleted.
+func (c *SQLDeleteCompiler) ExecuteSQL(ctx context.Context, exec backend.Executor) (int64, error) {
+	sqlStr, params, err := c.AsSQL()
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return 0, nil
+		}
+		return 0, err
+	}
+	res, err := exec.ExecContext(ctx, sqlStr, params...)
+	if err != nil {
+		return 0, c.Backend.TranslateError(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, nil
+	}
+	return n, nil
+}
+
+// --- SQLAggregateCompiler ---
+
+// SQLAggregateCompiler compiles and executes wrapped AggregateQuery statements.
+type SQLAggregateCompiler struct {
+	*SQLCompiler
+	AggQuery *AggregateQuery
+}
+
+// NewSQLAggregateCompiler constructs a SQLAggregateCompiler.
+func NewSQLAggregateCompiler(aq *AggregateQuery, b backend.Backend) *SQLAggregateCompiler {
+	return &SQLAggregateCompiler{
+		SQLCompiler: NewSQLCompiler(aq.Query, b),
+		AggQuery:    aq,
+	}
+}
+
+// AsSQL builds `SELECT <aggs> FROM (<inner_query>) subquery`.
+func (c *SQLAggregateCompiler) AsSQL() (string, []any, error) {
+	aq := c.AggQuery
+	qn := c.Backend.Operations().QuoteName
+
+	innerCompiler := NewSQLCompiler(aq.InnerQuery, c.Backend)
+	innerCompiler.ParamOffset = c.ParamCount
+	innerCompiler.ParamCount = c.ParamCount
+	innerSQL, innerParams, err := innerCompiler.AsSQL(true, true)
+	if err != nil {
+		return "", nil, err
+	}
+
+	// Build alias relabel map from inner query aliases -> "subquery".
+	relabelMap := make(map[string]string, len(aq.InnerQuery.AliasMap)+1)
+	for alias := range aq.InnerQuery.AliasMap {
+		relabelMap[alias] = "subquery"
+	}
+	if aq.GetMeta() != nil {
+		relabelMap[aq.GetMeta().GetConcreteModel().DBTable] = "subquery"
+	}
+
+	var aggSQLs []string
+	var params []any
+	for _, k := range aq.AnnotationOrder {
+		ann := aq.Annotations[k].RelabeledClone(relabelMap)
+		annSQL, annParams, err := c.Compile(ann)
+		if err != nil {
+			return "", nil, err
+		}
+		annSQL, annParams = ann.SelectFormat(c.SQLCompiler, annSQL, annParams)
+		aggSQLs = append(aggSQLs, fmt.Sprintf("%s AS %s", annSQL, qn(k)))
+		params = append(params, annParams...)
+	}
+	c.ColCount = len(aq.AnnotationOrder)
+
+	// Recompile inner query if outer aggregates consumed placeholders, so param order matches SQL order.
+	if len(params) > 0 && innerCompiler.ParamCount != c.ParamCount+len(innerParams) {
+		innerCompiler2 := NewSQLCompiler(aq.InnerQuery, c.Backend)
+		innerCompiler2.ParamOffset = c.ParamCount
+		innerCompiler2.ParamCount = c.ParamCount
+		innerSQL, innerParams, err = innerCompiler2.AsSQL(true, true)
+		if err != nil {
+			return "", nil, err
+		}
+		c.ParamCount = innerCompiler2.ParamCount
+	} else {
+		c.ParamCount = innerCompiler.ParamCount
+	}
+	params = append(params, innerParams...)
+
+	sqlStr := fmt.Sprintf("SELECT %s FROM (%s) subquery", strings.Join(aggSQLs, ", "), innerSQL)
+	return sqlStr, params, nil
+}
+
+// ExecuteSQL executes the aggregate query and returns a map of alias -> converted value.
+func (c *SQLAggregateCompiler) ExecuteSQL(ctx context.Context, exec backend.Executor) (map[string]any, error) {
+	sqlStr, params, err := c.AsSQL()
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			out := make(map[string]any, len(c.AggQuery.AnnotationOrder))
+			for _, k := range c.AggQuery.AnnotationOrder {
+				out[k] = nil
+			}
+			return out, nil
+		}
+		return nil, err
+	}
+	rows, err := exec.QueryContext(ctx, sqlStr, params...)
+	if err != nil {
+		return nil, c.Backend.TranslateError(err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]any, len(c.AggQuery.AnnotationOrder))
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, c.Backend.TranslateError(err)
+		}
+		return out, nil
+	}
+	vals := make([]any, len(c.AggQuery.AnnotationOrder))
+	ptrs := make([]any, len(c.AggQuery.AnnotationOrder))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return nil, c.Backend.TranslateError(err)
+	}
+	for i, k := range c.AggQuery.AnnotationOrder {
+		ann := c.AggQuery.Annotations[k]
+		v := vals[i]
+		if v != nil && ann != nil {
+			if outF, err := ann.GetOutputField(); err == nil && outF != nil {
+				if conv, err := outF.FromDBValue(v, ann, c.Backend); err == nil {
+					v = conv
+				}
+			}
+		}
+		out[k] = v
+	}
+	return out, nil
+}
