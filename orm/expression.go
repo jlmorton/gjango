@@ -660,12 +660,14 @@ func (e *ExpressionWrapper) Clone() Expression {
 // Func represents a SQL function call (Django's Func).
 type Func struct {
 	BaseExpression
-	Function    string
-	Template    string // default "%(function)s(%(expressions)s)"
-	ArgJoiner   string // default ", "
-	Expressions []Expression
-	Extra       map[string]string
-	CustomSQL   func(f *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+	Function         string
+	Template         string // default "%(function)s(%(expressions)s)"
+	ArgJoiner        string // default ", "
+	Expressions      []Expression
+	Extra            map[string]string
+	WindowCompatible bool
+	Err              error
+	CustomSQL        func(f *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
 }
 
 // NewFunc constructs a Func expression.
@@ -688,6 +690,11 @@ func NewFunc(function string, args ...any) *Func {
 
 func (f *Func) Asc(opts ...OrderOption) *OrderBy  { return NewOrderBy(f, false, opts...) }
 func (f *Func) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, opts...) }
+func (f *Func) Add(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "+", asExpression(rhs)) }
+func (f *Func) Sub(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "-", asExpression(rhs)) }
+func (f *Func) Mul(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "*", asExpression(rhs)) }
+func (f *Func) Div(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "/", asExpression(rhs)) }
+func (f *Func) Mod(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "%%", asExpression(rhs)) }
 
 func (f *Func) GetSourceExpressions() []Expression        { return f.Expressions }
 func (f *Func) SetSourceExpressions(exprs []Expression)   { f.Expressions = exprs }
@@ -707,6 +714,9 @@ func (f *Func) GetOutputField() (Field, error) {
 }
 
 func (f *Func) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if f.Err != nil {
+		return nil, f.Err
+	}
 	cp := *f
 	cp.Expressions = make([]Expression, len(f.Expressions))
 	for i, e := range f.Expressions {
@@ -720,6 +730,9 @@ func (f *Func) ResolveExpression(q *Query, allowJoins bool, reuse map[string]str
 }
 
 func (f *Func) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if f.Err != nil {
+		return "", nil, f.Err
+	}
 	if f.CustomSQL != nil {
 		return f.CustomSQL(f, compiler, b)
 	}
@@ -1371,6 +1384,25 @@ func (r *Ref) GetSourceExpressions() []Expression {
 		return nil
 	}
 	return []Expression{r.Source}
+}
+func (r *Ref) SetSourceExpressions(exprs []Expression) {
+	if len(exprs) > 0 {
+		r.Source = exprs[0]
+	}
+}
+func (r *Ref) ContainsAggregate() bool { return r.Source != nil && r.Source.ContainsAggregate() }
+func (r *Ref) ContainsOverClause() bool {
+	return r.Source != nil && r.Source.ContainsOverClause()
+}
+func (r *Ref) ContainsColumnReferences() bool {
+	return r.Source != nil && r.Source.ContainsColumnReferences()
+}
+func (r *Ref) IsSummary() bool { return r.Source != nil && r.Source.IsSummary() }
+func (r *Ref) GetGroupByCols() []*Col {
+	if r.Source == nil {
+		return nil
+	}
+	return r.Source.GetGroupByCols()
 }
 func (r *Ref) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	return r.Clone(), nil

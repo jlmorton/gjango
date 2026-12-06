@@ -354,6 +354,9 @@ type Features interface {
 	InterpretsEmptyStringsAsNulls() bool
 	SupportsTemporalSubtraction() bool
 	SupportsOverClause() bool
+	SupportsWindowQualify() bool
+	SupportsFrameExclusion() bool
+	OnlySupportsUnboundedWithPrecedingAndFollowing() bool
 	SupportsAggregateFilterClause() bool
 	SupportsBooleanExprInSelectClause() bool
 	SupportsComparingBooleanExpr() bool
@@ -435,8 +438,11 @@ type BaseFeatures struct {
 	HasSupportsDefaultKeywordInBulkInsert      bool
 	HasInterpretsEmptyStringsAsNulls           bool
 	HasSupportsTemporalSubtraction             bool
-	HasSupportsOverClause                      bool
-	HasSupportsAggregateFilterClause           bool
+	HasSupportsOverClause                                bool
+	HasSupportsWindowQualify                             bool
+	HasSupportsFrameExclusion                            bool
+	HasOnlySupportsUnboundedWithPrecedingAndFollowing    bool
+	HasSupportsAggregateFilterClause                     bool
 	HasSupportsBooleanExprInSelectClause       bool
 	HasSupportsComparingBooleanExpr            bool
 	HasSupportsLogicalXOR                      bool
@@ -557,8 +563,13 @@ func (f BaseFeatures) SupportsDefaultKeywordInInsert() bool        { return f.Ha
 func (f BaseFeatures) SupportsDefaultKeywordInBulkInsert() bool    { return f.HasSupportsDefaultKeywordInBulkInsert }
 func (f BaseFeatures) InterpretsEmptyStringsAsNulls() bool         { return f.HasInterpretsEmptyStringsAsNulls }
 func (f BaseFeatures) SupportsTemporalSubtraction() bool           { return f.HasSupportsTemporalSubtraction }
-func (f BaseFeatures) SupportsOverClause() bool                    { return f.HasSupportsOverClause }
-func (f BaseFeatures) SupportsAggregateFilterClause() bool         { return f.HasSupportsAggregateFilterClause }
+func (f BaseFeatures) SupportsOverClause() bool          { return f.HasSupportsOverClause }
+func (f BaseFeatures) SupportsWindowQualify() bool       { return f.HasSupportsWindowQualify }
+func (f BaseFeatures) SupportsFrameExclusion() bool      { return f.HasSupportsFrameExclusion }
+func (f BaseFeatures) OnlySupportsUnboundedWithPrecedingAndFollowing() bool {
+	return f.HasOnlySupportsUnboundedWithPrecedingAndFollowing
+}
+func (f BaseFeatures) SupportsAggregateFilterClause() bool { return f.HasSupportsAggregateFilterClause }
 func (f BaseFeatures) SupportsBooleanExprInSelectClause() bool     { return f.HasSupportsBooleanExprInSelectClause }
 func (f BaseFeatures) SupportsComparingBooleanExpr() bool          { return f.HasSupportsComparingBooleanExpr }
 func (f BaseFeatures) SupportsLogicalXOR() bool                    { return f.HasSupportsLogicalXOR }

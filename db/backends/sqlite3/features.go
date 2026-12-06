@@ -46,6 +46,7 @@ func NewFeatures() SQLiteFeatures {
 	f.HasSupportsNullsOrder = true
 	f.HasOrderByNullsFirst = true
 	f.HasSupportsOverClause = true
+	f.HasSupportsFrameExclusion = true
 	f.HasSupportsAggregateFilterClause = true
 	f.HasSupportsParenthesesInCompound = false
 	f.HasSupportsTupleLookups = false

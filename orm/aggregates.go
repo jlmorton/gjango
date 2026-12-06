@@ -34,7 +34,37 @@ func WithSample() AggregateOption {
 	return func(a *Aggregate) { a.Sample = true }
 }
 
-// Aggregate represents a SQL aggregate function (Count, Sum, Avg, Min, Max, StdDev, Variance).
+// WithOrderBy attaches an ORDER BY clause inside the aggregate call (e.g. STRING_AGG(x, ',' ORDER BY y DESC)).
+func WithOrderBy(exprs ...any) AggregateOption {
+	return func(a *Aggregate) {
+		for _, e := range exprs {
+			if e == nil {
+				continue
+			}
+			switch v := e.(type) {
+			case *OrderBy:
+				a.OrderBy = append(a.OrderBy, v)
+			case string:
+				if v == "" {
+					continue
+				}
+				if strings.HasPrefix(v, "-") {
+					a.OrderBy = append(a.OrderBy, NewOrderBy(F(v[1:]), true))
+				} else if strings.HasPrefix(v, "+") {
+					a.OrderBy = append(a.OrderBy, NewOrderBy(F(v[1:]), false))
+				} else {
+					a.OrderBy = append(a.OrderBy, NewOrderBy(F(v), false))
+				}
+			case Expression:
+				a.OrderBy = append(a.OrderBy, NewOrderBy(v, false))
+			default:
+				a.Err = dberr.NewFieldError("Aggregate order_by must be a field name string or Expression", nil)
+			}
+		}
+	}
+}
+
+// Aggregate represents a SQL aggregate function (Count, Sum, Avg, Min, Max, StdDev, Variance, StringAgg).
 type Aggregate struct {
 	Func
 	Distinct      bool
@@ -44,6 +74,7 @@ type Aggregate struct {
 	HasAggDefault bool
 	Sample        bool
 	AllowDistinct bool
+	OrderBy       []*OrderBy
 }
 
 func newAggregate(function string, expr any, outputField Field, allowDistinct bool, opts ...AggregateOption) *Aggregate {
@@ -73,19 +104,57 @@ func newAggregate(function string, expr any, outputField Field, allowDistinct bo
 	return agg
 }
 
-func (a *Aggregate) ContainsAggregate() bool { return true }
-func (a *Aggregate) IsSummary() bool         { return true }
-func (a *Aggregate) GetGroupByCols() []*Col  { return nil }
+func (a *Aggregate) ContainsAggregate() bool  { return true }
+func (a *Aggregate) IsSummary() bool          { return true }
+func (a *Aggregate) GetGroupByCols() []*Col   { return nil }
+func (a *Aggregate) ContainsOverClause() bool { return anySourceContainsOver(a.GetSourceExpressions()) }
+func (a *Aggregate) ContainsColumnReferences() bool {
+	return anySourceContainsCols(a.GetSourceExpressions())
+}
 
 func (a *Aggregate) GetSourceExpressions() []Expression {
 	out := append([]Expression(nil), a.Expressions...)
 	if a.FilterExpr != nil {
 		out = append(out, a.FilterExpr)
 	}
+	for _, ob := range a.OrderBy {
+		out = append(out, ob)
+	}
+	if a.HasAggDefault && a.Default != nil {
+		out = append(out, a.Default)
+	}
 	return out
 }
 
+func (a *Aggregate) SetSourceExpressions(exprs []Expression) {
+	idx := 0
+	for i := range a.Expressions {
+		if idx < len(exprs) {
+			a.Expressions[i] = exprs[idx]
+			idx++
+		}
+	}
+	if a.FilterExpr != nil && idx < len(exprs) {
+		a.FilterExpr = exprs[idx]
+		idx++
+	}
+	for i := range a.OrderBy {
+		if idx < len(exprs) {
+			if ob, ok := exprs[idx].(*OrderBy); ok {
+				a.OrderBy[i] = ob
+			}
+			idx++
+		}
+	}
+	if a.HasAggDefault && a.Default != nil && idx < len(exprs) {
+		a.Default = exprs[idx]
+	}
+}
+
 func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if a.Err != nil {
+		return nil, a.Err
+	}
 	cp := *a
 	cp.Expressions = make([]Expression, len(a.Expressions))
 	for i, e := range a.Expressions {
@@ -105,6 +174,16 @@ func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 		}
 		cp.FilterExpr = resFilter
 	}
+	if len(a.OrderBy) > 0 {
+		cp.OrderBy = make([]*OrderBy, len(a.OrderBy))
+		for i, ob := range a.OrderBy {
+			resOB, err := ob.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+			if err != nil {
+				return nil, err
+			}
+			cp.OrderBy[i] = resOB.(*OrderBy)
+		}
+	}
 	if a.HasAggDefault && a.Default != nil {
 		resDef, err := a.Default.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 		if err != nil {
@@ -116,6 +195,9 @@ func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 }
 
 func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if a.Err != nil {
+		return "", nil, a.Err
+	}
 	if len(a.Expressions) == 0 {
 		return "", nil, dberr.NewFieldError("aggregate has no source expression", nil)
 	}
@@ -127,15 +209,11 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		fs, fp, err := compiler.Compile(a.FilterExpr)
 		if err != nil {
 			if err == dberr.ErrEmptyResultSet {
-				// Empty filter: aggregate evaluates over 0 rows.
-				if a.Function == "COUNT" {
-					if a.HasAggDefault && a.Default != nil {
-						return compiler.Compile(a.Default)
-					}
-					return "0", nil, nil
-				}
 				if a.HasAggDefault && a.Default != nil {
 					return compiler.Compile(a.Default)
+				}
+				if a.Function == "COUNT" {
+					return "0", nil, nil
 				}
 				return "NULL", nil, nil
 			}
@@ -148,11 +226,6 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		}
 	}
 
-	innerSQL, params, err := compiler.Compile(innerExpr)
-	if err != nil {
-		return "", nil, err
-	}
-
 	distinctPrefix := ""
 	if a.Distinct {
 		if !a.AllowDistinct {
@@ -161,22 +234,133 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		distinctPrefix = "DISTINCT "
 	}
 
-	var aggSQL string
-	if filterSQL != "" {
-		if b != nil && b.Features().SupportsAggregateFilterClause() {
-			aggSQL = fmt.Sprintf("%s(%s%s) FILTER (WHERE %s)", a.Function, distinctPrefix, innerSQL, filterSQL)
-			params = append(params, filterParams...)
-		} else {
-			// Fallback using CASE WHEN ... THEN expr END
-			if _, isStar := innerExpr.(*Star); isStar {
-				innerSQL = "1"
-				params = nil
-			}
-			aggSQL = fmt.Sprintf("%s(%sCASE WHEN %s THEN %s ELSE NULL END)", a.Function, distinctPrefix, filterSQL, innerSQL)
-			params = append(filterParams, params...)
+	supportsFilter := b != nil && b.Features().SupportsAggregateFilterClause()
+
+	compileOrderBy := func() (string, []any, error) {
+		if len(a.OrderBy) == 0 {
+			return "", nil, nil
 		}
+		obSQLs := make([]string, 0, len(a.OrderBy))
+		var obParams []any
+		for _, ob := range a.OrderBy {
+			s, p, err := compiler.Compile(ob)
+			if err != nil {
+				return "", nil, err
+			}
+			obSQLs = append(obSQLs, s)
+			obParams = append(obParams, p...)
+		}
+		return " ORDER BY " + strings.Join(obSQLs, ", "), obParams, nil
+	}
+
+	var aggSQL string
+	var params []any
+
+	if a.Function == "STRING_AGG" && len(a.Expressions) >= 2 {
+		delimExpr := a.Expressions[1]
+		isMySQL := b != nil && b.Vendor() == "mysql"
+		if filterSQL != "" && !supportsFilter {
+			innerSQL, innerParams, err := compiler.Compile(innerExpr)
+			if err != nil {
+				return "", nil, err
+			}
+			wrappedInner := fmt.Sprintf("CASE WHEN %s THEN %s ELSE NULL END", filterSQL, innerSQL)
+			params = append(params, filterParams...)
+			params = append(params, innerParams...)
+			if isMySQL {
+				obSQL, obParams, err := compileOrderBy()
+				if err != nil {
+					return "", nil, err
+				}
+				params = append(params, obParams...)
+				delimSQL, delimParams, err := compiler.Compile(delimExpr)
+				if err != nil {
+					return "", nil, err
+				}
+				params = append(params, delimParams...)
+				aggSQL = fmt.Sprintf("GROUP_CONCAT(%s%s%s SEPARATOR %s)", distinctPrefix, wrappedInner, obSQL, delimSQL)
+			} else {
+				delimSQL, delimParams, err := compiler.Compile(delimExpr)
+				if err != nil {
+					return "", nil, err
+				}
+				params = append(params, delimParams...)
+				obSQL, obParams, err := compileOrderBy()
+				if err != nil {
+					return "", nil, err
+				}
+				params = append(params, obParams...)
+				aggSQL = fmt.Sprintf("STRING_AGG(%s%s, %s%s)", distinctPrefix, wrappedInner, delimSQL, obSQL)
+			}
+		} else {
+			innerSQL, innerParams, err := compiler.Compile(innerExpr)
+			if err != nil {
+				return "", nil, err
+			}
+			params = append(params, innerParams...)
+			if isMySQL {
+				obSQL, obParams, err := compileOrderBy()
+				if err != nil {
+					return "", nil, err
+				}
+				params = append(params, obParams...)
+				delimSQL, delimParams, err := compiler.Compile(delimExpr)
+				if err != nil {
+					return "", nil, err
+				}
+				params = append(params, delimParams...)
+				aggSQL = fmt.Sprintf("GROUP_CONCAT(%s%s%s SEPARATOR %s)", distinctPrefix, innerSQL, obSQL, delimSQL)
+			} else {
+				delimSQL, delimParams, err := compiler.Compile(delimExpr)
+				if err != nil {
+					return "", nil, err
+				}
+				params = append(params, delimParams...)
+				obSQL, obParams, err := compileOrderBy()
+				if err != nil {
+					return "", nil, err
+				}
+				params = append(params, obParams...)
+				aggSQL = fmt.Sprintf("STRING_AGG(%s%s, %s%s)", distinctPrefix, innerSQL, delimSQL, obSQL)
+			}
+			if filterSQL != "" {
+				aggSQL = fmt.Sprintf("%s FILTER (WHERE %s)", aggSQL, filterSQL)
+				params = append(params, filterParams...)
+			}
+		}
+	} else if filterSQL != "" && !supportsFilter {
+		innerSQL, innerParams, err := compiler.Compile(innerExpr)
+		if err != nil {
+			return "", nil, err
+		}
+		if _, isStar := innerExpr.(*Star); isStar {
+			innerSQL = "1"
+			innerParams = nil
+		}
+		params = append(params, filterParams...)
+		params = append(params, innerParams...)
+		obSQL, obParams, err := compileOrderBy()
+		if err != nil {
+			return "", nil, err
+		}
+		params = append(params, obParams...)
+		aggSQL = fmt.Sprintf("%s(%sCASE WHEN %s THEN %s ELSE NULL END%s)", a.Function, distinctPrefix, filterSQL, innerSQL, obSQL)
 	} else {
-		aggSQL = fmt.Sprintf("%s(%s%s)", a.Function, distinctPrefix, innerSQL)
+		innerSQL, innerParams, err := compiler.Compile(innerExpr)
+		if err != nil {
+			return "", nil, err
+		}
+		params = append(params, innerParams...)
+		obSQL, obParams, err := compileOrderBy()
+		if err != nil {
+			return "", nil, err
+		}
+		params = append(params, obParams...)
+		aggSQL = fmt.Sprintf("%s(%s%s%s)", a.Function, distinctPrefix, innerSQL, obSQL)
+		if filterSQL != "" {
+			aggSQL = fmt.Sprintf("%s FILTER (WHERE %s)", aggSQL, filterSQL)
+			params = append(params, filterParams...)
+		}
 	}
 
 	if a.HasAggDefault && a.Default != nil {
@@ -206,6 +390,12 @@ func (a *Aggregate) RelabeledClone(changeMap map[string]string) Expression {
 	if a.FilterExpr != nil {
 		cp.FilterExpr = a.FilterExpr.RelabeledClone(changeMap)
 	}
+	if len(a.OrderBy) > 0 {
+		cp.OrderBy = make([]*OrderBy, len(a.OrderBy))
+		for i, ob := range a.OrderBy {
+			cp.OrderBy[i] = ob.RelabeledClone(changeMap).(*OrderBy)
+		}
+	}
 	if a.Default != nil {
 		cp.Default = a.Default.RelabeledClone(changeMap)
 	}
@@ -224,20 +414,39 @@ func (a *Aggregate) Clone() Expression {
 	if a.FilterExpr != nil {
 		cp.FilterExpr = a.FilterExpr.Clone()
 	}
+	if len(a.OrderBy) > 0 {
+		cp.OrderBy = make([]*OrderBy, len(a.OrderBy))
+		for i, ob := range a.OrderBy {
+			cp.OrderBy[i] = ob.Clone().(*OrderBy)
+		}
+	}
 	if a.Default != nil {
 		cp.Default = a.Default.Clone()
 	}
 	return &cp
 }
 
-// Count returns a COUNT(expr) aggregate (supports Count("*") and WithDistinct()).
+func (a *Aggregate) Asc(opts ...OrderOption) *OrderBy  { return NewOrderBy(a, false, opts...) }
+func (a *Aggregate) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(a, true, opts...) }
+func (a *Aggregate) Add(rhs any) *CombinedExpression {
+	return NewCombinedExpression(a, "+", asExpression(rhs))
+}
+func (a *Aggregate) Sub(rhs any) *CombinedExpression {
+	return NewCombinedExpression(a, "-", asExpression(rhs))
+}
+func (a *Aggregate) Mul(rhs any) *CombinedExpression {
+	return NewCombinedExpression(a, "*", asExpression(rhs))
+}
+func (a *Aggregate) Div(rhs any) *CombinedExpression {
+	return NewCombinedExpression(a, "/", asExpression(rhs))
+}
+func (a *Aggregate) Mod(rhs any) *CombinedExpression {
+	return NewCombinedExpression(a, "%%", asExpression(rhs))
+}
+
+// Count returns a COUNT(expr) aggregate (supports Count("*"), WithDistinct(), WithFilter(), WithAggDefault()).
 func Count(expr any, opts ...AggregateOption) *Aggregate {
-	agg := newAggregate("COUNT", expr, NewIntegerField(""), true, opts...)
-	if !agg.HasAggDefault {
-		// Note: COUNT naturally returns 0 when 0 rows match unless grouped empty, matching SQL.
-		_ = strings.ToLower
-	}
-	return agg
+	return newAggregate("COUNT", expr, NewIntegerField(""), true, opts...)
 }
 
 // Sum returns a SUM(expr) aggregate.
@@ -275,5 +484,13 @@ func Variance(expr any, opts ...AggregateOption) *Aggregate {
 	if agg.Sample {
 		agg.Function = "VAR_SAMP"
 	}
+	return agg
+}
+
+// StringAgg returns a STRING_AGG(expr, delimiter [ORDER BY ...]) aggregate
+// (GROUP_CONCAT(... SEPARATOR ...) on MySQL).
+func StringAgg(expr any, delimiter string, opts ...AggregateOption) *Aggregate {
+	agg := newAggregate("STRING_AGG", expr, NewTextField(""), true, opts...)
+	agg.Expressions = append(agg.Expressions, NewValue(delimiter))
 	return agg
 }

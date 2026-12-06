@@ -54,6 +54,8 @@ func NewFeatures() PostgresFeatures {
 	f.HasGreatestLeastIgnoresNulls = true
 	f.HasCanDistinctOnFields = true
 	f.HasSupportsOverClause = true
+	f.HasSupportsFrameExclusion = true
+	f.HasOnlySupportsUnboundedWithPrecedingAndFollowing = true
 	f.HasSupportsAggregateFilterClause = true
 	f.HasSupportsSlicingOrderingInCompound = true
 
