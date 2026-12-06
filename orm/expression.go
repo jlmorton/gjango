@@ -540,21 +540,29 @@ func (c *CombinedExpression) Div(rhs any) *CombinedExpression {
 
 // --- ExpressionWrapper ---
 
-// ExpressionWrapper wraps an inner Expression with an explicit OutputField.
+// ExpressionWrapper wraps an inner Expression or QItem with an explicit OutputField.
 type ExpressionWrapper struct {
 	BaseExpression
 	Expr Expression
+	Item QItem
 }
 
 // NewExpressionWrapper constructs an ExpressionWrapper.
-func NewExpressionWrapper(expr Expression, outputField Field) *ExpressionWrapper {
+func NewExpressionWrapper(expr QItem, outputField Field) *ExpressionWrapper {
+	ex, _ := expr.(Expression)
 	return &ExpressionWrapper{
 		BaseExpression: BaseExpression{OutputField: outputField},
-		Expr:           expr,
+		Expr:           ex,
+		Item:           expr,
 	}
 }
 
-func (e *ExpressionWrapper) GetSourceExpressions() []Expression { return []Expression{e.Expr} }
+func (e *ExpressionWrapper) GetSourceExpressions() []Expression {
+	if e.Expr == nil {
+		return nil
+	}
+	return []Expression{e.Expr}
+}
 func (e *ExpressionWrapper) SetSourceExpressions(exprs []Expression) {
 	if len(exprs) > 0 {
 		e.Expr = exprs[0]
@@ -571,28 +579,51 @@ func (e *ExpressionWrapper) GetGroupByCols() []*Col {
 	return e.Expr.GetGroupByCols()
 }
 func (e *ExpressionWrapper) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
-	inner, err := e.Expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	var inner Expression
+	var err error
+	if e.Expr != nil {
+		inner, err = e.Expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	} else if qn, ok := e.Item.(*QNode); ok {
+		inner, err = qn.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	} else if e.Item != nil {
+		inner, err = Q(e.Item).ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &ExpressionWrapper{
 		BaseExpression: BaseExpression{OutputField: e.OutputField},
 		Expr:           inner,
+		Item:           e.Item,
 	}, nil
 }
 func (e *ExpressionWrapper) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	return compiler.Compile(e.Expr)
 }
 func (e *ExpressionWrapper) RelabeledClone(changeMap map[string]string) Expression {
+	var expr Expression
+	if e.Expr != nil {
+		expr = e.Expr.RelabeledClone(changeMap)
+	}
 	return &ExpressionWrapper{
 		BaseExpression: BaseExpression{OutputField: e.OutputField},
-		Expr:           e.Expr.RelabeledClone(changeMap),
+		Expr:           expr,
+		Item:           e.Item,
 	}
 }
 func (e *ExpressionWrapper) Clone() Expression {
+	var expr Expression
+	if e.Expr != nil {
+		expr = e.Expr.Clone()
+	}
+	var item QItem = e.Item
+	if qn, ok := e.Item.(*QNode); ok && qn != nil {
+		item = qn.Clone()
+	}
 	return &ExpressionWrapper{
 		BaseExpression: BaseExpression{OutputField: e.OutputField},
-		Expr:           e.Expr.Clone(),
+		Expr:           expr,
+		Item:           item,
 	}
 }
 

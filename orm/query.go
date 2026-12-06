@@ -671,15 +671,15 @@ func (q *Query) SolveLookupType(arg string, summarize bool) (lookups []string, p
 
 	if ann, ok := q.Annotations[split[0]]; ok {
 		reffedExpr = ann
+		if len(split) == 1 {
+			return []string{"exact"}, nil, reffedExpr, nil
+		}
 		for _, trName := range split[1 : len(split)-1] {
 			tr, ok := transformRegistryLookup(trName)
 			if !ok {
 				return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q on annotation %q", trName, split[0]), nil)
 			}
 			reffedExpr = tr(reffedExpr)
-		}
-		if len(split) == 1 {
-			return []string{"exact"}, nil, reffedExpr, nil
 		}
 		last := split[len(split)-1]
 		if _, ok := lookupRegistryLookup(last); ok {
@@ -1455,6 +1455,12 @@ func (q *Query) buildFilterPredicate(
 	val := pred.Value
 	if expr, ok := val.(Expression); ok {
 		resolvedVal, err := expr.ResolveExpression(q, allowJoins, canReuse, summarize, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		val = resolvedVal
+	} else if qn, ok := val.(*QNode); ok {
+		resolvedVal, err := qn.ResolveExpression(q, allowJoins, canReuse, summarize, false)
 		if err != nil {
 			return nil, nil, err
 		}

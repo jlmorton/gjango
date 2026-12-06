@@ -3,6 +3,7 @@ package orm
 import (
 	"fmt"
 	"hash/fnv"
+	"math"
 	"reflect"
 	"strings"
 
@@ -428,6 +429,22 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 			if m, ok := val.(Model); ok {
 				val = m.PK()
 			}
+			if isIntegerInternalType(outField.InternalType()) {
+				switch f := val.(type) {
+				case float64:
+					if l.Name == "lt" || l.Name == "gte" {
+						val = int64(math.Ceil(f))
+					} else if l.Name == "gt" || l.Name == "lte" {
+						val = int64(math.Floor(f))
+					}
+				case float32:
+					if l.Name == "lt" || l.Name == "gte" {
+						val = int64(math.Ceil(float64(f)))
+					} else if l.Name == "gt" || l.Name == "lte" {
+						val = int64(math.Floor(float64(f)))
+					}
+				}
+			}
 			return outField.GetDBPrepValue(val, b, false)
 		}
 	}
@@ -435,6 +452,16 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 		return m.PK(), nil
 	}
 	return val, nil
+}
+
+func isIntegerInternalType(t string) bool {
+	switch t {
+	case "IntegerField", "BigIntegerField", "SmallIntegerField",
+		"PositiveIntegerField", "PositiveSmallIntegerField",
+		"AutoField", "BigAutoField", "SmallAutoField":
+		return true
+	}
+	return false
 }
 
 func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
