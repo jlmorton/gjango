@@ -207,19 +207,34 @@ def _extract_default(value: Any) -> dict[str, Any]:
 
 def _infer_go_type_hint(field: Field) -> str:
     internal_type = field.get_internal_type()
-    if internal_type == "ArrayField" and hasattr(field, "base_field"):
+    is_array = internal_type == "ArrayField" or any(
+        cls.__name__ == "ArrayField" for cls in field.__class__.__mro__
+    )
+    if is_array and hasattr(field, "base_field"):
         base_hint = _infer_go_type_hint(field.base_field)
         return f"[]{base_hint}" if base_hint else "[]any"
     if internal_type == "GeneratedField" and getattr(field, "output_field", None) is not None:
         return _infer_go_type_hint(field.output_field)
-    if internal_type in ("ForeignKey", "OneToOneField"):
+    if (
+        internal_type in ("ForeignKey", "OneToOneField")
+        or (
+            getattr(field, "is_relation", False)
+            and (getattr(field, "many_to_one", False) or getattr(field, "one_to_one", False))
+        )
+    ):
         try:
             target = field.target_field
             if target is not None and target is not field:
                 return _infer_go_type_hint(target)
         except Exception:
             pass
-    return _INTERNAL_TYPE_GO_HINTS.get(internal_type, "")
+    hint = _INTERNAL_TYPE_GO_HINTS.get(internal_type, "")
+    if hint:
+        return hint
+    for cls in field.__class__.__mro__:
+        if cls.__name__ in _INTERNAL_TYPE_GO_HINTS:
+            return _INTERNAL_TYPE_GO_HINTS[cls.__name__]
+    return ""
 
 
 def _format_on_delete(on_delete: Any) -> str:
@@ -286,6 +301,8 @@ def _extract_relation(field: Field) -> dict[str, Any]:
         kind = "o2o"
     elif field.many_to_many:
         kind = "m2m"
+    elif getattr(field, "one_to_many", False) and not getattr(field, "concrete", True):
+        kind = "generic_relation"
     else:
         kind = "fk"
 
@@ -412,6 +429,10 @@ def _extract_field(field: Field, ctx: _CompilerContext) -> dict[str, Any]:
     generated_sql = ctx.generated_sql(field) if generated else ""
     generated_persist = bool(getattr(field, "db_persist", False)) if generated else False
 
+    is_virtual = not bool(getattr(field, "concrete", True)) and not bool(
+        getattr(field, "many_to_many", False)
+    )
+
     out: dict[str, Any] = {
         "name": name,
         "attname": attname,
@@ -428,6 +449,8 @@ def _extract_field(field: Field, ctx: _CompilerContext) -> dict[str, Any]:
         "editable": bool(field.editable),
         "has_default": has_default,
     }
+    if is_virtual:
+        out["virtual"] = True
 
     if max_length is not None:
         out["max_length"] = max_length

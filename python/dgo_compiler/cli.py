@@ -74,8 +74,47 @@ def _setup_django_test_apps(
     django.setup()
 
 
+def _load_dotenv_file(path_str: str) -> None:
+    path = Path(path_str).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"dotenv file not found: {path}")
+    try:
+        from dotenv import load_dotenv  # type: ignore
+
+        load_dotenv(str(path), override=False)
+        return
+    except ImportError:
+        pass
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, val)
+
+
+def _invoke_init_callable(spec: str) -> None:
+    import importlib
+
+    if ":" in spec:
+        mod_path, fn_name = spec.split(":", 1)
+    elif "." in spec:
+        mod_path, fn_name = spec.rsplit(".", 1)
+    else:
+        raise ValueError(f"Invalid --init-callable {spec!r}; expected module:func or module.func")
+    mod = importlib.import_module(mod_path)
+    fn = getattr(mod, fn_name)
+    fn()
+
+
 def _setup_project_settings(
-    settings_module: str, pythonpaths: list[str]
+    settings_module: str,
+    pythonpaths: list[str],
+    dotenv_files: list[str] | None = None,
+    init_callables: list[str] | None = None,
 ) -> None:
     for raw_path in reversed(pythonpaths):
         for part in raw_path.split(os.pathsep):
@@ -84,6 +123,10 @@ def _setup_project_settings(
                 if resolved not in sys.path:
                     sys.path.insert(0, resolved)
     os.environ["DJANGO_SETTINGS_MODULE"] = settings_module
+    for env_file in dotenv_files or []:
+        _load_dotenv_file(env_file)
+    for spec in init_callables or []:
+        _invoke_init_callable(spec)
     django.setup()
 
 
@@ -124,6 +167,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory to prepend to sys.path (may be repeated; used with --settings).",
     )
     parser.add_argument(
+        "--dotenv",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Load environment variables from FILE before django.setup() (may be repeated).",
+    )
+    parser.add_argument(
+        "--init-callable",
+        action="append",
+        default=[],
+        metavar="MODULE:FUNC",
+        help="Invoke a zero-argument setup callable before django.setup() (e.g. shared.env:init_env).",
+    )
+    parser.add_argument(
         "--apps",
         action="append",
         metavar="APP[,APP...]",
@@ -161,7 +218,12 @@ def main(argv: list[str] | None = None) -> int:
         tests_dir = _resolve_django_tests_dir(args.django_tests_dir)
         _setup_django_test_apps(target_apps, tests_dir, extra_apps)
     else:
-        _setup_project_settings(args.settings, args.pythonpath)
+        _setup_project_settings(
+            args.settings,
+            args.pythonpath,
+            dotenv_files=args.dotenv,
+            init_callables=args.init_callable,
+        )
         target_apps = _parse_csv_list(args.apps)
 
     schema = extract_schema(

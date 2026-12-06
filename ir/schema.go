@@ -68,6 +68,7 @@ type FieldIR struct {
 	Unique              bool        `json:"unique"`
 	DBIndex             bool        `json:"db_index"`
 	Editable            bool        `json:"editable"`
+	Virtual             bool        `json:"virtual,omitempty"`
 	MaxLength           *int        `json:"max_length,omitempty"`
 	MaxDigits           *int        `json:"max_digits,omitempty"`
 	DecimalPlaces       *int        `json:"decimal_places,omitempty"`
