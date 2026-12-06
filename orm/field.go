@@ -357,6 +357,11 @@ func (f *BaseField) defaultTransform(name string) (TransformConstructor, bool) {
 	return transformRegistryLookup(name)
 }
 
+// UnwrapValue extracts the underlying Go value from types.Null[T], pointers, or driver.Valuer.
+func UnwrapValue(val any) (any, bool, error) {
+	return unwrapValue(val)
+}
+
 // unwrapValue extracts the underlying Go value from types.Null[T], pointers, or driver.Valuer.
 func unwrapValue(val any) (any, bool, error) {
 	if val == nil {

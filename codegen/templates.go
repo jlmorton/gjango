@@ -188,6 +188,13 @@ func (m *{{ .StructName }}) SetFieldValue(attname string, val any) error {
 				if relErr != nil {
 					return relErr
 				}
+				if unwrapped, isNil, uerr := orm.UnwrapValue(relVal); uerr == nil {
+					if isNil {
+						relVal = nil
+					} else {
+						relVal = unwrapped
+					}
+				}
 				val = relVal
 				{{- else }}
 				val = mod.PK()
