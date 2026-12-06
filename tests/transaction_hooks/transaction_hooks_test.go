@@ -358,12 +358,16 @@ func TestTransactionHooks(t *testing.T) {
 		if f := db.Features(); f == nil || !f.TestDBAllowsMultipleConnections() {
 			t.Skip("skipping: backend does not support test_db_allows_multiple_connections")
 		}
+		t.Cleanup(func() {
+			_ = db.Reconnect()
+		})
 		ormtest.AssertNoError(t, conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
 			if err := do(txCtx, 1); err != nil {
 				return err
 			}
 			return db.Close()
 		}))
+		ormtest.AssertNoError(t, db.Reconnect())
 		ormtest.AssertNoError(t, conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
 			return do(txCtx, 2)
 		}))
