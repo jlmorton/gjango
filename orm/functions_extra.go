@@ -586,7 +586,13 @@ func Round(expr any, precision ...any) *Func {
 		if err != nil {
 			return "", nil, err
 		}
-		return fmt.Sprintf("ROUND(%s)", strings.Join(argSQLs, ", ")), params, nil
+		sqlStr := fmt.Sprintf("ROUND(%s)", strings.Join(argSQLs, ", "))
+		if b != nil && b.Vendor() == "postgresql" && len(fn.Expressions) > 0 && fn.Expressions[0] != nil {
+			if of, ferr := fn.Expressions[0].GetOutputField(); ferr == nil && of != nil && isIntegerInternalType(of.InternalType()) {
+				sqlStr = fmt.Sprintf("(%s)::%s", sqlStr, of.DBType(b))
+			}
+		}
+		return sqlStr, params, nil
 	}
 	return f
 }
