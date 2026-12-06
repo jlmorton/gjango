@@ -1044,7 +1044,9 @@ type Transform struct {
 	TZName             string
 	Template           string
 	IsJSONKeyTransform bool
+	Bilateral          bool
 	CustomSQL          func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+	ResolveOutputField func(t *Transform) (Field, error)
 }
 
 // NewJSONKeyTransform constructs a JSON key/index extraction transform on lhs.
@@ -1077,6 +1079,15 @@ func NewTransform(lookupName string, lhs Expression) *Transform {
 	}
 }
 
+func (t *Transform) GetOutputField() (Field, error) {
+	if t.OutputField != nil {
+		return t.OutputField, nil
+	}
+	if t.ResolveOutputField != nil {
+		return t.ResolveOutputField(t)
+	}
+	return nil, nil
+}
 func (t *Transform) GetSourceExpressions() []Expression { return []Expression{t.Lhs} }
 func (t *Transform) SetSourceExpressions(exprs []Expression) {
 	if len(exprs) > 0 {

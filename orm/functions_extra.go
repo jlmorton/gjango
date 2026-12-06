@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,7 +18,7 @@ func compileFuncArgs(fn *Func, compiler *SQLCompiler) ([]string, []any, error) {
 	argSQLs := make([]string, 0, len(fn.Expressions))
 	var params []any
 	for _, e := range fn.Expressions {
-		s, p, err := compiler.Compile(e)
+		s, p, err := compileFuncArg(compiler, e)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -182,15 +183,33 @@ func JSONArray(exprs ...any) *Func {
 		if b != nil && !b.Features().SupportsJSONField() {
 			return "", nil, dberr.NewNotSupportedError("JSONFields are not supported on this database backend.", nil)
 		}
+		if b != nil && b.Vendor() == "postgresql" {
+			var argSQLs []string
+			var params []any
+			for _, e := range fn.Expressions {
+				isCast := false
+				if subFn, ok := e.(*Func); ok && subFn.Function == "CAST" {
+					isCast = true
+				}
+				if !isCast && e != nil {
+					if of, ferr := e.GetOutputField(); ferr == nil && of != nil {
+						e = Cast(e, of)
+					}
+				}
+				s, p, err := compileFuncArg(compiler, e)
+				if err != nil {
+					return "", nil, err
+				}
+				argSQLs = append(argSQLs, s)
+				params = append(params, p...)
+			}
+			return fmt.Sprintf("JSONB_BUILD_ARRAY(%s)", strings.Join(argSQLs, ", ")), params, nil
+		}
 		argSQLs, params, err := compileFuncArgs(fn, compiler)
 		if err != nil {
 			return "", nil, err
 		}
-		name := "JSON_ARRAY"
-		if b != nil && b.Vendor() == "postgresql" {
-			name = "JSONB_BUILD_ARRAY"
-		}
-		return fmt.Sprintf("%s(%s)", name, strings.Join(argSQLs, ", ")), params, nil
+		return fmt.Sprintf("JSON_ARRAY(%s)", strings.Join(argSQLs, ", ")), params, nil
 	}
 	return f
 }
@@ -421,9 +440,66 @@ func SHA512(expr any) *Func { return newHashFunc("SHA512", expr) }
 
 // --- Math Functions ---
 
+func resolveNumericMathOutputField(fn *Func) (Field, error) {
+	var sourceFields []Field
+	for _, e := range fn.Expressions {
+		if e == nil {
+			continue
+		}
+		if f, err := e.GetOutputField(); err == nil && f != nil {
+			sourceFields = append(sourceFields, f)
+		}
+	}
+	for _, f := range sourceFields {
+		if f.InternalType() == "DecimalField" {
+			return NewDecimalField("", 1000, 15), nil
+		}
+	}
+	for _, f := range sourceFields {
+		if isIntegerInternalType(f.InternalType()) {
+			return NewFloatField(""), nil
+		}
+	}
+	if len(sourceFields) > 0 {
+		return sourceFields[0], nil
+	}
+	return NewFloatField(""), nil
+}
+
 func newFloatMathFunc(name string, exprs ...any) *Func {
 	f := NewFunc(name, exprs...)
-	f.OutputField = NewFloatField("")
+	f.ResolveOutputField = resolveNumericMathOutputField
+	return f
+}
+
+func compileFixDecimalArgs(fn *Func, compiler *SQLCompiler, b backend.Backend) ([]string, []any, error) {
+	argSQLs := make([]string, 0, len(fn.Expressions))
+	var params []any
+	for _, e := range fn.Expressions {
+		s, p, err := compileFuncArg(compiler, e)
+		if err != nil {
+			return nil, nil, err
+		}
+		if b != nil && b.Vendor() == "postgresql" && e != nil {
+			if of, ferr := e.GetOutputField(); ferr == nil && of != nil && of.InternalType() == "FloatField" {
+				s = fmt.Sprintf("(%s)::numeric", s)
+			}
+		}
+		argSQLs = append(argSQLs, s)
+		params = append(params, p...)
+	}
+	return argSQLs, params, nil
+}
+
+func newFixDecimalNumericMathFunc(name string, exprs ...any) *Func {
+	f := newFloatMathFunc(name, exprs...)
+	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+		argSQLs, params, err := compileFixDecimalArgs(fn, compiler, b)
+		if err != nil {
+			return "", nil, err
+		}
+		return fmt.Sprintf("%s(%s)", fn.Function, strings.Join(argSQLs, ", ")), params, nil
+	}
 	return f
 }
 
@@ -461,7 +537,7 @@ func Floor(expr any) *Func { return NewFunc("FLOOR", expr) }
 func Ln(expr any) *Func { return newFloatMathFunc("LN", expr) }
 
 // Log returns LOG(base, x).
-func Log(base, x any) *Func { return newFloatMathFunc("LOG", base, x) }
+func Log(base, x any) *Func { return newFixDecimalNumericMathFunc("LOG", base, x) }
 
 // Pi returns PI().
 func Pi() *Func { return newFloatMathFunc("PI") }
@@ -506,7 +582,7 @@ func Round(expr any, precision ...any) *Func {
 				}
 			}
 		}
-		argSQLs, params, err := compileFuncArgs(fn, compiler)
+		argSQLs, params, err := compileFixDecimalArgs(fn, compiler, b)
 		if err != nil {
 			return "", nil, err
 		}
@@ -755,11 +831,30 @@ func TruncDate(expr any, tz ...*time.Location) *Func {
 		Expressions:    []Expression{argToExpr(expr)},
 	}
 	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-		lhsSQL, lhsParams, err := compiler.Compile(fn.Expressions[0])
+		lhs := fn.Expressions[0]
+		lhsSQL, lhsParams, err := compiler.Compile(lhs)
 		if err != nil {
 			return "", nil, err
 		}
-		tzName := extractTZName([]*time.Location{explicitTZ}, compiler)
+		var inType string
+		if lhs != nil {
+			if inf, ferr := lhs.GetOutputField(); ferr == nil && inf != nil {
+				inType = inf.InternalType()
+			}
+		}
+		if inType == "TimeField" {
+			return "", nil, dberr.NewFieldError("Cannot truncate TimeField to DateField.", nil)
+		}
+		if inType != "" && inType != "DateField" && inType != "DateTimeField" {
+			return "", nil, dberr.NewFieldError(fmt.Sprintf("%s isn't a DateField, TimeField, or DateTimeField.", inType), nil)
+		}
+		if inType == "DateField" && explicitTZ != nil {
+			return "", nil, dberr.NewFieldError("tzinfo can only be used with DateTimeField.", nil)
+		}
+		tzName := ""
+		if inType == "DateTimeField" || inType == "" {
+			tzName = extractTZName([]*time.Location{explicitTZ}, compiler)
+		}
 		sqlStr, params, err := b.Operations().DatetimeCastDateSQL(lhsSQL, lhsParams, tzName)
 		if err != nil {
 			return "", nil, err
@@ -782,11 +877,30 @@ func TruncTime(expr any, tz ...*time.Location) *Func {
 		Expressions:    []Expression{argToExpr(expr)},
 	}
 	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-		lhsSQL, lhsParams, err := compiler.Compile(fn.Expressions[0])
+		lhs := fn.Expressions[0]
+		lhsSQL, lhsParams, err := compiler.Compile(lhs)
 		if err != nil {
 			return "", nil, err
 		}
-		tzName := extractTZName([]*time.Location{explicitTZ}, compiler)
+		var inType string
+		if lhs != nil {
+			if inf, ferr := lhs.GetOutputField(); ferr == nil && inf != nil {
+				inType = inf.InternalType()
+			}
+		}
+		if inType == "DateField" {
+			return "", nil, dberr.NewFieldError("Cannot truncate DateField to TimeField.", nil)
+		}
+		if inType != "" && inType != "TimeField" && inType != "DateTimeField" {
+			return "", nil, dberr.NewFieldError(fmt.Sprintf("%s isn't a DateField, TimeField, or DateTimeField.", inType), nil)
+		}
+		if inType == "TimeField" && explicitTZ != nil {
+			return "", nil, dberr.NewFieldError("tzinfo can only be used with DateTimeField.", nil)
+		}
+		tzName := ""
+		if inType == "DateTimeField" || inType == "" {
+			tzName = extractTZName([]*time.Location{explicitTZ}, compiler)
+		}
 		sqlStr, params, err := b.Operations().DatetimeCastTimeSQL(lhsSQL, lhsParams, tzName)
 		if err != nil {
 			return "", nil, err
@@ -859,6 +973,9 @@ func newJSONKeyTransform(key string, expr any, asText bool) *Transform {
 				return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, keys), nil
 			}
 			ph := compiler.NextPlaceholder()
+			if num, err := strconv.Atoi(keys[0]); err == nil {
+				return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, num), nil
+			}
 			return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, keys[0]), nil
 		}
 		if b != nil && b.Vendor() == "mysql" && asText {
@@ -878,9 +995,30 @@ func compileJSONPath(keys []string) string {
 	var sb strings.Builder
 	sb.WriteByte('$')
 	for _, k := range keys {
-		sb.WriteString(`."`)
-		sb.WriteString(strings.ReplaceAll(k, `"`, `\"`))
-		sb.WriteByte('"')
+		if num, err := strconv.Atoi(k); err == nil {
+			sb.WriteByte('[')
+			sb.WriteString(strconv.Itoa(num))
+			sb.WriteByte(']')
+		} else {
+			sb.WriteString(`."`)
+			sb.WriteString(strings.ReplaceAll(k, `"`, `\"`))
+			sb.WriteByte('"')
+		}
 	}
 	return sb.String()
+}
+
+// NewFuncTransform wraps a unary *Func constructor into a *Transform for use with RegisterTransform.
+func NewFuncTransform(lookupName string, lhs Expression, bilateral bool, ctor func(any) *Func) *Transform {
+	return &Transform{
+		LookupName: lookupName,
+		Lhs:        lhs,
+		Bilateral:  bilateral,
+		ResolveOutputField: func(t *Transform) (Field, error) {
+			return ctor(t.Lhs).GetOutputField()
+		},
+		CustomSQL: func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+			return ctor(t.Lhs).AsSQL(compiler, b)
+		},
+	}
 }

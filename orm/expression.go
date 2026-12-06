@@ -814,9 +814,10 @@ type Func struct {
 	Expressions      []Expression
 	Extra            map[string]string
 	WindowCompatible bool
-	ForceAggregate   bool
-	Err              error
-	CustomSQL        func(f *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+	ForceAggregate     bool
+	Err                error
+	CustomSQL          func(f *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+	ResolveOutputField func(f *Func) (Field, error)
 }
 
 // NewFunc constructs a Func expression.
@@ -855,6 +856,9 @@ func (f *Func) GetGroupByCols() []*Col                    { return collectGroupB
 func (f *Func) GetOutputField() (Field, error) {
 	if f.OutputField != nil {
 		return f.OutputField, nil
+	}
+	if f.ResolveOutputField != nil {
+		return f.ResolveOutputField(f)
 	}
 	if len(f.Expressions) > 0 && f.Expressions[0] != nil {
 		return f.Expressions[0].GetOutputField()
