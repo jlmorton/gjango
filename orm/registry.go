@@ -179,14 +179,19 @@ func (r *Registry) Finalize() error {
 		}
 	}
 
-	// 2. Rebuild field collections after inheritance/proxy resolution (abstract bases first).
+	// 2. Rebuild field collections after inheritance/proxy resolution (abstract -> concrete -> proxy).
 	for _, m := range r.models {
 		if m.Abstract {
 			m.Normalize()
 		}
 	}
 	for _, m := range r.models {
-		if !m.Abstract {
+		if !m.Abstract && !m.Proxy {
+			m.Normalize()
+		}
+	}
+	for _, m := range r.models {
+		if m.Proxy {
 			m.Normalize()
 		}
 	}

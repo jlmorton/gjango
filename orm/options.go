@@ -622,7 +622,15 @@ func (m *ModelMeta) rebuildFieldCollections() {
 	m.LocalConcreteFields = localConcrete
 	m.ManyToMany = m2mList
 
-	// Determine PK and AutoField if not explicitly set.
+	// Determine PK and AutoField; proxy models always match their concrete base's PK/AutoField.
+	if m.Proxy && m.ConcreteModel != nil && m.ConcreteModel != m {
+		if m.ConcreteModel.PK != nil {
+			m.PK = m.ConcreteModel.PK
+		}
+		if m.ConcreteModel.AutoField != nil {
+			m.AutoField = m.ConcreteModel.AutoField
+		}
+	}
 	if m.PK == nil {
 		for _, f := range m.LocalConcreteFields {
 			if f.IsPrimaryKey() {
