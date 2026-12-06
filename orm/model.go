@@ -965,8 +965,10 @@ func RefreshFromDB(ctx context.Context, db *conn.DB, model Model, opts ...Refres
 // Equal compares two Model instances by concrete model type and primary key,
 // falling back to pointer identity when either instance has no PK set.
 func Equal(a, b Model) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
+	aNil := a == nil || (reflect.ValueOf(a).Kind() == reflect.Pointer && reflect.ValueOf(a).IsNil())
+	bNil := b == nil || (reflect.ValueOf(b).Kind() == reflect.Pointer && reflect.ValueOf(b).IsNil())
+	if aNil || bNil {
+		return aNil && bNil
 	}
 	metaA := a.ModelMeta()
 	metaB := b.ModelMeta()

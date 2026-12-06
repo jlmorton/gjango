@@ -1100,6 +1100,11 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 	}
 
 	if ctor, ok := resolveFieldLookup(curLHS, nil, lookupName); ok {
+		if sqRhs, okSub, err := resolveSubqueryRHS(q, lookupName, rhs); err != nil {
+			return nil, err
+		} else if okSub {
+			rhs = sqRhs
+		}
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
 			if lookupName == "exact" || lookupName == "iexact" {
@@ -1127,6 +1132,36 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 		return ctor(curLHS, rhs), nil
 	}
 	return nil, unsupportedLookupError(curLHS, nil, []string{lookupName}, lookupName, false)
+}
+
+func resolveSubqueryRHS(q *Query, lookupName string, rhs any) (Expression, bool, error) {
+	if lookupName != "exact" && lookupName != "in" {
+		return nil, false, nil
+	}
+	var subq *Query
+	switch v := rhs.(type) {
+	case *Query:
+		subq = v
+	case interface{ RawQuery() *Query }:
+		if errP, hasErr := rhs.(interface{ Err() error }); hasErr && errP.Err() != nil {
+			return nil, false, errP.Err()
+		}
+		subq = v.RawQuery()
+	default:
+		return nil, false, nil
+	}
+	sq, err := prepareSubqueryForLookup(lookupName, subq, q)
+	if err != nil {
+		return nil, false, err
+	}
+	if q == nil {
+		return sq, true, nil
+	}
+	res, err := sq.ResolveExpression(q, true, nil, false, false)
+	if err != nil {
+		return nil, false, err
+	}
+	return res, true, nil
 }
 
 func isRHSQueryOrExpr(rhs any) bool {

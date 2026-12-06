@@ -2421,6 +2421,9 @@ func (qs *QuerySet[T]) InBulk(ctx context.Context, idList []any, fieldName ...st
 		} else {
 			key, _ = item.GetFieldValue(keyField.Attname())
 		}
+		if u, isNil, err := unwrapValue(key); err == nil && !isNil {
+			key = u
+		}
 		out[key] = item
 	}
 	return out, nil
@@ -2777,6 +2780,23 @@ func (v *ValuesQuerySet) Annotate(annotations map[string]Expression) *ValuesQuer
 	cp.base = cp.base.Annotate(annotations)
 	if cp.base.err == nil {
 		_ = cp.applyFields()
+	}
+	return cp
+}
+func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
+	cp := v.clone()
+	if cp.base.query != nil && len(cp.base.query.GroupBy) == 0 {
+		for _, sel := range cp.base.query.Select {
+			if sel != nil && !sel.ContainsAggregate() {
+				cp.base.query.GroupBy = append(cp.base.query.GroupBy, sel.Clone())
+			}
+		}
+	}
+	cp.fields = append([]string(nil), fields...)
+	if cp.base.err == nil {
+		if err := cp.applyFields(); err != nil {
+			cp.base.err = err
+		}
 	}
 	return cp
 }
