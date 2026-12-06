@@ -168,7 +168,11 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 			})
 		}
 		if q.SelectRelatedAll || len(q.SelectRelated) > 0 {
-			c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, "", &items, klassInfo)
+			var relSeen map[string]struct{}
+			if withColAliases {
+				relSeen = seenColNames
+			}
+			c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, "", &items, klassInfo, relSeen)
 		}
 	} else {
 		for i, expr := range q.Select {
@@ -309,6 +313,7 @@ func (c *SQLCompiler) appendSelectRelated(
 	prefix string,
 	items *[]SelectItem,
 	parentKlass *KlassInfo,
+	seenColNames map[string]struct{},
 ) {
 	maxDepth := c.Query.MaxDepth
 	if maxDepth <= 0 {
@@ -365,14 +370,24 @@ func (c *SQLCompiler) appendSelectRelated(
 		childKI.SelectFields = make([]int, len(cols))
 		for i, col := range cols {
 			childKI.SelectFields[i] = startIdx + i
+			var colAlias string
+			if seenColNames != nil && col.Target != nil {
+				cn := col.Target.Column()
+				if _, dup := seenColNames[cn]; dup {
+					colAlias = fmt.Sprintf("col%d", len(*items)+1)
+				} else {
+					seenColNames[cn] = struct{}{}
+				}
+			}
 			*items = append(*items, SelectItem{
-				Expr:   col,
-				Target: col.Target,
+				Expr:     col,
+				Target:   col.Target,
+				ColAlias: colAlias,
 			})
 		}
 		parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
 		if selectAll || len(subMap) > 0 {
-			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, nextPrefix, items, childKI)
+			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, nextPrefix, items, childKI, seenColNames)
 		}
 	}
 }
@@ -484,9 +499,11 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				desc = !desc
 			}
 			if ann, ok := q.Annotations[fieldPath]; ok {
-				orderExpr := Expression(NewRef(fieldPath, ann))
-				if !ann.ContainsAggregate() && !ann.ContainsOverClause() {
-					orderExpr = ann
+				_, inSelectAnn := c.Annotations[fieldPath]
+				inSelect := inSelectAnn || (q.ValuesMode && containsString(q.ValuesSelect, fieldPath))
+				orderExpr := ann
+				if inSelect && (ann.ContainsAggregate() || ann.ContainsOverClause()) {
+					orderExpr = NewRef(fieldPath, ann)
 				}
 				ob := NewOrderBy(orderExpr, desc)
 				sqlStr, params, err := c.Compile(ob)
@@ -810,6 +827,10 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	c.HavingNode = havingNode
 	c.QualifyNode = qualifyNode
 
+	if qualifyNode != nil && len(qualifyNode.Children) > 0 && (c.Backend == nil || !c.Backend.Features().SupportsWindowQualify()) {
+		return c.compileQualifySQL(withLimits, withColAliases, selItems, orderBy, whereNode, havingNode, qualifyNode)
+	}
+
 	// Compile SELECT expressions
 	var selectSQLs []string
 	var params []any
@@ -938,6 +959,274 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	}
 
 	return strings.Join(result, " "), params, nil
+}
+
+func selectItemOutputName(si SelectItem, idx int) string {
+	if si.ColAlias != "" {
+		return si.ColAlias
+	}
+	if si.Target != nil {
+		return si.Target.Column()
+	}
+	return fmt.Sprintf("col%d", idx+1)
+}
+
+func (c *SQLCompiler) exprFingerprint(expr Expression) (string, bool) {
+	if expr == nil {
+		return "", false
+	}
+	probe := NewSQLCompiler(c.Query, c.Backend)
+	sqlStr, params, err := probe.Compile(expr)
+	if err != nil {
+		return "", false
+	}
+	return sqlStr + "|" + fmt.Sprintf("%#v", params), true
+}
+
+func (c *SQLCompiler) compileQualifySQL(
+	withLimits bool,
+	withColAliases bool,
+	selItems []SelectItem,
+	orderBy []OrderByItem,
+	whereNode *WhereNode,
+	havingNode *WhereNode,
+	qualifyNode *WhereNode,
+) (string, []any, error) {
+	q := c.Query
+	innerSelItems := selItems
+	if !withColAliases {
+		origSelect := c.Select
+		origKlass := c.KlassInfo
+		origAnn := c.Annotations
+		origColCount := c.ColCount
+		var err error
+		innerSelItems, _, _, err = c.GetSelect(true)
+		c.Select = origSelect
+		c.KlassInfo = origKlass
+		c.Annotations = origAnn
+		c.ColCount = origColCount
+		if err != nil {
+			return "", nil, err
+		}
+	}
+
+	innerQuery := q.Clone()
+	innerQuery.Subquery = true
+	innerQuery.Where = NewWhereNode()
+	if whereNode != nil && len(whereNode.Children) > 0 {
+		innerQuery.Where.Add(whereNode.Clone(), types.AND)
+	}
+	if havingNode != nil && len(havingNode.Children) > 0 {
+		innerQuery.Where.Add(havingNode.Clone(), types.AND)
+	}
+	innerQuery.ClearOrdering(true, true)
+
+	selectAliases := make(map[string]struct{}, len(innerSelItems))
+	selectByKey := make(map[string]string, len(innerSelItems))
+	for i, si := range innerSelItems {
+		outName := selectItemOutputName(si, i)
+		selectAliases[outName] = struct{}{}
+		if key, ok := c.exprFingerprint(si.Expr); ok {
+			if _, exists := selectByKey[key]; !exists {
+				selectByKey[key] = outName
+			}
+		}
+	}
+
+	qualAliases := make(map[string]struct{})
+	replacements := make(map[string]string)
+
+	var rewriteExpr func(e Expression) Expression
+	rewriteExpr = func(e Expression) Expression {
+		if e == nil {
+			return nil
+		}
+		switch v := e.(type) {
+		case *WhereNode:
+			cp := NewWhereNodeWith(make([]Expression, len(v.Children)), v.Connector, v.Negated)
+			cp.Resolved = v.Resolved
+			for i, child := range v.Children {
+				cp.Children[i] = rewriteExpr(child)
+			}
+			return cp
+		case Lookup:
+			cp := v.Clone()
+			srcs := cp.GetSourceExpressions()
+			newSrcs := make([]Expression, len(srcs))
+			for i, s := range srcs {
+				newSrcs[i] = rewriteExpr(s)
+			}
+			cp.SetSourceExpressions(newSrcs)
+			return cp
+		case *Ref:
+			if _, ok := selectAliases[v.Refs]; ok {
+				return v
+			}
+			if v.Source != nil {
+				return rewriteExpr(v.Source)
+			}
+			return v
+		case *OrderBy:
+			cp := v.Clone().(*OrderBy)
+			cp.Expr = rewriteExpr(cp.Expr)
+			return cp
+		}
+
+		if !e.ContainsOverClause() && !e.ContainsColumnReferences() && !e.ContainsAggregate() {
+			return e
+		}
+		key, ok := c.exprFingerprint(e)
+		if !ok {
+			return e
+		}
+		if alias, found := selectByKey[key]; found {
+			return NewRef(alias, e)
+		}
+		if alias, found := replacements[key]; found {
+			return NewRef(alias, e)
+		}
+		qualAlias := fmt.Sprintf("qual%d", len(qualAliases))
+		qualAliases[qualAlias] = struct{}{}
+		replacements[key] = qualAlias
+		if _, exists := innerQuery.Annotations[qualAlias]; !exists {
+			innerQuery.AnnotationOrder = append(innerQuery.AnnotationOrder, qualAlias)
+		}
+		innerQuery.Annotations[qualAlias] = e.Clone()
+		if innerQuery.AnnotationMask != nil {
+			innerQuery.AnnotationMask[qualAlias] = true
+		}
+		return NewRef(qualAlias, e)
+	}
+
+	rewrittenQualify := rewriteExpr(qualifyNode)
+
+	var rewrittenOrderBy []Expression
+	var rawOrderItems []OrderByItem
+	orderUsesQualAlias := false
+	for _, ob := range orderBy {
+		if ob.Expr == nil {
+			rawOrderItems = append(rawOrderItems, ob)
+			continue
+		}
+		rw := rewriteExpr(ob.Expr)
+		rewrittenOrderBy = append(rewrittenOrderBy, rw)
+		if obExpr, ok := rw.(*OrderBy); ok {
+			if ref, isRef := obExpr.Expr.(*Ref); isRef {
+				if _, isQual := qualAliases[ref.Refs]; isQual {
+					orderUsesQualAlias = true
+				}
+			}
+		}
+	}
+
+	innerCompiler := NewSQLCompiler(innerQuery, c.Backend)
+	innerCompiler.ParamOffset = c.ParamCount
+	innerCompiler.ParamCount = c.ParamCount
+	innerSQL, innerParams, err := innerCompiler.AsSQL(false, true)
+	if err != nil {
+		return "", nil, err
+	}
+	c.ParamCount = innerCompiler.ParamCount
+
+	qualifySQL, qualifyParams, err := c.Compile(rewrittenQualify)
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return "", nil, dberr.ErrEmptyResultSet
+		}
+		if err != dberr.ErrFullResultSet {
+			return "", nil, err
+		}
+		qualifySQL = ""
+		qualifyParams = nil
+	}
+
+	params := append([]any(nil), innerParams...)
+	qualifyAlias := c.QuoteNameUnlessAlias("qualify")
+	var sqlStr string
+	if qualifySQL != "" {
+		sqlStr = fmt.Sprintf("SELECT * FROM (%s) %s WHERE %s", innerSQL, qualifyAlias, qualifySQL)
+		params = append(params, qualifyParams...)
+	} else {
+		sqlStr = fmt.Sprintf("SELECT * FROM (%s) %s", innerSQL, qualifyAlias)
+	}
+
+	compileOrderClause := func() (string, []any, error) {
+		var obSQLs []string
+		var obParams []any
+		for _, rw := range rewrittenOrderBy {
+			s, p, err := c.Compile(rw)
+			if err != nil {
+				return "", nil, err
+			}
+			obSQLs = append(obSQLs, s)
+			obParams = append(obParams, p...)
+		}
+		for _, raw := range rawOrderItems {
+			obSQLs = append(obSQLs, raw.SQL)
+			obParams = append(obParams, raw.Params...)
+		}
+		if len(obSQLs) == 0 {
+			return "", nil, nil
+		}
+		return "ORDER BY " + strings.Join(obSQLs, ", "), obParams, nil
+	}
+
+	if len(qualAliases) > 0 {
+		if orderUsesQualAlias {
+			obClause, obParams, err := compileOrderClause()
+			if err != nil {
+				return "", nil, err
+			}
+			if obClause != "" {
+				sqlStr += " " + obClause
+				params = append(params, obParams...)
+			}
+		}
+		projCols := make([]string, len(innerSelItems))
+		for i, si := range innerSelItems {
+			projCols[i] = c.QuoteNameUnlessAlias(selectItemOutputName(si, i))
+		}
+		maskAlias := c.QuoteNameUnlessAlias("qualify_mask")
+		sqlStr = fmt.Sprintf("SELECT %s FROM (%s) %s", strings.Join(projCols, ", "), sqlStr, maskAlias)
+		if !orderUsesQualAlias {
+			obClause, obParams, err := compileOrderClause()
+			if err != nil {
+				return "", nil, err
+			}
+			if obClause != "" {
+				sqlStr += " " + obClause
+				params = append(params, obParams...)
+			}
+		}
+	} else {
+		obClause, obParams, err := compileOrderClause()
+		if err != nil {
+			return "", nil, err
+		}
+		if obClause != "" {
+			sqlStr += " " + obClause
+			params = append(params, obParams...)
+		}
+	}
+
+	if withLimits && (q.HighMark != nil || q.LowMark > 0) {
+		limit := int64(-1)
+		if q.HighMark != nil {
+			limit = *q.HighMark - q.LowMark
+			if limit < 0 {
+				limit = 0
+			}
+		}
+		if c.Backend != nil {
+			if loSQL := c.Backend.Operations().LimitOffsetSQL(limit, q.LowMark); loSQL != "" {
+				sqlStr += " " + loSQL
+			}
+		} else if limit >= 0 {
+			sqlStr += fmt.Sprintf(" LIMIT %d", limit)
+		}
+	}
+
+	return sqlStr, params, nil
 }
 
 func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, error) {
