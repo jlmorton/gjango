@@ -38,6 +38,17 @@ type PrefetchSpec struct {
 	PrefetchTo      string
 	Queryset        AnyQuerySet
 	ToAttr          string
+	Err             error
+}
+
+// Equal reports whether p and other represent the same PrefetchSpec.
+func (p *PrefetchSpec) Equal(other *PrefetchSpec) bool {
+	if p == nil || other == nil {
+		return p == other
+	}
+	return p.PrefetchThrough == other.PrefetchThrough &&
+		p.PrefetchTo == other.PrefetchTo &&
+		p.ToAttr == other.ToAttr
 }
 
 // WithToAttr stores prefetched results in ToAttr (via ModelState.SetPrefetched / SetCachedField)
@@ -538,6 +549,10 @@ func (qs *QuerySet[T]) SelectRelated(fields ...string) *QuerySet[T] {
 		cp.err = err
 		return cp
 	}
+	if cp.query != nil && cp.query.ValuesMode {
+		cp.err = dberr.NewFieldError("Cannot call select_related() after .values() or .values_list()", nil)
+		return cp
+	}
 	if len(fields) == 1 && fields[0] == "" {
 		cp.query.ClearSelectRelated()
 		return cp
@@ -568,6 +583,10 @@ func (qs *QuerySet[T]) PrefetchRelated(lookups ...any) *QuerySet[T] {
 		case *PrefetchSpec:
 			if v == nil {
 				continue
+			}
+			if v.Err != nil {
+				cp.err = v.Err
+				return cp
 			}
 			spec = v.clone()
 		default:
@@ -906,6 +925,23 @@ func (qs *QuerySet[T]) combineBoolean(connType types.Connector, other *QuerySet[
 	if err := cp.query.Combine(right.query, connType); err != nil {
 		cp.err = err
 	}
+	if len(right.knownRelatedObjects) > 0 {
+		if cp.knownRelatedObjects == nil {
+			cp.knownRelatedObjects = make(map[Field]map[any]Model, len(right.knownRelatedObjects))
+		}
+		for relField, objMap := range right.knownRelatedObjects {
+			dst, ok := cp.knownRelatedObjects[relField]
+			if !ok {
+				dst = make(map[any]Model, len(objMap))
+				cp.knownRelatedObjects[relField] = dst
+			}
+			for k, v := range objMap {
+				if _, exists := dst[k]; !exists {
+					dst[k] = v
+				}
+			}
+		}
+	}
 	return cp
 }
 
@@ -1133,6 +1169,16 @@ func (qs *QuerySet[T]) First(ctx context.Context) (T, error) {
 	var zero T
 	if qs.err != nil {
 		return zero, qs.err
+	}
+	if qs.hasResultCache && qs.query.HasOrdering() {
+		items, err := qs.Fetch(ctx)
+		if err != nil {
+			return zero, err
+		}
+		if len(items) == 0 {
+			return zero, nil
+		}
+		return items[0], nil
 	}
 	ordered := qs
 	if !qs.query.HasOrdering() {
@@ -2751,12 +2797,13 @@ func (qs *QuerySet[T]) Explain(ctx context.Context, opts ...ExplainOption) (stri
 // Raw returns a RawQuerySet[T] executing rawSQL with params.
 func (qs *QuerySet[T]) Raw(rawSQL string, params ...any) *RawQuerySet[T] {
 	return &RawQuerySet[T]{
-		meta:       qs.meta,
-		db:         qs.db,
-		conns:      qs.conns,
-		usingAlias: qs.usingAlias,
-		rawSQL:     rawSQL,
-		params:     params,
+		meta:            qs.meta,
+		db:              qs.db,
+		conns:           qs.conns,
+		usingAlias:      qs.usingAlias,
+		rawSQL:          rawSQL,
+		params:          params,
+		prefetchLookups: clonePrefetchSpecs(qs.prefetchLookups),
 	}
 }
 
@@ -2871,6 +2918,13 @@ func (v *ValuesQuerySet) Reverse() *ValuesQuerySet {
 func (v *ValuesQuerySet) Distinct(fields ...string) *ValuesQuerySet {
 	cp := v.clone()
 	cp.base = cp.base.Distinct(fields...)
+	return cp
+}
+func (v *ValuesQuerySet) SelectRelated(_ ...string) *ValuesQuerySet {
+	cp := v.clone()
+	if cp.base.err == nil {
+		cp.base.err = dberr.NewFieldError("Cannot call select_related() after .values() or .values_list()", nil)
+	}
 	return cp
 }
 func (v *ValuesQuerySet) Slice(start, stop int64) *ValuesQuerySet {
@@ -3167,8 +3221,18 @@ func (r *RawQuerySet[T]) UsingDB(db *conn.DB) *RawQuerySet[T] {
 	return cp
 }
 
+type rawQuerySetMarker interface {
+	isRawQuerySet()
+}
+
+func (r *RawQuerySet[T]) isRawQuerySet() {}
+
 func (r *RawQuerySet[T]) PrefetchRelated(lookups ...any) *RawQuerySet[T] {
 	cp := r.clone()
+	if len(lookups) == 1 && lookups[0] == nil {
+		cp.prefetchLookups = nil
+		return cp
+	}
 	for _, raw := range lookups {
 		switch v := raw.(type) {
 		case string:

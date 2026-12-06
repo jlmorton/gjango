@@ -102,9 +102,11 @@ type ModelMeta struct {
 	LocalFields        []Field
 	LocalConcreteFields []Field
 	ManyToMany         []*ManyToManyField
-	RelatedObjects     []ReverseRelation
-	ReverseManyToMany  []*ManyToManyRel
-	GenericRelations   []*GenericRelation
+	RelatedObjects          []ReverseRelation
+	ReverseManyToMany       []*ManyToManyRel
+	GenericRelations        []*GenericRelation
+	GenericForeignKeys      []*GenericForeignKey
+	ReverseGenericRelations []*GenericRel
 	Ordering           []string
 	OrderingExprs      []any // Optional expression ordering items (overrides Ordering when non-empty)
 	GetLatestBy        []string
@@ -123,6 +125,7 @@ type ModelMeta struct {
 	BeforeSave             func(ctx context.Context, model Model, adding bool) error
 	AfterSave              func(ctx context.Context, model Model, created bool) error
 	CustomSave             func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
+	PropertyGetters        map[string]func(model Model) (any, error)
 	PropertySetters        map[string]func(model Model, val any) error
 	DefaultManagerFilter   func(*QuerySet[Model]) *QuerySet[Model]
 	BaseManagerUsesDefault bool
@@ -207,6 +210,19 @@ func (m *ModelMeta) GetAnyField(name string) (any, error) {
 		}
 	}
 	return nil, dberr.NewFieldDoesNotExistError(m.ObjectName, name, "", nil)
+}
+
+// GetProperty invokes a registered property getter for name on model.
+func (m *ModelMeta) GetProperty(model Model, name string) (any, bool, error) {
+	if m == nil || m.PropertyGetters == nil {
+		return nil, false, nil
+	}
+	fn, ok := m.PropertyGetters[name]
+	if !ok || fn == nil {
+		return nil, false, nil
+	}
+	v, err := fn(model)
+	return v, true, err
 }
 
 // HasPropertySetter reports whether name is registered as a writable model property setter.
@@ -489,6 +505,21 @@ func (m *ModelMeta) rebuildFieldCollections() {
 			if _, exists := m.allFieldMap[an]; !exists {
 				m.allFieldMap[an] = rel
 			}
+		}
+	}
+	for _, gr := range m.GenericRelations {
+		if gr != nil && gr.Name != "" {
+			m.allFieldMap[gr.Name] = gr
+		}
+	}
+	for _, gfk := range m.GenericForeignKeys {
+		if gfk != nil && gfk.Name != "" {
+			m.allFieldMap[gfk.Name] = gfk
+		}
+	}
+	for _, rgr := range m.ReverseGenericRelations {
+		if rgr != nil && rgr.GenericRelation != nil && rgr.GenericRelation.RelatedQueryName != "" {
+			m.allFieldMap[rgr.GenericRelation.RelatedQueryName] = rgr
 		}
 	}
 }

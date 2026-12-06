@@ -125,6 +125,7 @@ func (r *Registry) Finalize() error {
 	for _, m := range r.models {
 		m.RelatedObjects = nil
 		m.ReverseManyToMany = nil
+		m.ReverseGenericRelations = nil
 		m.finalized = false
 		m.Normalize()
 	}
@@ -214,6 +215,12 @@ func (r *Registry) Finalize() error {
 				}
 				gr.TargetMeta = resolved
 			}
+			if gr.TargetMeta != nil && gr.RelatedQueryName != "" {
+				gr.TargetMeta.ReverseGenericRelations = append(gr.TargetMeta.ReverseGenericRelations, &GenericRel{
+					SourceMeta:      m,
+					GenericRelation: gr,
+				})
+			}
 		}
 		for _, m2m := range m.ManyToMany {
 			if m2m.ModelMeta() != nil && m2m.ModelMeta() != m {
@@ -250,6 +257,24 @@ func (r *Registry) Finalize() error {
 			if concrete != nil && concrete != m {
 				m.RelatedObjects = concrete.RelatedObjects
 				m.ReverseManyToMany = concrete.ReverseManyToMany
+			}
+		} else if len(m.Parents) > 0 {
+			for _, parent := range m.GetParentList() {
+				for _, rel := range parent.RelatedObjects {
+					m.RelatedObjects = appendRelUnique(m.RelatedObjects, rel)
+				}
+				for _, m2m := range parent.ReverseManyToMany {
+					already := false
+					for _, ex := range m.ReverseManyToMany {
+						if ex == m2m || (ex.FieldRel == m2m.FieldRel && ex.RelatedModelMeta == m2m.RelatedModelMeta) {
+							already = true
+							break
+						}
+					}
+					if !already {
+						m.ReverseManyToMany = append(m.ReverseManyToMany, m2m)
+					}
+				}
 			}
 		}
 		m.rebuildFieldCollections()

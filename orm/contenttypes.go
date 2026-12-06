@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/go-django-orm/go-django-orm/db/conn"
 	"github.com/go-django-orm/go-django-orm/db/dberr"
@@ -64,6 +65,80 @@ func ContentTypeObjects(db *conn.DB) *Manager[*ContentType] {
 	return NewManager[*ContentType](db, ContentTypeMeta)
 }
 
+type ctCacheKey struct {
+	db   *conn.DB
+	txID uint64
+}
+
+type ctNameKey struct {
+	appLabel string
+	model    string
+}
+
+var (
+	ctCacheMu     sync.RWMutex
+	ctByIDCache   = make(map[ctCacheKey]map[int64]*ContentType)
+	ctByNameCache = make(map[ctCacheKey]map[ctNameKey]*ContentType)
+)
+
+func cacheContentType(ctx context.Context, db *conn.DB, ct *ContentType) {
+	if db == nil || ct == nil || ct.ID == 0 {
+		return
+	}
+	scope := ctCacheKey{db: db, txID: db.ActiveTxID(ctx)}
+	ctCacheMu.Lock()
+	defer ctCacheMu.Unlock()
+	byID := ctByIDCache[scope]
+	if byID == nil {
+		byID = make(map[int64]*ContentType)
+		ctByIDCache[scope] = byID
+	}
+	byID[ct.ID] = ct
+	byName := ctByNameCache[scope]
+	if byName == nil {
+		byName = make(map[ctNameKey]*ContentType)
+		ctByNameCache[scope] = byName
+	}
+	byName[ctNameKey{appLabel: ct.AppLabel, model: ct.Model}] = ct
+}
+
+// GetContentTypeByID retrieves a ContentType by ID, consulting the per-DB/per-tx cache first.
+func GetContentTypeByID(ctx context.Context, db *conn.DB, reg *Registry, id int64) (*ContentType, error) {
+	if db == nil {
+		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	scope := ctCacheKey{db: db, txID: db.ActiveTxID(ctx)}
+	ctCacheMu.RLock()
+	if m := ctByIDCache[scope]; m != nil {
+		if ct, ok := m[id]; ok {
+			ctCacheMu.RUnlock()
+			return ct, nil
+		}
+	}
+	if scope.txID != 0 {
+		if m := ctByIDCache[ctCacheKey{db: db, txID: 0}]; m != nil {
+			if ct, ok := m[id]; ok {
+				ctCacheMu.RUnlock()
+				return ct, nil
+			}
+		}
+	}
+	ctCacheMu.RUnlock()
+
+	ctMeta := ContentTypeMeta
+	if reg != nil {
+		if m, ok := reg.GetModel("contenttypes", "contenttype"); ok {
+			ctMeta = m
+		}
+	}
+	ct, err := NewManager[*ContentType](db, ctMeta).Get(ctx, KV{"id": id})
+	if err != nil {
+		return nil, err
+	}
+	cacheContentType(ctx, db, ct)
+	return ct, nil
+}
+
 // GetOrCreateContentTypeForModel fetches or creates the ContentType row for meta.
 func GetOrCreateContentTypeForModel(ctx context.Context, db *conn.DB, meta *ModelMeta) (*ContentType, error) {
 	if meta == nil {
@@ -72,6 +147,25 @@ func GetOrCreateContentTypeForModel(ctx context.Context, db *conn.DB, meta *Mode
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
+	scope := ctCacheKey{db: db, txID: db.ActiveTxID(ctx)}
+	nk := ctNameKey{appLabel: meta.AppLabel, model: meta.ModelName}
+	ctCacheMu.RLock()
+	if m := ctByNameCache[scope]; m != nil {
+		if ct, ok := m[nk]; ok {
+			ctCacheMu.RUnlock()
+			return ct, nil
+		}
+	}
+	if scope.txID != 0 {
+		if m := ctByNameCache[ctCacheKey{db: db, txID: 0}]; m != nil {
+			if ct, ok := m[nk]; ok {
+				ctCacheMu.RUnlock()
+				return ct, nil
+			}
+		}
+	}
+	ctCacheMu.RUnlock()
+
 	ctMeta := ContentTypeMeta
 	if meta.registry != nil {
 		if m, ok := meta.registry.GetModel("contenttypes", "contenttype"); ok {
@@ -83,6 +177,9 @@ func GetOrCreateContentTypeForModel(ctx context.Context, db *conn.DB, meta *Mode
 		"app_label": meta.AppLabel,
 		"model":     meta.ModelName,
 	})
+	if err == nil && ct != nil {
+		cacheContentType(ctx, db, ct)
+	}
 	return ct, err
 }
 
@@ -190,6 +287,13 @@ func WithForConcreteModel(enabled bool) GenericRelationOption {
 	}
 }
 
+// WithGenericRelatedQueryName sets the reverse query name on the target model.
+func WithGenericRelatedQueryName(name string) GenericRelationOption {
+	return func(gr *GenericRelation) {
+		gr.RelatedQueryName = name
+	}
+}
+
 // GenericRelation represents django.contrib.contenttypes.fields.GenericRelation.
 type GenericRelation struct {
 	Name                 string
@@ -197,7 +301,54 @@ type GenericRelation struct {
 	TargetMeta           *ModelMeta
 	ContentTypeFieldName string
 	ObjectIDFieldName    string
+	RelatedQueryName     string
 	ForConcreteModel     bool
+}
+
+// GenericRel represents the reverse side of a GenericRelation on the target model.
+type GenericRel struct {
+	SourceMeta      *ModelMeta
+	GenericRelation *GenericRelation
+}
+
+// GenericForeignKeyOption configures a GenericForeignKey descriptor.
+type GenericForeignKeyOption func(*GenericForeignKey)
+
+// WithGFKForConcreteModel controls whether GenericForeignKey uses the concrete model (default true).
+func WithGFKForConcreteModel(enabled bool) GenericForeignKeyOption {
+	return func(gfk *GenericForeignKey) {
+		gfk.ForConcreteModel = enabled
+	}
+}
+
+// GenericForeignKey represents django.contrib.contenttypes.fields.GenericForeignKey.
+type GenericForeignKey struct {
+	Name                 string
+	ContentTypeFieldName string
+	ObjectIDFieldName    string
+	ForConcreteModel     bool
+}
+
+// NewGenericForeignKey constructs a GenericForeignKey descriptor.
+func NewGenericForeignKey(name, ctField, fkField string, opts ...GenericForeignKeyOption) *GenericForeignKey {
+	if ctField == "" {
+		ctField = "content_type"
+	}
+	if fkField == "" {
+		fkField = "object_id"
+	}
+	gfk := &GenericForeignKey{
+		Name:                 name,
+		ContentTypeFieldName: ctField,
+		ObjectIDFieldName:    fkField,
+		ForConcreteModel:     true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(gfk)
+		}
+	}
+	return gfk
 }
 
 // NewGenericRelation constructs a GenericRelation descriptor.

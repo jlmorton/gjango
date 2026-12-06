@@ -791,6 +791,17 @@ func txStateFromContext(ctx context.Context, db *DB) *txState {
 	return state
 }
 
+// ActiveTxID returns the ID of the active transaction for ctx (0 if outside a transaction).
+func (d *DB) ActiveTxID(ctx context.Context) uint64 {
+	if d == nil {
+		return 0
+	}
+	if state := d.activeTxState(ctx); state != nil {
+		return state.id
+	}
+	return 0
+}
+
 func (d *DB) activeTxState(ctx context.Context) *txState {
 	if state := txStateFromContext(ctx, d); state != nil {
 		return state

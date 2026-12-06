@@ -776,7 +776,10 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 		switch v := item.(type) {
 		case Field:
 			if rf, ok := v.(RelatedField); ok {
-				stepPath = rf.GetPathInfo(nil)
+				if v.ModelMeta() != nil && v.ModelMeta() != curOpts.GetConcreteModel() {
+					stepPath = append(stepPath, curOpts.GetPathToParent(v.ModelMeta())...)
+				}
+				stepPath = append(stepPath, rf.GetPathInfo(nil)...)
 				finalField = v
 				targets = rf.ForeignRelatedFields()
 			} else {
@@ -798,7 +801,10 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 				return path, finalField, targets, rest, nil
 			}
 		case ReverseRelation:
-			stepPath = v.GetPathInfo(nil)
+			if v.Model() != nil && v.Model() != curOpts.GetConcreteModel() {
+				stepPath = append(stepPath, curOpts.GetPathToParent(v.Model())...)
+			}
+			stepPath = append(stepPath, v.GetPathInfo(nil)...)
 			finalField = v.Field()
 			if len(stepPath) > 0 {
 				targets = stepPath[len(stepPath)-1].TargetFields
@@ -1393,6 +1399,11 @@ func countMatchingChars(a, b string) int {
 
 // AddQ adds a QNode to the query's WHERE clause, updating join types via JoinPromoter.
 func (q *Query) AddQ(qObj *QNode) error {
+	return q.AddQWithReuse(qObj, false)
+}
+
+// AddQWithReuse adds a QNode to the query's WHERE clause, optionally allowing reuse of all existing aliases.
+func (q *Query) AddQWithReuse(qObj *QNode, reuseAll bool) error {
 	if qObj == nil {
 		return nil
 	}
@@ -1402,9 +1413,15 @@ func (q *Query) AddQ(qObj *QNode) error {
 			existingInner[alias] = struct{}{}
 		}
 	}
-	canReuse := make(map[string]struct{}, len(q.UsedAliases))
-	for a := range q.UsedAliases {
-		canReuse[a] = struct{}{}
+	canReuse := make(map[string]struct{}, len(q.UsedAliases)+len(q.AliasMap))
+	if reuseAll {
+		for a := range q.AliasMap {
+			canReuse[a] = struct{}{}
+		}
+	} else {
+		for a := range q.UsedAliases {
+			canReuse[a] = struct{}{}
+		}
 	}
 	clause, _, err := q.buildFilterQ(qObj, false, false, canReuse, true, true, true, false, true)
 	if err != nil {
@@ -2166,6 +2183,7 @@ func (q *Query) AddSelectRelated(fields ...string) {
 		q.SelectRelatedAll = true
 		return
 	}
+	q.SelectRelatedAll = false
 	for _, field := range fields {
 		cur := q.SelectRelated
 		for _, part := range strings.Split(field, LookupSep) {
