@@ -439,7 +439,7 @@ func (i *PostgresIntrospection) Indexes(ctx context.Context, tableName string) (
 				Type:       amName,
 			}
 		}
-		if colName != "" {
+		if colName != "" || ordering != "" {
 			info.Columns = append(info.Columns, colName)
 		}
 		if ordering != "" {
