@@ -3,6 +3,7 @@ package orm
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"reflect"
 	"strconv"
@@ -651,9 +652,17 @@ func (f *DecimalField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
 	}
 	return f.GetDBPrepValue(val, b, false)
 }
-func (f *DecimalField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+func (f *DecimalField) FromDBValue(val any, _ Expression, b backend.Backend) (any, error) {
 	if val == nil {
 		return nil, nil
+	}
+	if b != nil && b.Vendor() == "sqlite" {
+		switch fv := val.(type) {
+		case float64:
+			return types.ParseDecimal(strconv.FormatFloat(fv, 'g', 15, 64))
+		case float32:
+			return types.ParseDecimal(strconv.FormatFloat(float64(fv), 'g', 15, 64))
+		}
 	}
 	return f.GetPrepValue(val)
 }
@@ -1015,6 +1024,10 @@ func (f *DurationField) GetPrepValue(val any) (any, error) {
 		return types.DurationFromMicroseconds(v), nil
 	case int:
 		return types.DurationFromMicroseconds(int64(v)), nil
+	case float64:
+		return types.DurationFromMicroseconds(int64(math.Round(v))), nil
+	case float32:
+		return types.DurationFromMicroseconds(int64(math.Round(float64(v)))), nil
 	case string:
 		var d types.Duration
 		if err := d.Scan(v); err != nil {

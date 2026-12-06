@@ -1410,31 +1410,117 @@ func (qs *QuerySet[T]) Aggregate(ctx context.Context, aggs map[string]Expression
 	return executeAggregate(ctx, db, qs.query, aggs)
 }
 
-func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[string]Expression) (map[string]any, error) {
-	q := base.Clone()
-	if q.IsEmpty() {
-		out := make(map[string]any, len(aggs))
-		for k, expr := range aggs {
-			if agg, ok := expr.(*Aggregate); ok && agg.Function == "COUNT" {
-				if agg.HasAggDefault && agg.Default != nil {
-					out[k] = agg.Default
-				} else {
-					out[k] = int64(0)
+func aggEmptyResultSetValue(expr Expression) (any, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	switch e := expr.(type) {
+	case *Value:
+		return e.Val, true
+	case *Aggregate:
+		if e.HasAggDefault && e.Default != nil {
+			return aggEmptyResultSetValue(e.Default)
+		}
+		if e.Function == "COUNT" {
+			return int64(0), true
+		}
+		return nil, true
+	case *Func:
+		if strings.EqualFold(e.Function, "COALESCE") {
+			for _, arg := range e.Expressions {
+				v, ok := aggEmptyResultSetValue(arg)
+				if !ok {
+					return nil, false
 				}
-			} else {
-				out[k] = nil
+				if v != nil {
+					return v, true
+				}
+			}
+			return nil, true
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+func collectReferencedAliases(e Expression, out map[string]struct{}) {
+	if e == nil {
+		return
+	}
+	switch v := e.(type) {
+	case *Ref:
+		if v == nil {
+			return
+		}
+		out[v.Refs] = struct{}{}
+		collectReferencedAliases(v.Source, out)
+	case *FExpr:
+		if v == nil {
+			return
+		}
+		parts := strings.Split(v.Name, LookupSep)
+		out[parts[0]] = struct{}{}
+		out[v.Name] = struct{}{}
+	case *WhereNode:
+		if v == nil {
+			return
+		}
+		for _, ch := range v.Children {
+			collectReferencedAliases(ch, out)
+		}
+	case *BuiltinLookup:
+		if v == nil {
+			return
+		}
+		collectReferencedAliases(v.Lhs, out)
+		if v.RhsIsExpr {
+			if re, ok := v.Rhs.(Expression); ok {
+				collectReferencedAliases(re, out)
 			}
 		}
-		return out, nil
+	case *InLookup:
+		if v == nil {
+			return
+		}
+		collectReferencedAliases(v.Lhs, out)
+		if v.RhsIsExpr {
+			if re, ok := v.Rhs.(Expression); ok {
+				collectReferencedAliases(re, out)
+			}
+		}
+		if items, ok := sliceToAny(v.Rhs); ok {
+			for _, it := range items {
+				if ie, ok := it.(Expression); ok {
+					collectReferencedAliases(ie, out)
+				}
+			}
+		}
+	default:
+		rv := reflect.ValueOf(e)
+		if rv.Kind() == reflect.Ptr && rv.IsNil() {
+			return
+		}
+		for _, src := range e.GetSourceExpressions() {
+			collectReferencedAliases(src, out)
+		}
 	}
+}
+
+func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[string]Expression) (map[string]any, error) {
+	q := base.Clone()
 
 	keys := make([]string, 0, len(aggs))
 	for k := range aggs {
+		if err := checkAlias(k); err != nil {
+			return nil, err
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
 	resolvedAggs := make(map[string]Expression, len(aggs))
+	var deferredKeys []string
+	var deferredErrs = make(map[string]error)
 	for _, k := range keys {
 		expr := aggs[k]
 		if expr == nil {
@@ -1442,12 +1528,53 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 		}
 		res, err := expr.ResolveExpression(q, true, nil, true, false)
 		if err != nil {
-			return nil, err
+			deferredKeys = append(deferredKeys, k)
+			deferredErrs[k] = err
+			continue
 		}
 		if !res.ContainsAggregate() {
 			return nil, dberr.NewFieldError(fmt.Sprintf("%s is not an aggregate expression", k), nil)
 		}
 		resolvedAggs[k] = res
+	}
+
+	if len(deferredKeys) > 0 {
+		resolveQ := q.Clone()
+		for k, r := range resolvedAggs {
+			resolveQ.Annotations[k] = r
+		}
+		for _, k := range deferredKeys {
+			expr := aggs[k]
+			res, err := expr.ResolveExpression(resolveQ, true, nil, false, false)
+			if err != nil {
+				return nil, err
+			}
+			if !res.ContainsAggregate() {
+				return nil, dberr.NewFieldError(fmt.Sprintf("%s is not an aggregate expression", k), nil)
+			}
+			resolvedAggs[k] = res
+		}
+	}
+
+	if q.IsEmpty() {
+		out := make(map[string]any, len(aggs))
+		allStatic := true
+		for _, k := range keys {
+			val, ok := aggEmptyResultSetValue(resolvedAggs[k])
+			if !ok {
+				allStatic = false
+				break
+			}
+			out[k] = val
+		}
+		if allStatic {
+			return out, nil
+		}
+		for i, ch := range q.Where.Children {
+			if _, ok := ch.(*NothingNode); ok {
+				q.Where.Children[i] = NewRawSQL("0 = 1", nil)
+			}
+		}
 	}
 
 	hasExistingAgg := false
@@ -1486,9 +1613,45 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 		if !inner.IsSliced() && len(inner.DistinctFields) == 0 {
 			inner.ClearOrdering(true, true)
 		}
+
+		referenced := make(map[string]struct{})
+		for _, r := range resolvedAggs {
+			collectReferencedAliases(r, referenced)
+		}
+		collectReferencedAliases(having, referenced)
+		collectReferencedAliases(qualify, referenced)
+		for _, g := range inner.GroupBy {
+			collectReferencedAliases(g, referenced)
+		}
+
+		// Prune unreferenced aggregate annotations from the subquery SELECT.
+		if len(inner.Annotations) > 0 {
+			if inner.AnnotationMask == nil {
+				inner.AnnotationMask = make(map[string]bool, len(inner.AnnotationOrder))
+				for _, ak := range inner.AnnotationOrder {
+					inner.AnnotationMask[ak] = true
+				}
+			}
+			for _, ak := range inner.AnnotationOrder {
+				if _, isRef := referenced[ak]; !isRef {
+					if inner.Annotations[ak] != nil && inner.Annotations[ak].ContainsAggregate() {
+						inner.AnnotationMask[ak] = false
+					}
+				}
+			}
+		}
+
 		if !inner.Distinct && inner.Combinator == "" {
-			if inner.DefaultCols && hasExistingAgg && inner.Model != nil && inner.Model.PK != nil {
+			if inner.DefaultCols && hasExistingAgg && inner.Model != nil && inner.Model.PK != nil && len(inner.GroupBy) == 0 {
 				inner.GroupBy = []Expression{inner.Model.PK.GetCol(inner.GetInitialAlias())}
+				for _, ak := range inner.AnnotationOrder {
+					if inner.AnnotationMask == nil || inner.AnnotationMask[ak] {
+						ann := inner.Annotations[ak]
+						if ann != nil && !ann.ContainsAggregate() {
+							inner.GroupBy = append(inner.GroupBy, ann)
+						}
+					}
+				}
 			}
 			if !hasExistingAgg && !inner.GroupByAll && len(inner.GroupBy) == 0 && len(inner.Annotations) == 0 && !inner.ValuesMode {
 				// Select minimal column (1 or PK) if only COUNT(*) is requested, else default cols.
@@ -1522,13 +1685,27 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 	for _, k := range keys {
 		res, err := aggs[k].ResolveExpression(q, true, nil, false, false)
 		if err != nil {
-			return nil, err
+			// Check deferred pass with sibling aggregates if ResolveExpression failed on q
+			resolveQ := q.Clone()
+			for okKey, r := range resolvedAggs {
+				if okKey != k {
+					resolveQ.Annotations[okKey] = r
+				}
+			}
+			if res2, err2 := aggs[k].ResolveExpression(resolveQ, true, nil, false, false); err2 == nil {
+				res = res2
+			} else {
+				return nil, err
+			}
 		}
 		resolvedAggs[k] = res
 	}
 	q.ClearSelectClause()
 	q.ClearOrdering(true, true)
 	q.ClearSelectRelated()
+	q.IsSummaryOnly = true
+	q.GroupBy = nil
+	q.GroupByAll = false
 	q.Annotations = make(map[string]Expression, len(keys))
 	q.AnnotationOrder = nil
 	q.AnnotationMask = nil
@@ -2998,6 +3175,11 @@ func newValuesQuerySet(base *QuerySet[Model], fields ...string) *ValuesQuerySet 
 	if v.base.err != nil {
 		return v
 	}
+	if q := v.base.query; q != nil && q.GroupByAll && len(q.GroupBy) == 0 && q.DefaultCols && q.Model != nil {
+		for _, pkf := range q.Model.PKFields() {
+			q.GroupBy = append(q.GroupBy, pkf.GetCol(q.GetInitialAlias()))
+		}
+	}
 	if err := v.maskAnnotationsForValues(fields); err != nil {
 		v.base.err = err
 		return v
@@ -3188,6 +3370,17 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 func (v *ValuesQuerySet) Alias(aliases map[string]Expression) *ValuesQuerySet {
 	cp := v.clone()
 	cp.base = cp.base.Alias(aliases)
+	return cp
+}
+func (v *ValuesQuerySet) Union(others ...*ValuesQuerySet) *ValuesQuerySet {
+	cp := v.clone()
+	qsOthers := make([]*QuerySet[Model], 0, len(others))
+	for _, o := range others {
+		if o != nil {
+			qsOthers = append(qsOthers, o.base)
+		}
+	}
+	cp.base = cp.base.Union(qsOthers...)
 	return cp
 }
 func (v *ValuesQuerySet) Count(ctx context.Context) (int64, error)  { return v.base.Count(ctx) }

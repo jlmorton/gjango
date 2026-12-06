@@ -544,6 +544,9 @@ func (c *CombinedExpression) GetOutputField() (Field, error) {
 	if (lhsType == "FloatField" && isIntType(rhsType)) || (rhsType == "FloatField" && isIntType(lhsType)) {
 		return NewFloatField(""), nil
 	}
+	if (lhsType == "FloatField" && rhsType == "DecimalField") || (lhsType == "DecimalField" && rhsType == "FloatField") {
+		return nil, dberr.NewFieldError(fmt.Sprintf("Cannot infer type of '%s' expression involving these types: %s, %s. You must set output_field.", c.Connector, lhsType, rhsType), nil)
+	}
 	if lhsField != nil {
 		return lhsField, nil
 	}
@@ -757,6 +760,7 @@ type Func struct {
 	Expressions      []Expression
 	Extra            map[string]string
 	WindowCompatible bool
+	ForceAggregate   bool
 	Err              error
 	CustomSQL        func(f *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
 }
@@ -789,7 +793,7 @@ func (f *Func) Mod(rhs any) *CombinedExpression   { return NewCombinedExpression
 
 func (f *Func) GetSourceExpressions() []Expression        { return f.Expressions }
 func (f *Func) SetSourceExpressions(exprs []Expression)   { f.Expressions = exprs }
-func (f *Func) ContainsAggregate() bool                   { return anySourceContainsAggregate(f.Expressions) }
+func (f *Func) ContainsAggregate() bool                   { return f.ForceAggregate || anySourceContainsAggregate(f.Expressions) }
 func (f *Func) ContainsOverClause() bool                  { return anySourceContainsOver(f.Expressions) }
 func (f *Func) ContainsColumnReferences() bool            { return anySourceContainsCols(f.Expressions) }
 func (f *Func) IsSummary() bool                           { return anySourceIsSummary(f.Expressions) }
@@ -1669,7 +1673,7 @@ func (r *Ref) SetSourceExpressions(exprs []Expression) {
 		r.Source = exprs[0]
 	}
 }
-func (r *Ref) ContainsAggregate() bool { return r.Source != nil && r.Source.ContainsAggregate() }
+func (r *Ref) ContainsAggregate() bool { return false }
 func (r *Ref) ContainsOverClause() bool {
 	return r.Source != nil && r.Source.ContainsOverClause()
 }

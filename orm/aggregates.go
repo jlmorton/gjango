@@ -101,7 +101,73 @@ func newAggregate(function string, expr any, outputField Field, allowDistinct bo
 			opt(agg)
 		}
 	}
+	if function == "COUNT" && agg.HasAggDefault {
+		agg.Err = dberr.NewFieldError("Count does not allow default.", nil)
+	}
+	if _, isStar := arg.(*Star); isStar && agg.Filter != nil {
+		agg.Err = dberr.NewFieldError("Star cannot be used with filter. Please specify a field.", nil)
+	}
 	return agg
+}
+
+func aggFuncTitle(fn string) string {
+	switch strings.ToUpper(fn) {
+	case "COUNT":
+		return "Count"
+	case "SUM":
+		return "Sum"
+	case "AVG":
+		return "Avg"
+	case "MIN":
+		return "Min"
+	case "MAX":
+		return "Max"
+	case "STDDEV_POP", "STDDEV_SAMP":
+		return "StdDev"
+	case "VAR_POP", "VAR_SAMP":
+		return "Variance"
+	case "STRING_AGG":
+		return "StringAgg"
+	default:
+		return fn
+	}
+}
+
+func exprLabel(e Expression) string {
+	switch v := e.(type) {
+	case *FExpr:
+		return v.Name
+	case *Ref:
+		return v.Refs
+	case *Col:
+		if v.Target != nil {
+			return v.Target.Name()
+		}
+	}
+	return fmt.Sprint(e)
+}
+
+func (a *Aggregate) GetOutputField() (Field, error) {
+	if a.OutputField != nil {
+		return a.OutputField, nil
+	}
+	if len(a.Expressions) > 0 && a.Expressions[0] != nil {
+		srcF, err := a.Expressions[0].GetOutputField()
+		if err == nil && srcF != nil {
+			if a.Function == "AVG" {
+				t := srcF.InternalType()
+				if t == "DurationField" || t == "DecimalField" {
+					return srcF, nil
+				}
+				return NewFloatField(""), nil
+			}
+			return srcF, nil
+		}
+	}
+	if a.Function == "AVG" {
+		return NewFloatField(""), nil
+	}
+	return nil, nil
 }
 
 func (a *Aggregate) ContainsAggregate() bool  { return true }
@@ -173,6 +239,17 @@ func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 	if a.Err != nil {
 		return nil, a.Err
 	}
+	if a.Function == "COUNT" && a.HasAggDefault {
+		return nil, dberr.NewFieldError("Count does not allow default.", nil)
+	}
+	if len(a.Expressions) > 0 {
+		if _, isStar := a.Expressions[0].(*Star); isStar && a.Filter != nil {
+			return nil, dberr.NewFieldError("Star cannot be used with filter. Please specify a field.", nil)
+		}
+	}
+	if a.CustomSQL == nil && a.Function != "STRING_AGG" && len(a.Expressions) != 1 {
+		return nil, dberr.NewFieldError(fmt.Sprintf("%s takes exactly 1 argument (%d given)", aggFuncTitle(a.Function), len(a.Expressions)), nil)
+	}
 	cp := *a
 	cp.Expressions = make([]Expression, len(a.Expressions))
 	for i, e := range a.Expressions {
@@ -181,7 +258,8 @@ func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 			return nil, err
 		}
 		if res.ContainsAggregate() {
-			return nil, dberr.NewFieldError(fmt.Sprintf("Cannot compute %s('%s'): aggregate expressions cannot be nested", a.Function, e), nil)
+			lbl := exprLabel(e)
+			return nil, dberr.NewFieldError(fmt.Sprintf("Cannot compute %s('%s'): '%s' is an aggregate", aggFuncTitle(a.Function), lbl, lbl), nil)
 		}
 		cp.Expressions[i] = res
 	}
@@ -215,6 +293,9 @@ func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	if a.Err != nil {
 		return "", nil, a.Err
+	}
+	if a.CustomSQL != nil {
+		return a.CustomSQL(&a.Func, compiler, b)
 	}
 	if len(a.Expressions) == 0 {
 		return "", nil, dberr.NewFieldError("aggregate has no source expression", nil)
@@ -474,7 +555,7 @@ func Sum(expr any, opts ...AggregateOption) *Aggregate {
 
 // Avg returns an AVG(expr) aggregate.
 func Avg(expr any, opts ...AggregateOption) *Aggregate {
-	return newAggregate("AVG", expr, NewFloatField(""), true, opts...)
+	return newAggregate("AVG", expr, nil, true, opts...)
 }
 
 // Min returns a MIN(expr) aggregate.

@@ -71,6 +71,7 @@ type Query struct {
 	Combinator         string // "union", "intersection", "difference"
 	CombinatorAll      bool
 	Subquery           bool
+	IsSummaryOnly      bool
 	OuterQuery         *Query
 	BaseTable          string
 	UsingAlias         string
@@ -704,7 +705,11 @@ func (q *Query) SolveLookupType(arg string, summarize bool) (lookups []string, p
 	for i := len(split); i >= 1; i-- {
 		cand := strings.Join(split[:i], LookupSep)
 		if ann, ok := q.Annotations[cand]; ok {
-			reffedExpr = ann
+			if summarize {
+				reffedExpr = NewRef(cand, ann)
+			} else {
+				reffedExpr = ann
+			}
 			if i == len(split) {
 				return []string{"exact"}, nil, reffedExpr, nil
 			}
@@ -1566,6 +1571,29 @@ func (q *Query) buildFilterPredicate(
 			return nil, nil, err
 		}
 		val = resolvedVal
+	} else if items, ok := sliceToAny(val); ok {
+		hasExpr := false
+		for _, it := range items {
+			if _, isExpr := it.(Expression); isExpr {
+				hasExpr = true
+				break
+			}
+		}
+		if hasExpr {
+			resolvedSlice := make([]any, len(items))
+			for i, it := range items {
+				if expr, isExpr := it.(Expression); isExpr {
+					r, err := expr.ResolveExpression(q, allowJoins, canReuse, summarize, false)
+					if err != nil {
+						return nil, nil, err
+					}
+					resolvedSlice[i] = r
+				} else {
+					resolvedSlice[i] = it
+				}
+			}
+			val = resolvedSlice
+		}
 	}
 
 	var usedJoins []string

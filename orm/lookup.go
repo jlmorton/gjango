@@ -648,17 +648,76 @@ func (l *InLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[string
 	if err != nil {
 		return nil, err
 	}
-	return &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}, nil
+	inL := &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if !inL.RhsIsExpr {
+		if items, ok := sliceToAny(inL.Rhs); ok {
+			hasExpr := false
+			for _, it := range items {
+				if _, isExpr := it.(Expression); isExpr {
+					hasExpr = true
+					break
+				}
+			}
+			if hasExpr {
+				resolved := make([]any, len(items))
+				for i, it := range items {
+					if expr, isExpr := it.(Expression); isExpr {
+						r, err := expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+						if err != nil {
+							return nil, err
+						}
+						resolved[i] = r
+					} else {
+						resolved[i] = it
+					}
+				}
+				inL.Rhs = resolved
+			}
+		}
+	}
+	return inL, nil
 }
 
 func (l *InLookup) RelabeledClone(changeMap map[string]string) Expression {
 	res := l.BuiltinLookup.RelabeledClone(changeMap)
-	return &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	inL := &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if !inL.RhsIsExpr {
+		if items, ok := sliceToAny(inL.Rhs); ok {
+			cloned := make([]any, len(items))
+			changed := false
+			for i, it := range items {
+				if expr, isExpr := it.(Expression); isExpr {
+					cloned[i] = expr.RelabeledClone(changeMap)
+					changed = true
+				} else {
+					cloned[i] = it
+				}
+			}
+			if changed {
+				inL.Rhs = cloned
+			}
+		}
+	}
+	return inL
 }
 
 func (l *InLookup) Clone() Expression {
 	res := l.BuiltinLookup.Clone()
-	return &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	inL := &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if !inL.RhsIsExpr {
+		if items, ok := sliceToAny(inL.Rhs); ok {
+			cloned := make([]any, len(items))
+			for i, it := range items {
+				if expr, isExpr := it.(Expression); isExpr {
+					cloned[i] = expr.Clone()
+				} else {
+					cloned[i] = it
+				}
+			}
+			inL.Rhs = cloned
+		}
+	}
+	return inL
 }
 
 func (l *InLookup) And(other Expression) *WhereNode {

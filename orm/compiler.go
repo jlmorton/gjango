@@ -588,6 +588,57 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				})
 				continue
 			}
+			// Also support ordering by annotation + transforms (e.g. "sum_pages__mod100").
+			parts := strings.Split(fieldPath, LookupSep)
+			matchedAnnTransform := false
+			for pivot := len(parts) - 1; pivot >= 1; pivot-- {
+				cand := strings.Join(parts[:pivot], LookupSep)
+				ann, ok := q.Annotations[cand]
+				if !ok {
+					continue
+				}
+				_, inSelectAnn := c.Annotations[cand]
+				inSelect := inSelectAnn || (q.ValuesMode && containsString(q.ValuesSelect, cand))
+				var baseExpr Expression = ann
+				if inSelect && (ann.ContainsAggregate() || ann.ContainsOverClause()) {
+					baseExpr = NewRef(cand, ann)
+				}
+				allTrOK := true
+				curExpr := baseExpr
+				for _, trName := range parts[pivot:] {
+					var trCtor TransformConstructor
+					var trOK bool
+					if outF, err := curExpr.GetOutputField(); err == nil && outF != nil {
+						trCtor, trOK = outF.GetTransform(trName)
+					}
+					if !trOK {
+						trCtor, trOK = transformRegistryLookup(trName)
+					}
+					if !trOK {
+						allTrOK = false
+						break
+					}
+					curExpr = trCtor(curExpr)
+				}
+				if allTrOK {
+					ob := NewOrderBy(curExpr, desc)
+					sqlStr, params, err := c.Compile(ob)
+					if err != nil {
+						return nil, err
+					}
+					appendItem(OrderByItem{
+						Expr:       ob,
+						SQL:        sqlStr,
+						Params:     params,
+						Descending: desc,
+					})
+					matchedAnnTransform = true
+					break
+				}
+			}
+			if matchedAnnTransform {
+				continue
+			}
 			if _, ok := q.ExtraSelect[fieldPath]; ok {
 				qn := c.Backend.Operations().QuoteName
 				ob := NewOrderBy(NewRawSQL(qn(fieldPath), nil), desc)
@@ -656,6 +707,15 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				Descending: obRes.Descending,
 			})
 		case Expression:
+			if v.ContainsAggregate() {
+				if fExpr, isF := v.(*FExpr); isF {
+					if _, isAnn := q.Annotations[fExpr.Name]; !isAnn {
+						return nil, dberr.NewFieldError(fmt.Sprintf("Using an aggregate in order_by() without also including it in annotate() is not allowed: %v", v), nil)
+					}
+				} else {
+					return nil, dberr.NewFieldError(fmt.Sprintf("Using an aggregate in order_by() without also including it in annotate() is not allowed: %v", v), nil)
+				}
+			}
 			res, err := v.ResolveExpression(q, true, nil, false, false)
 			if err != nil {
 				return nil, err
@@ -771,7 +831,123 @@ func (c *SQLCompiler) findOrderingName(
 	return []*OrderBy{NewOrderBy(expr, !defaultAsc)}, nil
 }
 
-func collectGroupByExprs(e Expression) []Expression {
+func isAliasMultivalued(alias string, outer *Query) bool {
+	if outer == nil || alias == "" {
+		return false
+	}
+	cur := alias
+	for cur != "" {
+		entry, ok := outer.AliasMap[cur]
+		if !ok {
+			return false
+		}
+		j, isJoin := entry.(*Join)
+		if !isJoin {
+			return false
+		}
+		if j.JoinField != nil && (!j.Direct || j.JoinField.InternalType() == "ManyToManyField") {
+			return true
+		}
+		cur = j.ParentAlias
+	}
+	return false
+}
+
+func collectExternalCols(e Expression, outer *Query, out *[]*Col, seen map[string]struct{}) {
+	if e == nil || outer == nil {
+		return
+	}
+	switch v := e.(type) {
+	case *Col:
+		if _, inOuter := outer.AliasMap[v.Alias]; inOuter {
+			key := ""
+			if v.Target != nil {
+				key = v.Alias + "." + v.Target.Column()
+			}
+			if key == "" {
+				*out = append(*out, v)
+			} else if _, dup := seen[key]; !dup {
+				seen[key] = struct{}{}
+				*out = append(*out, v)
+			}
+		}
+	case *Subquery:
+		collectQueryExternalCols(v.Query, outer, out, seen)
+	case *Exists:
+		collectQueryExternalCols(v.Query, outer, out, seen)
+	case *WhereNode:
+		for _, ch := range v.Children {
+			collectExternalCols(ch, outer, out, seen)
+		}
+	case *BuiltinLookup:
+		collectExternalCols(v.Lhs, outer, out, seen)
+		if v.RhsIsExpr {
+			if rhsE, ok := v.Rhs.(Expression); ok {
+				collectExternalCols(rhsE, outer, out, seen)
+			}
+		}
+	case *InLookup:
+		collectExternalCols(v.Lhs, outer, out, seen)
+		if v.RhsIsExpr {
+			if rhsE, ok := v.Rhs.(Expression); ok {
+				collectExternalCols(rhsE, outer, out, seen)
+			}
+		}
+		if items, ok := sliceToAny(v.Rhs); ok {
+			for _, it := range items {
+				if itE, isE := it.(Expression); isE {
+					collectExternalCols(itE, outer, out, seen)
+				}
+			}
+		}
+	default:
+		for _, src := range e.GetSourceExpressions() {
+			collectExternalCols(src, outer, out, seen)
+		}
+	}
+}
+
+func collectQueryExternalCols(q *Query, outer *Query, out *[]*Col, seen map[string]struct{}) {
+	if q == nil || outer == nil {
+		return
+	}
+	for _, s := range q.Select {
+		collectExternalCols(s, outer, out, seen)
+	}
+	for _, k := range q.AnnotationOrder {
+		collectExternalCols(q.Annotations[k], outer, out, seen)
+	}
+	collectExternalCols(q.Where, outer, out, seen)
+	for _, ob := range q.OrderBy {
+		if obExpr, ok := ob.(Expression); ok {
+			collectExternalCols(obExpr, outer, out, seen)
+		}
+	}
+	for _, gb := range q.GroupBy {
+		collectExternalCols(gb, outer, out, seen)
+	}
+}
+
+func subqueryGroupByExprs(wrapper Expression, subq *Query, outer *Query) []Expression {
+	if outer == nil || subq == nil {
+		return []Expression{wrapper}
+	}
+	var extCols []*Col
+	seen := make(map[string]struct{})
+	collectQueryExternalCols(subq, outer, &extCols, seen)
+	for _, col := range extCols {
+		if isAliasMultivalued(col.Alias, outer) {
+			return []Expression{wrapper}
+		}
+	}
+	out := make([]Expression, len(extCols))
+	for i, col := range extCols {
+		out[i] = col
+	}
+	return out
+}
+
+func collectGroupByExprs(e Expression, outer *Query, explicit bool) []Expression {
 	if e == nil {
 		return nil
 	}
@@ -779,9 +955,9 @@ func collectGroupByExprs(e Expression) []Expression {
 	case *Value, *Star, *Aggregate:
 		return nil
 	case *OrderBy:
-		return collectGroupByExprs(v.Expr)
+		return collectGroupByExprs(v.Expr, outer, explicit)
 	case *Ref:
-		return collectGroupByExprs(v.Source)
+		return collectGroupByExprs(v.Source, outer, explicit)
 	case *Window:
 		cols := v.GetGroupByCols()
 		out := make([]Expression, len(cols))
@@ -798,26 +974,59 @@ func collectGroupByExprs(e Expression) []Expression {
 		}
 		var out []Expression
 		for _, src := range v.GetSourceExpressions() {
-			out = append(out, collectGroupByExprs(src)...)
+			out = append(out, collectGroupByExprs(src, outer, explicit)...)
 		}
 		return out
-	case *Col, *RawSQL, *Subquery, *Exists:
+	case *Col, *RawSQL:
 		return []Expression{v}
+	case *Subquery:
+		if explicit {
+			return []Expression{v}
+		}
+		return subqueryGroupByExprs(v, v.Query, outer)
+	case *Exists:
+		if explicit {
+			return []Expression{v}
+		}
+		return subqueryGroupByExprs(v, v.Query, outer)
 	default:
 		if !e.ContainsAggregate() {
 			return []Expression{e}
 		}
 		var out []Expression
 		for _, src := range e.GetSourceExpressions() {
-			out = append(out, collectGroupByExprs(src)...)
+			out = append(out, collectGroupByExprs(src, outer, explicit)...)
 		}
 		return out
 	}
 }
 
+func containsAggregateOrAggRef(e Expression) bool {
+	if e == nil {
+		return false
+	}
+	if e.ContainsAggregate() {
+		return true
+	}
+	if r, ok := e.(*Ref); ok && r != nil {
+		if r.Source != nil && containsAggregateOrAggRef(r.Source) {
+			return true
+		}
+	}
+	for _, src := range e.GetSourceExpressions() {
+		if containsAggregateOrAggRef(src) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetGroupBy computes GROUP BY items when aggregates or explicit GroupBy are present.
 func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem) ([]SelectItem, error) {
 	q := c.Query
+	if q.IsSummaryOnly {
+		return nil, nil
+	}
 	needsGroupBy := q.GroupByAll || len(q.GroupBy) > 0
 	if !needsGroupBy {
 		for _, item := range selectItems {
@@ -837,22 +1046,28 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 	var exprs []Expression
 	if len(q.GroupBy) > 0 {
 		for _, g := range q.GroupBy {
-			exprs = append(exprs, collectGroupByExprs(g)...)
+			exprs = append(exprs, collectGroupByExprs(g, q, true)...)
+		}
+		// Promote any non-aggregate column references inside selected aggregate expressions (e.g. Sum("age") + F("friends__age")).
+		for _, item := range selectItems {
+			if item.Expr != nil && item.Expr.ContainsAggregate() {
+				exprs = append(exprs, collectGroupByExprs(item.Expr, q, false)...)
+			}
 		}
 	} else {
 		for _, item := range selectItems {
-			if item.Expr == nil || item.Expr.ContainsAggregate() {
+			if item.Expr == nil {
 				continue
 			}
-			exprs = append(exprs, collectGroupByExprs(item.Expr)...)
+			exprs = append(exprs, collectGroupByExprs(item.Expr, q, false)...)
 		}
 	}
 
 	for _, ob := range orderBy {
-		if ob.Expr == nil || ob.Expr.ContainsAggregate() {
+		if ob.Expr == nil || containsAggregateOrAggRef(ob.Expr) {
 			continue
 		}
-		exprs = append(exprs, collectGroupByExprs(ob.Expr)...)
+		exprs = append(exprs, collectGroupByExprs(ob.Expr, q, false)...)
 	}
 
 	if len(exprs) == 0 {
@@ -947,6 +1162,11 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	var selectSQLs []string
 	var params []any
 	for _, item := range selItems {
+		if item.Expr != nil {
+			if _, err := item.Expr.GetOutputField(); err != nil {
+				return "", nil, err
+			}
+		}
 		exprSQL, exprParams, err := c.Compile(item.Expr)
 		if err == dberr.ErrEmptyResultSet {
 			if val, ok := emptyResultSetValue(item.Expr); ok {
@@ -2027,10 +2247,11 @@ func (c *SQLAggregateCompiler) AsSQL() (string, []any, error) {
 			return "", nil, err
 		}
 		annSQL, annParams = ann.SelectFormat(c.SQLCompiler, annSQL, annParams)
-		aggSQLs = append(aggSQLs, fmt.Sprintf("%s AS %s", annSQL, qn(k)))
+		aggSQLs = append(aggSQLs, annSQL)
 		params = append(params, annParams...)
 	}
 	c.ColCount = len(aq.AnnotationOrder)
+	_ = qn
 
 	// Recompile inner query if outer aggregates consumed placeholders, so param order matches SQL order.
 	if len(params) > 0 && innerCompiler.ParamCount != c.ParamCount+len(innerParams) {
