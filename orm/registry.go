@@ -16,13 +16,14 @@ var DefaultRegistry = NewRegistry()
 // Registry stores registered ModelMeta definitions and resolves cross-model
 // relations, reverse accessors, and auto-created M2M through tables during Finalize.
 type Registry struct {
-	mu           sync.RWMutex
-	models       []*ModelMeta
-	byLabel      map[string]*ModelMeta
-	byLabelLower map[string]*ModelMeta
-	byTable      map[string]*ModelMeta
-	finalized    bool
-	Config       *Config
+	mu             sync.RWMutex
+	models         []*ModelMeta
+	byLabel        map[string]*ModelMeta
+	byLabelLower   map[string]*ModelMeta
+	byTable        map[string]*ModelMeta
+	finalized      bool
+	modelsNotReady bool
+	Config         *Config
 }
 
 // NewRegistry creates a new isolated model Registry.
@@ -111,6 +112,44 @@ func (r *Registry) IsFinalized() bool {
 	return r.finalized
 }
 
+// ModelsReady reports whether the registry models cache is ready.
+func (r *Registry) ModelsReady() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return !r.modelsNotReady
+}
+
+// SetModelsReady sets whether the registry models cache is ready.
+func (r *Registry) SetModelsReady(ready bool) {
+	r.mu.Lock()
+	r.modelsNotReady = !ready
+	r.mu.Unlock()
+}
+
+// ClearCache clears cached relation trees on all registered models.
+func (r *Registry) ClearCache() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, m := range r.models {
+		if m != nil {
+			m.relationTree = nil
+			m.relationTreePopulated = false
+		}
+	}
+}
+
+func (r *Registry) populateRelationTrees() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, m := range r.models {
+		if m == nil || m.Abstract {
+			continue
+		}
+		m.relationTree = m.GetRelatedObjects(true, true)
+		m.relationTreePopulated = true
+	}
+}
+
 // Finalize resolves proxy chains, inheritance parents, foreign keys, reverse
 // relations (RelatedObjects and ReverseManyToMany), and auto-created M2M through models.
 func (r *Registry) Finalize() error {
@@ -126,6 +165,7 @@ func (r *Registry) Finalize() error {
 		m.RelatedObjects = nil
 		m.ReverseManyToMany = nil
 		m.ReverseGenericRelations = nil
+		m.allReverseGenericRels = nil
 		m.finalized = false
 		m.Normalize()
 	}
@@ -286,11 +326,15 @@ func (r *Registry) Finalize() error {
 				}
 				gr.TargetMeta = resolved
 			}
-			if gr.TargetMeta != nil && gr.RelatedQueryName != "" && !m.Abstract && (gr.SourceMeta == nil || gr.SourceMeta == m) {
-				gr.TargetMeta.ReverseGenericRelations = append(gr.TargetMeta.ReverseGenericRelations, &GenericRel{
+			if gr.TargetMeta != nil && !m.Abstract {
+				rel := &GenericRel{
 					SourceMeta:      m,
 					GenericRelation: gr,
-				})
+				}
+				gr.TargetMeta.allReverseGenericRels = append(gr.TargetMeta.allReverseGenericRels, rel)
+				if gr.RelatedQueryName != "" && (gr.SourceMeta == nil || gr.SourceMeta == m) {
+					gr.TargetMeta.ReverseGenericRelations = append(gr.TargetMeta.ReverseGenericRelations, rel)
+				}
 			}
 		}
 		for _, m2m := range m.ManyToMany {
@@ -304,6 +348,20 @@ func (r *Registry) Finalize() error {
 			}
 			if through != nil {
 				autoThroughs = append(autoThroughs, through)
+			}
+		}
+	}
+
+	for _, m := range initialModels {
+		if !m.Proxy {
+			continue
+		}
+		for _, gr := range m.GenericRelations {
+			if gr != nil && gr.TargetMeta != nil {
+				gr.TargetMeta.allReverseGenericRels = append(gr.TargetMeta.allReverseGenericRels, &GenericRel{
+					SourceMeta:      m,
+					GenericRelation: gr,
+				})
 			}
 		}
 	}
@@ -661,9 +719,9 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 
 	relName := m2m.RelatedName
 	hidden := strings.HasSuffix(relName, "+") || (source == target && m2m.Symmetrical)
-	if !hidden && relName != "" {
+	if relName != "" {
 		relName = formatRelatedName(relName, source)
-	} else if !hidden && relName == "" {
+	} else if !hidden {
 		if source.DefaultRelatedName != "" {
 			relName = formatRelatedName(source.DefaultRelatedName, source)
 		} else {

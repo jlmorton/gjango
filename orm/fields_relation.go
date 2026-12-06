@@ -27,6 +27,7 @@ type RelatedField interface {
 
 // ReverseRelation is implemented by reverse relation descriptors attached to target ModelMeta.RelatedObjects.
 type ReverseRelation interface {
+	Name() string
 	AccessorName() string
 	QueryName() string
 	Field() RelatedField
@@ -1431,6 +1432,7 @@ type ManyToOneRel struct {
 	Hidden           bool
 }
 
+func (r *ManyToOneRel) Name() string { return r.RelName }
 func (r *ManyToOneRel) AccessorName() string {
 	if r.Hidden {
 		return ""
@@ -1509,6 +1511,7 @@ type ManyToManyRel struct {
 	Hidden           bool
 }
 
+func (r *ManyToManyRel) Name() string { return r.RelName }
 func (r *ManyToManyRel) AccessorName() string {
 	if r.Hidden {
 		return ""
