@@ -1030,6 +1030,9 @@ func buildModelData(
 				fmt.Sprintf("%s.CompositePKFields = nil", rm.MetaVar),
 			)
 			(*appWiring)[rm.App.Label] = append((*appWiring)[rm.App.Label], compInit...)
+			(*appWiring)[rm.App.Label] = append((*appWiring)[rm.App.Label],
+				fmt.Sprintf("%s.Normalize()", rm.MetaVar),
+			)
 		}
 	}
 	if !md.IsCompositePK && m.PKField != "" {
@@ -1801,6 +1804,19 @@ func buildFieldOptions(f *ir.FieldIR, isRelation bool, allByLabel map[string]*re
 	}
 	if f.AutoNowAdd {
 		opts = append(opts, "orm.WithAutoNowAdd()")
+	}
+	if f.HasDefault && f.DefaultIsCallable {
+		if builtinExpr, ok := resolveBuiltinCallableDefault(f.DefaultCallableName); ok {
+			if strings.Contains(builtinExpr, "types.") {
+				imps["github.com/jlmorton/gjango/db/types"] = importSpec{Path: "github.com/jlmorton/gjango/db/types"}
+			}
+			if strings.Contains(builtinExpr, "time.") {
+				imps["time"] = importSpec{Path: "time"}
+			}
+			opts = append(opts, fmt.Sprintf("orm.WithDefaultFunc(%s)", builtinExpr))
+		} else {
+			opts = append(opts, "func(bf *orm.BaseField) { bf.HasDefaultVal = true }")
+		}
 	}
 	if f.HasDefault && !f.DefaultIsCallable && f.Default != nil {
 		if f.Default.Kind == "null" {

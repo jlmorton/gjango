@@ -79,6 +79,7 @@ func WithSetThroughDefaults(defaults KV) RelatedSetOption {
 // matching Django 5.2's reverse many-to-one RelatedManager.
 type RelatedManager struct {
 	db          *conn.DB
+	usingAlias  string
 	instance    Model
 	rel         *ManyToOneRel
 	relField    RelatedField
@@ -89,6 +90,40 @@ type RelatedManager struct {
 	targetKey   string
 	cacheName   string
 	mgrCfg      relatedManagerConfig
+}
+
+// Using returns a copy of m bound to the specified connection alias.
+func (m *RelatedManager) Using(alias string) *RelatedManager {
+	cp := *m
+	cp.usingAlias = alias
+	return &cp
+}
+
+// UsingDB returns a copy of m bound to db.
+func (m *RelatedManager) UsingDB(db *conn.DB) *RelatedManager {
+	cp := *m
+	cp.db = db
+	if db != nil {
+		cp.usingAlias = db.Alias()
+	} else {
+		cp.usingAlias = ""
+	}
+	return &cp
+}
+
+func (m *RelatedManager) resolveDB(isWrite bool) (*conn.DB, error) {
+	return resolveRoutedDB(m.db, nil, m.usingAlias, m.rel.RelatedModel(), isWrite, m.instance)
+}
+
+func (m *RelatedManager) targetQS(isWrite bool) *QuerySet[Model] {
+	qs := buildRelatedManagerTargetQS(m.db, m.rel.RelatedModel(), m.mgrCfg)
+	qs.hintInstance = m.instance
+	if m.usingAlias != "" {
+		qs = qs.Using(m.usingAlias)
+	} else if isWrite {
+		qs.forWrite = true
+	}
+	return qs
 }
 
 // NewRelatedManager constructs a RelatedManager for instance and reverse relation rel.
@@ -224,7 +259,7 @@ func (m *RelatedManager) removePrefetchedObjects() {
 // GetQuerySet returns a QuerySet[Model] scoped to instances pointing at m.instance,
 // reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
 func (m *RelatedManager) GetQuerySet() *QuerySet[Model] {
-	qs := buildRelatedManagerTargetQS(m.db, m.rel.RelatedModel(), m.mgrCfg)
+	qs := m.targetQS(false)
 	if m.mgrCfg.managerFilter == nil && !m.mgrCfg.isBase {
 		if cached, ok := m.instance.State().Prefetched(m.cacheName); ok {
 			qs.resultCache = append([]Model(nil), cached...)
@@ -276,6 +311,16 @@ func (m *RelatedManager) Count(ctx context.Context) (int64, error) {
 func (m *RelatedManager) Exists(ctx context.Context) (bool, error) {
 	return m.GetQuerySet().Exists(ctx)
 }
+func (m *RelatedManager) Update(ctx context.Context, updates KV) (int64, error) {
+	qs := m.GetQuerySet()
+	qs.forWrite = true
+	return qs.Update(ctx, updates)
+}
+func (m *RelatedManager) Delete(ctx context.Context) (int64, map[string]int64, error) {
+	qs := m.GetQuerySet()
+	qs.forWrite = true
+	return qs.Delete(ctx)
+}
 
 // Add associates objs with m.instance by setting their ForeignKey and updating the database.
 func (m *RelatedManager) Add(ctx context.Context, objs ...Model) error {
@@ -297,6 +342,9 @@ func (m *RelatedManager) AddWithOptions(ctx context.Context, objs []Model, bulk 
 		if obj == nil || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 			return dberr.NewFieldError(fmt.Sprintf("%q instance expected, got %T", m.rel.RelatedModel().ObjectName, obj), nil)
 		}
+		if err := CheckRelationAllowed(obj, m.instance); err != nil {
+			return err
+		}
 		if m.fo != nil {
 			return setForeignObjectField(obj, m.fo, m.instance)
 		}
@@ -307,14 +355,20 @@ func (m *RelatedManager) AddWithOptions(ctx context.Context, objs []Model, bulk 
 		return nil
 	}
 
+	writeDB, err := m.resolveDB(true)
+	if err != nil {
+		return err
+	}
+
 	if bulk {
+		writeAlias := dbAliasOrDefault(writeDB)
 		pks := make([]any, 0, len(objs))
 		for _, obj := range objs {
 			if err := checkAndSet(obj); err != nil {
 				return err
 			}
-			if obj.State().Adding || !isModelPKSet(obj, obj.ModelMeta()) {
-				return dberr.NewFieldError("instance isn't saved. Use bulk=false or save the object first.", nil)
+			if obj.State().Adding || !isModelPKSet(obj, obj.ModelMeta()) || ResolveModelDBAlias(obj) != writeAlias {
+				return dberr.NewFieldError(fmt.Sprintf("%v instance isn't saved. Use bulk=False or save the object first.", obj), nil)
 			}
 			pks = append(pks, obj.PK())
 		}
@@ -336,19 +390,19 @@ func (m *RelatedManager) AddWithOptions(ctx context.Context, objs []Model, bulk 
 		} else {
 			updatesKV[m.fk.Name()] = m.instance
 		}
-		_, err := NewQuerySet[Model](m.db, m.rel.RelatedModel()).
+		_, err := m.targetQS(true).Using(writeAlias).
 			Filter(KV{"pk__in": pks}).
 			Update(ctx, updatesKV)
 		return err
 	}
 
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		for _, obj := range objs {
 			if err := checkAndSet(obj); err != nil {
 				return err
 			}
-			if err := Save(txCtx, m.db, obj); err != nil {
+			if err := Save(txCtx, writeDB, obj); err != nil {
 				return err
 			}
 		}
@@ -397,7 +451,8 @@ func (m *RelatedManager) RemoveWithOptions(ctx context.Context, objs []Model, bu
 		}
 		oldIDs = append(oldIDs, obj.PK())
 	}
-	cleared, err := m.clearQuerySet(ctx, m.GetQuerySet().Filter(KV{"pk__in": oldIDs}), bulk)
+	remQS := m.targetQS(true).Filter(KV{"pk__in": oldIDs})
+	cleared, err := m.clearQuerySet(ctx, remQS, bulk)
 	if err != nil {
 		return err
 	}
@@ -430,7 +485,7 @@ func (m *RelatedManager) ClearWithOptions(ctx context.Context, bulk bool) error 
 	if err := m.checkFKVal(); err != nil {
 		return err
 	}
-	_, err := m.clearQuerySet(ctx, m.GetQuerySet(), bulk)
+	_, err := m.clearQuerySet(ctx, m.targetQS(true), bulk)
 	return err
 }
 
@@ -472,9 +527,13 @@ func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model],
 	if err != nil {
 		return nil, err
 	}
+	writeDB, wErr := m.resolveDB(true)
+	if wErr != nil {
+		return nil, wErr
+	}
 	cleared := make(map[string]struct{}, len(objs))
 	spFalse := false
-	err = conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	err = conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		for _, obj := range objs {
 			if m.fo != nil {
 				if err := setForeignObjectField(obj, m.fo, nil); err != nil {
@@ -485,7 +544,7 @@ func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model],
 				for _, p := range m.fo.RelatedFields() {
 					uFields = append(uFields, p[0].Name())
 				}
-				if err := Save(txCtx, m.db, obj, WithUpdateFields(uFields...)); err != nil {
+				if err := Save(txCtx, writeDB, obj, WithUpdateFields(uFields...)); err != nil {
 					return err
 				}
 			} else {
@@ -493,7 +552,7 @@ func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model],
 					return err
 				}
 				obj.State().DeleteCachedField(m.fk.Name())
-				if err := Save(txCtx, m.db, obj, WithUpdateFields(m.fk.Name())); err != nil {
+				if err := Save(txCtx, writeDB, obj, WithUpdateFields(m.fk.Name())); err != nil {
 					return err
 				}
 			}
@@ -517,19 +576,23 @@ func (m *RelatedManager) Set(ctx context.Context, objs []Model, opts ...RelatedS
 		}
 	}
 	copied := append([]Model(nil), objs...)
-	if !m.fk.IsNull() {
+	if !m.relField.IsNull() {
 		return m.AddWithOptions(ctx, copied, cfg.bulk)
 	}
 
+	writeDB, err := m.resolveDB(true)
+	if err != nil {
+		return err
+	}
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		if cfg.clear {
 			if err := m.ClearWithOptions(txCtx, cfg.bulk); err != nil {
 				return err
 			}
 			return m.AddWithOptions(txCtx, copied, cfg.bulk)
 		}
-		existing, err := m.All().Fetch(txCtx)
+		existing, err := m.targetQS(true).Fetch(txCtx)
 		if err != nil {
 			return err
 		}
@@ -567,8 +630,8 @@ func (m *RelatedManager) Create(ctx context.Context, attrs KV) (Model, error) {
 	m.removePrefetchedObjects()
 	merged := make(KV, len(attrs)+1)
 	maps.Copy(merged, attrs)
-	merged[m.fk.Name()] = m.instance
-	return NewQuerySet[Model](m.db, m.rel.RelatedModel()).Create(ctx, merged)
+	merged[m.relField.Name()] = m.instance
+	return m.targetQS(true).Create(ctx, merged)
 }
 
 // GetOrCreate looks up or creates a related object pointing to m.instance.
@@ -578,8 +641,8 @@ func (m *RelatedManager) GetOrCreate(ctx context.Context, params KV, opts ...Get
 	}
 	merged := make(KV, len(params)+1)
 	maps.Copy(merged, params)
-	merged[m.fk.Name()] = m.instance
-	obj, created, err := NewQuerySet[Model](m.db, m.rel.RelatedModel()).GetOrCreate(ctx, merged, opts...)
+	merged[m.relField.Name()] = m.instance
+	obj, created, err := m.targetQS(true).GetOrCreate(ctx, merged, opts...)
 	if err == nil && created {
 		m.removePrefetchedObjects()
 	}
@@ -593,8 +656,8 @@ func (m *RelatedManager) UpdateOrCreate(ctx context.Context, params KV, opts ...
 	}
 	merged := make(KV, len(params)+1)
 	maps.Copy(merged, params)
-	merged[m.fk.Name()] = m.instance
-	obj, created, err := NewQuerySet[Model](m.db, m.rel.RelatedModel()).UpdateOrCreate(ctx, merged, opts...)
+	merged[m.relField.Name()] = m.instance
+	obj, created, err := m.targetQS(true).UpdateOrCreate(ctx, merged, opts...)
 	if err == nil {
 		m.removePrefetchedObjects()
 	}
@@ -607,6 +670,7 @@ func (m *RelatedManager) UpdateOrCreate(ctx context.Context, params KV, opts ...
 // custom through models and symmetrical self-referential M2M relations.
 type ManyRelatedManager struct {
 	db                *conn.DB
+	usingAlias        string
 	instance          Model
 	rel               *ManyToManyRel
 	m2m               *ManyToManyField
@@ -623,6 +687,50 @@ type ManyRelatedManager struct {
 	coreFilters       KV
 	sourceVal         any
 	mgrCfg            relatedManagerConfig
+}
+
+// Using returns a copy of m bound to the specified connection alias.
+func (m *ManyRelatedManager) Using(alias string) *ManyRelatedManager {
+	cp := *m
+	cp.usingAlias = alias
+	return &cp
+}
+
+// UsingDB returns a copy of m bound to db.
+func (m *ManyRelatedManager) UsingDB(db *conn.DB) *ManyRelatedManager {
+	cp := *m
+	cp.db = db
+	if db != nil {
+		cp.usingAlias = db.Alias()
+	} else {
+		cp.usingAlias = ""
+	}
+	return &cp
+}
+
+func (m *ManyRelatedManager) resolveThroughDB(isWrite bool) (*conn.DB, error) {
+	return resolveRoutedDB(m.db, nil, m.usingAlias, m.through, isWrite, m.instance)
+}
+
+func (m *ManyRelatedManager) checkModelsAllowed(objs []any) error {
+	for _, raw := range objs {
+		mod, ok := raw.(Model)
+		if !ok || mod == nil || isNilModel(mod) {
+			continue
+		}
+		allowed, err := DefaultRouter().AllowRelation(m.instance, mod, nil)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return dberr.NewFieldError(
+				fmt.Sprintf("Cannot add %q: instance is on database %q, value is on database %q",
+					fmt.Sprint(mod), ResolveModelDBAlias(m.instance), ResolveModelDBAlias(mod)),
+				nil,
+			)
+		}
+	}
+	return nil
 }
 
 // NewManyRelatedManager constructs a forward ManyRelatedManager for instance and m2m field.
@@ -802,6 +910,10 @@ func (m *ManyRelatedManager) WithManagerFilter(fn func(*QuerySet[Model]) *QueryS
 // reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
 func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 	qs := buildRelatedManagerTargetQS(m.db, m.targetModel, m.mgrCfg)
+	qs.hintInstance = m.instance
+	if m.usingAlias != "" {
+		qs = qs.Using(m.usingAlias)
+	}
 	if m.mgrCfg.managerFilter == nil && !m.mgrCfg.isBase {
 		if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
 			qs.resultCache = append([]Model(nil), cached...)
@@ -811,6 +923,18 @@ func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 		}
 	}
 	return qs.nextIsSticky().Filter(m.coreFilters)
+}
+
+func (m *ManyRelatedManager) Update(ctx context.Context, updates KV) (int64, error) {
+	qs := m.GetQuerySet()
+	qs.forWrite = true
+	return qs.Update(ctx, updates)
+}
+
+func (m *ManyRelatedManager) Delete(ctx context.Context) (int64, map[string]int64, error) {
+	qs := m.GetQuerySet()
+	qs.forWrite = true
+	return qs.Delete(ctx)
 }
 
 func (m *ManyRelatedManager) All() *QuerySet[Model]                  { return m.GetQuerySet() }
@@ -839,6 +963,10 @@ func (m *ManyRelatedManager) constrainedTarget() *QuerySet[Model] {
 		return nil
 	}
 	qs := NewQuerySet[Model](m.db, m.through).Filter(KV{m.sourceFieldName: m.sourceVal})
+	qs.hintInstance = m.instance
+	if m.usingAlias != "" {
+		qs = qs.Using(m.usingAlias)
+	}
 	if m.targetField.IsNull() {
 		qs = qs.Filter(KV{m.targetFieldName + LookupSep + "isnull": false})
 	}
@@ -895,17 +1023,24 @@ func (m *ManyRelatedManager) AddWithDefaults(ctx context.Context, throughDefault
 	if !srcOK || !tgtOK {
 		return dberr.NewFieldError("Cannot use Add() on a ManyToManyField backed by ForeignObject; create through model instances directly.", nil)
 	}
+	if err := m.checkModelsAllowed(objs); err != nil {
+		return err
+	}
 	if _, err := m.extractTargetIDs(tgtFK, objs); err != nil {
+		return err
+	}
+	writeDB, err := m.resolveThroughDB(true)
+	if err != nil {
 		return err
 	}
 	m.removePrefetchedObjects()
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
-		if err := m.addItems(txCtx, srcFK, tgtFK, m.sourceVal, throughDefaults, objs); err != nil {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		if err := m.addItemsToDB(txCtx, writeDB, srcFK, tgtFK, m.sourceVal, throughDefaults, objs); err != nil {
 			return err
 		}
 		if m.symmetrical {
-			if err := m.addItems(txCtx, tgtFK, srcFK, m.sourceVal, throughDefaults, objs); err != nil {
+			if err := m.addItemsToDB(txCtx, writeDB, tgtFK, srcFK, m.sourceVal, throughDefaults, objs); err != nil {
 				return err
 			}
 		}
@@ -985,21 +1120,28 @@ func (m *ManyRelatedManager) dbAlias() string {
 	return ""
 }
 
-func (m *ManyRelatedManager) newM2MEvent(ctx context.Context, action string, pkSet []any) M2MChangedEvent {
+func (m *ManyRelatedManager) newM2MEvent(ctx context.Context, db *conn.DB, action string, pkSet []any) M2MChangedEvent {
+	if db == nil {
+		db = m.db
+	}
+	alias := ""
+	if db != nil {
+		alias = dbAliasOrDefault(db)
+	}
 	return M2MChangedEvent{
 		Ctx:      ctx,
-		DB:       m.db,
+		DB:       db,
 		Sender:   m.through,
 		Instance: m.instance,
 		Action:   action,
 		Reverse:  m.reverse,
 		Model:    m.targetModel,
 		PKSet:    pkSet,
-		Using:    m.dbAlias(),
+		Using:    alias,
 	}
 }
 
-func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *ForeignKey, srcVal any, throughDefaults KV, objs []any) error {
+func (m *ManyRelatedManager) addItemsToDB(ctx context.Context, db *conn.DB, srcFK, tgtFK *ForeignKey, srcVal any, throughDefaults KV, objs []any) error {
 	targetIDs, err := m.extractTargetIDs(tgtFK, objs)
 	if err != nil {
 		return err
@@ -1009,7 +1151,7 @@ func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *Foreign
 	}
 
 	resolvedDefaults := resolveCallablesKV(throughDefaults)
-	canIgnore := m.through.AutoCreated && m.db != nil && m.db.Features() != nil && m.db.Features().SupportsIgnoreConflicts() && len(resolvedDefaults) == 0
+	canIgnore := m.through.AutoCreated && db != nil && db.Features() != nil && db.Features().SupportsIgnoreConflicts() && len(resolvedDefaults) == 0
 	mustSendSignals := hasM2MChangedListeners(m.through) && m.sourceFieldName == srcFK.Name()
 	canFastAdd := canIgnore && !mustSendSignals
 
@@ -1017,7 +1159,10 @@ func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *Foreign
 	if canFastAdd {
 		toInsert = targetIDs
 	} else {
-		existingVals, err := NewQuerySet[Model](m.db, m.through).
+		throughQS := NewQuerySet[Model](db, m.through)
+		throughQS.hintInstance = m.instance
+		throughQS.forWrite = true
+		existingVals, err := throughQS.
 			Filter(KV{srcFK.Name(): srcVal, tgtFK.Name() + LookupSep + "in": targetIDs}).
 			ValuesListFlat(ctx, tgtFK.Attname())
 		if err != nil {
@@ -1036,7 +1181,7 @@ func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *Foreign
 	}
 
 	if mustSendSignals {
-		if err := sendM2MChanged(m.newM2MEvent(ctx, "pre_add", toInsert)); err != nil {
+		if err := sendM2MChanged(m.newM2MEvent(ctx, db, "pre_add", toInsert)); err != nil {
 			return err
 		}
 	}
@@ -1081,13 +1226,16 @@ func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *Foreign
 		if canIgnore {
 			opts = append(opts, WithIgnoreConflicts())
 		}
-		if _, err := NewQuerySet[Model](m.db, m.through).BulkCreate(ctx, rows, opts...); err != nil {
+		bulkQS := NewQuerySet[Model](db, m.through)
+		bulkQS.hintInstance = m.instance
+		bulkQS.forWrite = true
+		if _, err := bulkQS.BulkCreate(ctx, rows, opts...); err != nil {
 			return err
 		}
 	}
 
 	if mustSendSignals {
-		return sendM2MChanged(m.newM2MEvent(ctx, "post_add", toInsert))
+		return sendM2MChanged(m.newM2MEvent(ctx, db, "post_add", toInsert))
 	}
 	return nil
 }
@@ -1141,6 +1289,9 @@ func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 	if !ok {
 		return dberr.NewFieldError("Cannot use Remove() on a ManyToManyField backed by ForeignObject.", nil)
 	}
+	if err := m.checkModelsAllowed(objs); err != nil {
+		return err
+	}
 	m.removePrefetchedObjects()
 	ids, err := m.extractTargetIDs(tgtFK, objs)
 	if err != nil {
@@ -1149,8 +1300,12 @@ func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	writeDB, err := m.resolveThroughDB(true)
+	if err != nil {
+		return err
+	}
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		if m.hasTargetManagerFilter() {
 			visible, vErr := m.visibleTargetIDs(txCtx, ids)
 			if vErr != nil {
@@ -1163,16 +1318,19 @@ func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 		}
 		mustSendSignals := hasM2MChangedListeners(m.through)
 		if mustSendSignals {
-			if err := sendM2MChanged(m.newM2MEvent(txCtx, "pre_remove", ids)); err != nil {
+			if err := sendM2MChanged(m.newM2MEvent(txCtx, writeDB, "pre_remove", ids)); err != nil {
 				return err
 			}
 		}
 		filters := m.buildRemoveFilters(ids)
-		if _, _, err := NewQuerySet[Model](m.db, m.through).Filter(filters).Delete(txCtx); err != nil {
+		delQS := NewQuerySet[Model](writeDB, m.through)
+		delQS.hintInstance = m.instance
+		delQS.forWrite = true
+		if _, _, err := delQS.Filter(filters).Delete(txCtx); err != nil {
 			return err
 		}
 		if mustSendSignals {
-			return sendM2MChanged(m.newM2MEvent(txCtx, "post_remove", ids))
+			return sendM2MChanged(m.newM2MEvent(txCtx, writeDB, "post_remove", ids))
 		}
 		return nil
 	})
@@ -1180,8 +1338,12 @@ func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 
 // Clear removes all M2M links for m.instance.
 func (m *ManyRelatedManager) Clear(ctx context.Context) error {
+	writeDB, err := m.resolveThroughDB(true)
+	if err != nil {
+		return err
+	}
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		m.removePrefetchedObjects()
 		var ids []any
 		if m.hasTargetManagerFilter() {
@@ -1196,16 +1358,19 @@ func (m *ManyRelatedManager) Clear(ctx context.Context) error {
 		}
 		mustSendSignals := hasM2MChangedListeners(m.through)
 		if mustSendSignals {
-			if err := sendM2MChanged(m.newM2MEvent(txCtx, "pre_clear", nil)); err != nil {
+			if err := sendM2MChanged(m.newM2MEvent(txCtx, writeDB, "pre_clear", nil)); err != nil {
 				return err
 			}
 		}
 		filters := m.buildRemoveFilters(ids)
-		if _, _, err := NewQuerySet[Model](m.db, m.through).Filter(filters).Delete(txCtx); err != nil {
+		delQS := NewQuerySet[Model](writeDB, m.through)
+		delQS.hintInstance = m.instance
+		delQS.forWrite = true
+		if _, _, err := delQS.Filter(filters).Delete(txCtx); err != nil {
 			return err
 		}
 		if mustSendSignals {
-			return sendM2MChanged(m.newM2MEvent(txCtx, "post_clear", nil))
+			return sendM2MChanged(m.newM2MEvent(txCtx, writeDB, "post_clear", nil))
 		}
 		return nil
 	})
@@ -1224,13 +1389,20 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 	if !ok {
 		return dberr.NewFieldError("Cannot use Set() on a ManyToManyField backed by ForeignObject.", nil)
 	}
+	if err := m.checkModelsAllowed(copied); err != nil {
+		return err
+	}
 	newIDs, err := m.extractTargetIDs(tgtFK, copied)
+	if err != nil {
+		return err
+	}
+	writeDB, err := m.resolveThroughDB(true)
 	if err != nil {
 		return err
 	}
 	m.removePrefetchedObjects()
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		if cfg.clear {
 			if err := m.Clear(txCtx); err != nil {
 				return err
@@ -1243,7 +1415,9 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 		if targetRH != nil {
 			targetAtt = targetRH.Attname()
 		}
-		oldVals, err := m.GetQuerySet().ValuesListFlat(txCtx, targetAtt)
+		targetQS := m.GetQuerySet()
+		targetQS.forWrite = true
+		oldVals, err := targetQS.ValuesListFlat(txCtx, targetAtt)
 		if err != nil {
 			return err
 		}
@@ -1282,11 +1456,18 @@ func (m *ManyRelatedManager) Create(ctx context.Context, attrs KV, opts ...GetOr
 			opt(&cfg)
 		}
 	}
+	writeDB, err := resolveRoutedDB(m.db, nil, m.usingAlias, m.targetModel, true, m.instance)
+	if err != nil {
+		return nil, err
+	}
 	var newObj Model
 	spFalse := false
-	err := conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	err = conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		var cErr error
-		newObj, cErr = NewQuerySet[Model](m.db, m.targetModel).Create(txCtx, attrs)
+		cQS := NewQuerySet[Model](writeDB, m.targetModel)
+		cQS.hintInstance = m.instance
+		cQS.forWrite = true
+		newObj, cErr = cQS.Create(txCtx, attrs)
 		if cErr != nil {
 			return cErr
 		}
@@ -1306,7 +1487,13 @@ func (m *ManyRelatedManager) GetOrCreate(ctx context.Context, params KV, opts ..
 			opt(&cfg)
 		}
 	}
-	obj, created, err := m.GetQuerySet().GetOrCreate(ctx, params, opts...)
+	writeDB, err := resolveRoutedDB(m.db, nil, m.usingAlias, m.instance.ModelMeta(), true, m.instance)
+	if err != nil {
+		return nil, false, err
+	}
+	qs := m.GetQuerySet().Using(dbAliasOrDefault(writeDB))
+	qs.forWrite = true
+	obj, created, err := qs.GetOrCreate(ctx, params, opts...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1326,7 +1513,13 @@ func (m *ManyRelatedManager) UpdateOrCreate(ctx context.Context, params KV, opts
 			opt(&cfg)
 		}
 	}
-	obj, created, err := m.GetQuerySet().UpdateOrCreate(ctx, params, opts...)
+	writeDB, err := resolveRoutedDB(m.db, nil, m.usingAlias, m.instance.ModelMeta(), true, m.instance)
+	if err != nil {
+		return nil, false, err
+	}
+	qs := m.GetQuerySet().Using(dbAliasOrDefault(writeDB))
+	qs.forWrite = true
+	obj, created, err := qs.UpdateOrCreate(ctx, params, opts...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1343,12 +1536,47 @@ func (m *ManyRelatedManager) UpdateOrCreate(ctx context.Context, params KV, opts
 // GenericRelatedObjectManager manages the one-to-many relation created by a GenericRelation.
 type GenericRelatedObjectManager struct {
 	db                *conn.DB
+	usingAlias        string
 	instance          Model
 	gr                *GenericRelation
 	targetMeta        *ModelMeta
 	ctSource          *ModelMeta
 	prefetchCacheName string
 	mgrCfg            relatedManagerConfig
+}
+
+// Using returns a copy of m bound to the specified connection alias.
+func (m *GenericRelatedObjectManager) Using(alias string) *GenericRelatedObjectManager {
+	cp := *m
+	cp.usingAlias = alias
+	return &cp
+}
+
+// UsingDB returns a copy of m bound to db.
+func (m *GenericRelatedObjectManager) UsingDB(db *conn.DB) *GenericRelatedObjectManager {
+	cp := *m
+	cp.db = db
+	if db != nil {
+		cp.usingAlias = db.Alias()
+	} else {
+		cp.usingAlias = ""
+	}
+	return &cp
+}
+
+func (m *GenericRelatedObjectManager) resolveTargetDB(isWrite bool) (*conn.DB, error) {
+	return resolveRoutedDB(m.db, nil, m.usingAlias, m.targetMeta, isWrite, m.instance)
+}
+
+func (m *GenericRelatedObjectManager) targetQS(isWrite bool) *QuerySet[Model] {
+	qs := buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg)
+	qs.hintInstance = m.instance
+	if m.usingAlias != "" {
+		qs = qs.Using(m.usingAlias)
+	} else if isWrite {
+		qs.forWrite = true
+	}
+	return qs
 }
 
 // NewGenericRelatedManager constructs a GenericRelatedObjectManager for instance and gr.
@@ -1440,13 +1668,17 @@ func (m *GenericRelatedObjectManager) resolveCT(ctx context.Context) (*ContentTy
 	if m.db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
-	return GetOrCreateContentTypeForModel(ctx, m.db, m.ctSource)
+	ctDB, err := resolveRoutedDB(m.db, nil, m.usingAlias, ContentTypeMeta, false, m.instance)
+	if err != nil {
+		return nil, err
+	}
+	return GetOrCreateContentTypeForModel(ctx, ctDB, m.ctSource)
 }
 
 // GetQuerySet returns a QuerySet[Model] scoped to related target objects,
 // reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
 func (m *GenericRelatedObjectManager) GetQuerySet() *QuerySet[Model] {
-	qs := buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg)
+	qs := m.targetQS(false)
 	if m.mgrCfg.managerFilter == nil && !m.mgrCfg.isBase {
 		if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
 			qs.resultCache = append([]Model(nil), cached...)
@@ -1534,27 +1766,36 @@ func (m *GenericRelatedObjectManager) Add(ctx context.Context, args ...any) erro
 		if obj == nil || isNilModel(obj) || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 			return dberr.NewFieldError(fmt.Sprintf("'%s' instance expected, got %T", m.targetMeta.ObjectName, obj), nil)
 		}
+		if err := CheckRelationAllowed(obj, m.instance); err != nil {
+			return err
+		}
 		if err := obj.SetFieldValue(m.gr.ContentTypeFieldName, ct.ID); err != nil {
 			return err
 		}
 		return obj.SetFieldValue(m.gr.ObjectIDFieldName, m.instance.PK())
 	}
 
+	writeDB, err := m.resolveTargetDB(true)
+	if err != nil {
+		return err
+	}
+
 	if cfg.bulk {
+		writeAlias := dbAliasOrDefault(writeDB)
 		pks := make([]any, 0, len(objs))
 		for _, obj := range objs {
 			if obj == nil || isNilModel(obj) || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 				return dberr.NewFieldError(fmt.Sprintf("'%s' instance expected, got %T", m.targetMeta.ObjectName, obj), nil)
 			}
-			if obj.State().Adding || !isModelPKSetForRelation(obj, obj.ModelMeta()) {
-				return dberr.NewFieldError(fmt.Sprintf("%v instance isn't saved. Use bulk=False or save the object first.", obj), nil)
-			}
 			if err := checkAndSet(obj); err != nil {
 				return err
 			}
+			if obj.State().Adding || !isModelPKSetForRelation(obj, obj.ModelMeta()) || ResolveModelDBAlias(obj) != writeAlias {
+				return dberr.NewFieldError(fmt.Sprintf("%v instance isn't saved. Use bulk=False or save the object first.", obj), nil)
+			}
 			pks = append(pks, obj.PK())
 		}
-		_, err := NewBaseManager[Model](m.db, m.targetMeta).
+		_, err := m.targetQS(true).Using(writeAlias).
 			Filter(KV{"pk__in": pks}).
 			Update(ctx, KV{
 				m.ctAttname():          ct.ID,
@@ -1564,12 +1805,12 @@ func (m *GenericRelatedObjectManager) Add(ctx context.Context, args ...any) erro
 	}
 
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		for _, obj := range objs {
 			if err := checkAndSet(obj); err != nil {
 				return err
 			}
-			if err := Save(txCtx, m.db, obj); err != nil {
+			if err := Save(txCtx, writeDB, obj); err != nil {
 				return err
 			}
 		}
@@ -1579,6 +1820,7 @@ func (m *GenericRelatedObjectManager) Add(ctx context.Context, args ...any) erro
 
 func (m *GenericRelatedObjectManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model], bulk bool) error {
 	m.removePrefetchedObjects()
+	qs.forWrite = true
 	if bulk {
 		_, _, err := qs.Delete(ctx)
 		return err
@@ -1587,10 +1829,14 @@ func (m *GenericRelatedObjectManager) clearQuerySet(ctx context.Context, qs *Que
 	if err != nil {
 		return err
 	}
+	writeDB, wErr := m.resolveTargetDB(true)
+	if wErr != nil {
+		return wErr
+	}
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		for _, obj := range objs {
-			if _, _, err := Delete(txCtx, m.db, obj); err != nil {
+			if _, _, err := Delete(txCtx, writeDB, obj); err != nil {
 				return err
 			}
 		}
@@ -1643,8 +1889,12 @@ func (m *GenericRelatedObjectManager) Set(ctx context.Context, objs []Model, opt
 	}
 	copied := append([]Model(nil), objs...)
 	m.removePrefetchedObjects()
+	writeDB, wErr := m.resolveTargetDB(true)
+	if wErr != nil {
+		return wErr
+	}
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	return conn.Atomic(ctx, writeDB, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		if cfg.clear {
 			if err := m.Clear(txCtx, WithBulk(cfg.bulk)); err != nil {
 				return err
@@ -1706,7 +1956,7 @@ func (m *GenericRelatedObjectManager) Create(ctx context.Context, attrs KV) (Mod
 	maps.Copy(merged, attrs)
 	merged[m.ctAttname()] = ct.ID
 	merged[m.gr.ObjectIDFieldName] = m.instance.PK()
-	return buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg).Create(ctx, merged)
+	return m.targetQS(true).Create(ctx, merged)
 }
 
 // GetOrCreate looks up or creates a target object associated with m.instance.
@@ -1719,7 +1969,7 @@ func (m *GenericRelatedObjectManager) GetOrCreate(ctx context.Context, params KV
 	maps.Copy(merged, params)
 	merged[m.ctAttname()] = ct.ID
 	merged[m.gr.ObjectIDFieldName] = m.instance.PK()
-	obj, created, err := buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg).GetOrCreate(ctx, merged, opts...)
+	obj, created, err := m.targetQS(true).GetOrCreate(ctx, merged, opts...)
 	if err == nil && created {
 		m.removePrefetchedObjects()
 	}
@@ -1736,7 +1986,7 @@ func (m *GenericRelatedObjectManager) UpdateOrCreate(ctx context.Context, params
 	maps.Copy(merged, params)
 	merged[m.ctAttname()] = ct.ID
 	merged[m.gr.ObjectIDFieldName] = m.instance.PK()
-	obj, created, err := buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg).UpdateOrCreate(ctx, merged, opts...)
+	obj, created, err := m.targetQS(true).UpdateOrCreate(ctx, merged, opts...)
 	if err == nil {
 		m.removePrefetchedObjects()
 	}

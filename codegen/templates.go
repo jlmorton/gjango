@@ -155,9 +155,20 @@ func (m *{{ .StructName }}) PK() any {
 // SetPK sets the primary key value of {{ .StructName }}.
 func (m *{{ .StructName }}) SetPK(val any) error {
 {{- if .IsCompositePK }}
-	vals, ok := val.([]any)
-	if !ok || len(vals) != {{ len .PKGoFields }} {
-		return dberr.NewFieldError("composite primary key requires slice matching CompositePKFields length", nil)
+	if val == nil {
+		{{- range $pk := .PKGoFields }}
+		if err := m.SetFieldValue({{ printf "%q" $pk.Attname }}, nil); err != nil {
+			return err
+		}
+		{{- end }}
+		return nil
+	}
+	vals, ok := orm.ToTupleAnySlice(val)
+	if !ok {
+		return dberr.NewFieldError("'pk' must be a list or a tuple.", nil)
+	}
+	if len(vals) != {{ len .PKGoFields }} {
+		return dberr.NewFieldError("'pk' must have {{ len .PKGoFields }} elements.", nil)
 	}
 	{{- range $i, $pk := .PKGoFields }}
 	if err := m.SetFieldValue({{ printf "%q" $pk.Attname }}, vals[{{ $i }}]); err != nil {
@@ -341,6 +352,17 @@ func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .TargetType }}) {
 	{{- end }}
 }
 
+// {{ .SetMethod }}Checked sets the related {{ .TargetType }} on {{ .FieldName }} after checking router.AllowRelation.
+func (m *{{ $model.StructName }}) {{ .SetMethod }}Checked(obj *{{ .TargetType }}) error {
+	if obj != nil {
+		if err := orm.CheckRelationAllowed(m, obj); err != nil {
+			return err
+		}
+	}
+	m.{{ .SetMethod }}(obj)
+	return nil
+}
+
 // {{ .GetMethod }} returns the related {{ .TargetType }} for {{ .FieldName }}, fetching from db if not cached.
 func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn.DB) (*{{ .TargetType }}, error) {
 	if cached, ok := m.State().GetCachedField({{ printf "%q" .FieldName }}); ok {
@@ -397,7 +419,7 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
-	obj, err := orm.NewBaseManager[*{{ .TargetType }}](db, {{ .TargetMetaExpr }}).Get(ctx, orm.KV{ {{ printf "%q" .ToFieldName }}: idVal })
+	obj, err := orm.NewBaseManager[*{{ .TargetType }}](db, {{ .TargetMetaExpr }}).GetQuerySetForInstance(m).Get(ctx, orm.KV{ {{ printf "%q" .ToFieldName }}: idVal })
 	if err != nil {
 		return nil, err
 	}
@@ -462,6 +484,17 @@ func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .SourceType }}) {
 	{{- end }}
 }
 
+// {{ .SetMethod }}Checked sets the reverse OneToOne {{ .SourceType }} for {{ .AccessorName }} after checking router.AllowRelation.
+func (m *{{ $model.StructName }}) {{ .SetMethod }}Checked(obj *{{ .SourceType }}) error {
+	if obj != nil {
+		if err := orm.CheckRelationAllowed(obj, m); err != nil {
+			return err
+		}
+	}
+	m.{{ .SetMethod }}(obj)
+	return nil
+}
+
 // {{ .MethodName }} returns the reverse OneToOne {{ .SourceType }} for {{ .AccessorName }}.
 func (m *{{ $model.StructName }}) {{ .MethodName }}(ctx context.Context, db *conn.DB) (*{{ .SourceType }}, error) {
 	if cached, ok := m.State().GetCachedField({{ printf "%q" .AccessorName }}); ok {
@@ -492,7 +525,7 @@ func (m *{{ $model.StructName }}) {{ .MethodName }}(ctx context.Context, db *con
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
-	obj, err := orm.NewBaseManager[*{{ .SourceType }}](db, {{ .SourceMetaExpr }}).Get(ctx, orm.KV{ {{ printf "%q" .FKFieldName }}: m.{{ .TargetFieldGoName }} })
+	obj, err := orm.NewBaseManager[*{{ .SourceType }}](db, {{ .SourceMetaExpr }}).GetQuerySetForInstance(m).Get(ctx, orm.KV{ {{ printf "%q" .FKFieldName }}: m.{{ .TargetFieldGoName }} })
 	if err != nil {
 		if errors.Is(err, dberr.ErrObjectDoesNotExist) {
 			m.State().SetCachedField({{ printf "%q" .AccessorName }}, nil)

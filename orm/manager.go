@@ -12,11 +12,12 @@ import (
 // Manager is a typed model manager modeled on Django 5.2's models.Manager,
 // providing QuerySet construction and delegating all QuerySet methods.
 type Manager[T Model] struct {
-	db     *conn.DB
-	meta   *ModelMeta
-	conns  *conn.Connections
-	opts   []QuerySetOption[T]
-	isBase bool
+	db         *conn.DB
+	meta       *ModelMeta
+	conns      *conn.Connections
+	usingAlias string
+	opts       []QuerySetOption[T]
+	isBase     bool
 }
 
 // NewManager constructs a Manager[T] bound to db and meta.
@@ -56,6 +57,21 @@ func (m *Manager[T]) DB() *conn.DB {
 	return m.db
 }
 
+// DBAlias returns the Manager's configured database alias or the router's default read DB alias.
+func (m *Manager[T]) DBAlias() string {
+	if m.usingAlias != "" {
+		return m.usingAlias
+	}
+	alias, err := DefaultRouter().DBForRead(m.meta, nil)
+	if err == nil && alias != "" {
+		return alias
+	}
+	if m.db != nil && m.db.Alias() != "" {
+		return m.db.Alias()
+	}
+	return conn.DefaultAlias
+}
+
 // ModelMeta returns the Manager's *ModelMeta.
 func (m *Manager[T]) ModelMeta() *ModelMeta {
 	return m.meta
@@ -85,7 +101,46 @@ func (m *Manager[T]) GetQuerySet() *QuerySet[T] {
 			opt(qs)
 		}
 	}
+	if m.usingAlias != "" {
+		qs = qs.Using(m.usingAlias)
+	}
 	return qs
+}
+
+// GetQuerySetForInstance returns a fresh QuerySet[T] carrying inst as router hint.
+func (m *Manager[T]) GetQuerySetForInstance(inst Model) *QuerySet[T] {
+	qs := m.GetQuerySet()
+	qs.hintInstance = inst
+	return qs
+}
+
+// DBManager returns a copy of this Manager bound to a connection alias (string) or *conn.DB.
+func (m *Manager[T]) DBManager(dbOrAlias any) *Manager[T] {
+	cp := *m
+	switch v := dbOrAlias.(type) {
+	case string:
+		cp.usingAlias = v
+		conns := cp.conns
+		if conns == nil && cp.db != nil {
+			conns = cp.db.Connections()
+		}
+		if conns != nil && v != "" {
+			if db, err := conns.Get(v); err == nil {
+				cp.db = db
+			}
+		}
+	case *conn.DB:
+		cp.db = v
+		if v != nil {
+			cp.usingAlias = v.Alias()
+			if c := v.Connections(); c != nil {
+				cp.conns = c
+			}
+		} else {
+			cp.usingAlias = ""
+		}
+	}
+	return &cp
 }
 
 // Using returns a QuerySet[T] bound to a connection alias (string) or *conn.DB.
@@ -105,6 +160,14 @@ func (m *Manager[T]) Using(dbOrAlias any) *QuerySet[T] {
 func (m *Manager[T]) UsingDB(db *conn.DB) *Manager[T] {
 	cp := *m
 	cp.db = db
+	if db != nil {
+		cp.usingAlias = db.Alias()
+		if c := db.Connections(); c != nil {
+			cp.conns = c
+		}
+	} else {
+		cp.usingAlias = ""
+	}
 	return &cp
 }
 

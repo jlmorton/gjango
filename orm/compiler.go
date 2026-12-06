@@ -269,7 +269,17 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 		for i, expr := range q.Select {
 			var colAlias string
 			if i < len(q.ValuesSelect) {
-				colAlias = q.ValuesSelect[i]
+				cand := q.ValuesSelect[i]
+				isCompositeGroup := false
+				for _, g := range q.ValuesFieldGroups {
+					if g.Width > 1 && g.Name == cand {
+						isCompositeGroup = true
+						break
+					}
+				}
+				if !isCompositeGroup {
+					colAlias = cand
+				}
 			} else if withColAliases {
 				colAlias = fmt.Sprintf("col%d", i+1)
 			}
@@ -950,6 +960,27 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if q.Reversed {
 				obRes = obRes.ReverseOrdering()
 			}
+			if cpExpr, isCP := obRes.Expr.(*ColPairs); isCP {
+				for _, col := range cpExpr.GetCols() {
+					subOB := &OrderBy{
+						Expr:       col,
+						Descending: obRes.Descending,
+						NullsFirst: obRes.NullsFirst,
+						NullsLast:  obRes.NullsLast,
+					}
+					sqlStr, params, err := probe.Compile(subOB)
+					if err != nil {
+						return nil, err
+					}
+					appendItem(OrderByItem{
+						Expr:       subOB,
+						SQL:        sqlStr,
+						Params:     params,
+						Descending: subOB.Descending,
+					})
+				}
+				continue
+			}
 			if q.Distinct && len(q.DistinctFields) == 0 {
 				if fExpr, ok := v.Expr.(*FExpr); ok {
 					if _, inAnn := c.Annotations[fExpr.Name]; inAnn && !c.hasSelectedColumnNamed(fExpr.Name) {
@@ -982,6 +1013,22 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			res, err := v.ResolveExpression(q, true, nil, false, false)
 			if err != nil {
 				return nil, err
+			}
+			if cpExpr, isCP := res.(*ColPairs); isCP {
+				for _, col := range cpExpr.GetCols() {
+					ob := NewOrderBy(col, q.Reversed)
+					sqlStr, params, err := probe.Compile(ob)
+					if err != nil {
+						return nil, err
+					}
+					appendItem(OrderByItem{
+						Expr:       ob,
+						SQL:        sqlStr,
+						Params:     params,
+						Descending: q.Reversed,
+					})
+				}
+				continue
 			}
 			ob := NewOrderBy(res, q.Reversed)
 			sqlStr, params, err := probe.Compile(ob)
@@ -1087,11 +1134,15 @@ func (c *SQLCompiler) findOrderingName(
 	if len(targets) == 0 {
 		return nil, dberr.NewFieldError(fmt.Sprintf("ordering %q resolved to no target columns", name), nil)
 	}
-	expr, err := joinInfo.TransformFunc(targets[0], finalAlias)
-	if err != nil {
-		return nil, err
+	out := make([]*OrderBy, 0, len(targets))
+	for _, tgt := range targets {
+		expr, err := joinInfo.TransformFunc(tgt, finalAlias)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, NewOrderBy(expr, !defaultAsc))
 	}
-	return []*OrderBy{NewOrderBy(expr, !defaultAsc)}, nil
+	return out, nil
 }
 
 func isAliasMultivalued(alias string, outer *Query) bool {
@@ -2691,15 +2742,34 @@ func (c *SQLUpdateCompiler) PreSQLSetup(ctx context.Context, exec backend.Execut
 	selQ.ValuesMode = false
 	selQ.AnnotationMask = make(map[string]bool)
 	meta := selQ.GetMeta()
-	fields := []string{meta.PK.Attname()}
+	var fields []string
+	pkCount := 1
+	if meta.IsCompositePK() {
+		pkFields := meta.PKFields()
+		pkCount = len(pkFields)
+		for _, pf := range pkFields {
+			fields = append(fields, pf.Attname())
+		}
+	} else {
+		fields = append(fields, meta.PK.Attname())
+	}
 	type relIdx struct {
 		model *ModelMeta
 		idx   int
+		count int
 	}
 	var relatedIndices []relIdx
 	for relModel := range uq.RelatedUpdates {
-		relatedIndices = append(relatedIndices, relIdx{model: relModel, idx: len(fields)})
-		fields = append(fields, relModel.PK.Attname())
+		if relModel.IsCompositePK() {
+			rPKs := relModel.PKFields()
+			relatedIndices = append(relatedIndices, relIdx{model: relModel, idx: len(fields), count: len(rPKs)})
+			for _, pf := range rPKs {
+				fields = append(fields, pf.Attname())
+			}
+		} else {
+			relatedIndices = append(relatedIndices, relIdx{model: relModel, idx: len(fields), count: 1})
+			fields = append(fields, relModel.PK.Attname())
+		}
 	}
 	if err := selQ.AddFields(fields, false); err != nil {
 		return err
@@ -2728,9 +2798,21 @@ func (c *SQLUpdateCompiler) PreSQLSetup(ctx context.Context, exec backend.Execut
 			if err := rows.Scan(ptrs...); err != nil {
 				return c.Backend.TranslateError(err)
 			}
-			idents = append(idents, vals[0])
+			if meta.IsCompositePK() {
+				tup := make([]any, pkCount)
+				copy(tup, vals[:pkCount])
+				idents = append(idents, tup)
+			} else {
+				idents = append(idents, vals[0])
+			}
 			for _, ri := range relatedIndices {
-				relatedIDs[ri.model] = append(relatedIDs[ri.model], vals[ri.idx])
+				if ri.count > 1 {
+					tup := make([]any, ri.count)
+					copy(tup, vals[ri.idx:ri.idx+ri.count])
+					relatedIDs[ri.model] = append(relatedIDs[ri.model], tup)
+				} else {
+					relatedIDs[ri.model] = append(relatedIDs[ri.model], vals[ri.idx])
+				}
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -2760,6 +2842,9 @@ func (c *SQLUpdateCompiler) AsSQL() (string, []any, error) {
 			res, err := expr.ResolveExpression(uq.Query, false, nil, false, true)
 			if err != nil {
 				return "", nil, err
+			}
+			if _, isCP := res.(*ColPairs); isCP {
+				return "", nil, dberr.NewFieldError(fmt.Sprintf("Composite primary keys expressions are not allowed in this query (%s=%v).", field.Name(), val), nil)
 			}
 			if res.ContainsAggregate() {
 				return "", nil, dberr.NewFieldError(fmt.Sprintf("Aggregate functions are not allowed in update (%s)", field.Name()), nil)
@@ -2881,8 +2966,19 @@ func (c *SQLDeleteCompiler) AsSQL() (string, []any, error) {
 	inner.ClearSelectClause()
 	inner.ClearOrdering(true, true)
 	inner.AnnotationMask = map[string]bool{}
-	pk := dq.GetMeta().PK
-	inner.Select = []Expression{pk.GetCol(dq.GetInitialAlias())}
+	meta := dq.GetMeta()
+	initAlias := dq.GetInitialAlias()
+	if meta.IsCompositePK() {
+		pkFields := meta.PKFields()
+		sel := make([]Expression, len(pkFields))
+		for i, pf := range pkFields {
+			sel[i] = pf.GetCol(initAlias)
+		}
+		inner.Select = sel
+	} else {
+		pk := meta.PK
+		inner.Select = []Expression{pk.GetCol(initAlias)}
+	}
 
 	outer := NewQuery(dq.GetMeta())
 	if err := outer.AddFilter("pk__in", inner); err != nil {

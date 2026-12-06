@@ -90,7 +90,7 @@ func hasRegisteredDeleteSignals(meta *ModelMeta) bool {
 			return true
 		}
 	}
-	return false
+	return hasRegisteredDeleteEventSignals(meta)
 }
 
 func matchingDeleteReceivers(list []deleteSignalEntry, meta *ModelMeta) []DeleteHook {
@@ -118,6 +118,7 @@ type DeleteOption func(*deleteConfig)
 type deleteConfig struct {
 	keepParents bool
 	origin      any
+	using       string
 }
 
 // WithKeepParents preserves multi-table inheritance parent records when deleting a child model.
@@ -128,6 +129,11 @@ func WithKeepParents() DeleteOption {
 // WithDeleteOrigin records the originating object or QuerySet on Collector.
 func WithDeleteOrigin(origin any) DeleteOption {
 	return func(c *deleteConfig) { c.origin = origin }
+}
+
+// WithDeleteUsing specifies the database alias for deletion.
+func WithDeleteUsing(alias string) DeleteOption {
+	return func(c *deleteConfig) { c.using = alias }
 }
 
 // DeleteHook is an optional pre/post delete callback invoked by Collector.
@@ -177,10 +183,7 @@ func NewCollector(db *conn.DB, opts ...DeleteOption) *Collector {
 			opt(&cfg)
 		}
 	}
-	using := ""
-	if db != nil {
-		using = db.Alias()
-	}
+	using := dbAliasOrDefault(db)
 	return &Collector{
 		DB:                db,
 		Using:             using,
@@ -215,7 +218,30 @@ func DeleteBase(ctx context.Context, db *conn.DB, models []Model, opts ...Delete
 	if len(models) == 0 {
 		return 0, map[string]int64{}, nil
 	}
-	c := NewCollector(db, opts...)
+	var cfg deleteConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var hintModel Model
+	var meta *ModelMeta
+	for _, m := range models {
+		if m != nil {
+			hintModel = m
+			meta = m.ModelMeta()
+			break
+		}
+	}
+	var conns *conn.Connections
+	if db != nil {
+		conns = db.Connections()
+	}
+	resolvedDB, err := resolveRoutedDB(db, conns, cfg.using, meta, true, hintModel)
+	if err != nil {
+		return 0, nil, err
+	}
+	c := NewCollector(resolvedDB, opts...)
 	if err := c.Collect(ctx, models...); err != nil {
 		return 0, nil, err
 	}
@@ -244,7 +270,7 @@ func (c *Collector) Collect(ctx context.Context, objs ...Model) error {
 		}
 		if !isModelPKSet(obj, meta) {
 			pkName := "pk"
-			if meta.PK != nil {
+			if !meta.IsCompositePK() && meta.PK != nil {
 				pkName = meta.PK.Attname()
 			}
 			return dberr.NewFieldError(fmt.Sprintf("%s object can't be deleted because its %s attribute is set to None.", meta.ObjectName, pkName), nil)
@@ -307,8 +333,19 @@ func (c *Collector) hasSignalListeners(meta *ModelMeta) bool {
 
 // CanFastDelete reports whether target (*ModelMeta, Model, *Query, or AnyQuerySet)
 // can be deleted with a single direct DELETE without collecting dependents or sending signals.
-func (c *Collector) CanFastDelete(target any, fromField *ForeignKey) bool {
-	if fromField != nil && fromField.OnDelete != types.CASCADE {
+func asDeleteRelationField(f Field) (*ForeignKey, *ForeignObject, bool) {
+	if fk, ok := asFK(f); ok {
+		return fk, nil, true
+	}
+	if fo, ok := f.(*ForeignObject); ok {
+		return &fo.ForeignKey, fo, true
+	}
+	return nil, nil, false
+}
+
+func (c *Collector) CanFastDelete(target any, fromField Field) bool {
+	fromFK, _, _ := asDeleteRelationField(fromField)
+	if fromFK != nil && fromFK.OnDelete != types.CASCADE {
 		return false
 	}
 	var meta *ModelMeta
@@ -343,12 +380,12 @@ func (c *Collector) CanFastDelete(target any, fromField *ForeignKey) bool {
 		return false
 	}
 	for _, link := range concrete.Parents {
-		if link == nil || &link.ForeignKey != fromField {
+		if link == nil || fromFK == nil || &link.ForeignKey != fromFK {
 			return false
 		}
 	}
 	for _, rel := range getCandidateRelationsToDelete(meta, false) {
-		fk, ok := asFK(rel.Field())
+		fk, _, ok := asDeleteRelationField(rel.Field())
 		if !ok {
 			continue
 		}
@@ -420,11 +457,15 @@ func referencedFieldsForDelete(meta *ModelMeta) []string {
 		}
 	}
 	for _, rel := range getCandidateRelationsToDelete(meta, false) {
-		fk, ok := asFK(rel.Field())
+		fk, fo, ok := asDeleteRelationField(rel.Field())
 		if !ok {
 			continue
 		}
-		for _, rf := range fk.ForeignRelatedFields() {
+		rFields := fk.ForeignRelatedFields()
+		if fo != nil {
+			rFields = fo.ForeignRelatedFields()
+		}
+		for _, rf := range rFields {
 			add(rf.Attname())
 		}
 	}
@@ -573,7 +614,7 @@ func (c *Collector) clearRestrictedObjectsFromQuery(ctx context.Context, q *Quer
 	return nil
 }
 
-func (c *Collector) delBatchSize(fields []*ForeignKey, objs []Model) int {
+func (c *Collector) delBatchSize(fields []Field, objs []Model) int {
 	maxParams := 0
 	if c.DB != nil && c.DB.Features() != nil {
 		maxParams = c.DB.Features().MaxQueryParams()
@@ -584,7 +625,14 @@ func (c *Collector) delBatchSize(fields []*ForeignKey, objs []Model) int {
 		}
 		return len(objs)
 	}
-	perObj := len(fields)
+	perObj := 0
+	for _, f := range fields {
+		if fo, ok := f.(*ForeignObject); ok && len(fo.ToFields) > 0 {
+			perObj += len(fo.ToFields)
+		} else {
+			perObj++
+		}
+	}
 	if perObj < 1 {
 		perObj = 1
 	}
@@ -659,7 +707,7 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 		return nil
 	}
 
-	modelFastDeletes := make(map[*ModelMeta][]*ForeignKey)
+	modelFastDeletes := make(map[*ModelMeta][]Field)
 	var modelFastDeleteOrder []*ModelMeta
 	protectedByKey := make(map[string][]Model)
 	protectedDescsByKey := make(map[string][]string)
@@ -669,7 +717,8 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 		if opts.keepParents && isParentModel(meta, rel.Model()) {
 			continue
 		}
-		fk, ok := asFK(rel.Field())
+		relField := rel.Field()
+		fk, fo, ok := asDeleteRelationField(relField)
 		if !ok {
 			continue
 		}
@@ -677,29 +726,29 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 			continue
 		}
 		relMeta := rel.RelatedModel()
-		if c.CanFastDelete(relMeta, fk) {
+		if c.CanFastDelete(relMeta, relField) {
 			if _, exists := modelFastDeletes[relMeta]; !exists {
 				modelFastDeleteOrder = append(modelFastDeleteOrder, relMeta)
 			}
-			modelFastDeletes[relMeta] = append(modelFastDeletes[relMeta], fk)
+			modelFastDeletes[relMeta] = append(modelFastDeletes[relMeta], relField)
 			continue
 		}
 
-		batchSize := c.delBatchSize([]*ForeignKey{fk}, newObjs)
+		batchSize := c.delBatchSize([]Field{relField}, newObjs)
 		for offset := 0; offset < len(newObjs); offset += batchSize {
 			end := offset + batchSize
 			if end > len(newObjs) {
 				end = len(newObjs)
 			}
 			batch := newObjs[offset:end]
-			subQ, err := relatedObjectsQuery(relMeta, []*ForeignKey{fk}, batch, rel.Model(), concreteMeta)
+			subQ, err := relatedObjectsQuery(relMeta, []Field{relField}, batch, rel.Model(), concreteMeta)
 			if err != nil {
 				return err
 			}
 
 			// Lazy path for SET_NULL and static SET(val) when no signal listeners are present.
 			isCallableSet := fk.IsCallableOnDeleteSet()
-			isLazy := (fk.OnDelete == types.SET_NULL || (fk.OnDelete == types.SET && !isCallableSet)) && !c.hasSignalListeners(relMeta)
+			isLazy := fo == nil && (fk.OnDelete == types.SET_NULL || (fk.OnDelete == types.SET && !isCallableSet)) && !c.hasSignalListeners(relMeta)
 			if isLazy {
 				switch fk.OnDelete {
 				case types.SET_NULL:
@@ -883,11 +932,29 @@ func isParentModel(child, candidate *ModelMeta) bool {
 	return false
 }
 
-func relatedObjectsQuery(relMeta *ModelMeta, relFields []*ForeignKey, objs []Model, targetModel *ModelMeta, childConcrete *ModelMeta) (*Query, error) {
+func relatedObjectsQuery(relMeta *ModelMeta, relFields []Field, objs []Model, targetModel *ModelMeta, childConcrete *ModelMeta) (*Query, error) {
 	q := NewQuery(relMeta)
 	q.DefaultOrdering = false
 	var orItems []QItem
-	for _, fk := range relFields {
+	for _, rf := range relFields {
+		if fo, isFO := rf.(*ForeignObject); isFO {
+			targetFields := fo.ForeignRelatedFields()
+			vals := make([]any, 0, len(objs))
+			for _, obj := range objs {
+				tup := make([]any, len(targetFields))
+				for i, tf := range targetFields {
+					v, _ := obj.GetFieldValue(tf.Attname())
+					tup[i] = v
+				}
+				vals = append(vals, tup)
+			}
+			orItems = append(orItems, Predicate{Path: fo.Name() + LookupSep + "in", Value: vals})
+			continue
+		}
+		fk, ok := asFK(rf)
+		if !ok {
+			continue
+		}
 		vals := make([]any, 0, len(objs))
 		targetField := fk.resolveTargetField()
 		var linkAttname string
@@ -1018,8 +1085,13 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 				continue
 			}
 			receivers := matchingDeleteReceivers(preDeleteReceivers, meta)
-			if c.PreDeleteHook == nil && len(receivers) == 0 {
+			eventReceivers := matchingDeleteEventReceivers(preDeleteEventReceivers, meta)
+			if c.PreDeleteHook == nil && len(receivers) == 0 && len(eventReceivers) == 0 {
 				continue
+			}
+			using := c.Using
+			if using == "" {
+				using = dbAliasOrDefault(c.DB)
 			}
 			for _, obj := range c.Data[meta] {
 				if c.PreDeleteHook != nil {
@@ -1030,6 +1102,14 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 				for _, fn := range receivers {
 					if err := fn(txCtx, meta, obj); err != nil {
 						return err
+					}
+				}
+				if len(eventReceivers) > 0 {
+					ev := DeleteSignalEvent{Ctx: txCtx, DB: c.DB, Sender: meta, Instance: obj, Using: using}
+					for _, fn := range eventReceivers {
+						if err := fn(ev); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -1125,7 +1205,12 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 			}
 			if !meta.AutoCreated {
 				receivers := matchingDeleteReceivers(postDeleteReceivers, meta)
-				if c.PostDeleteHook != nil || len(receivers) > 0 {
+				eventReceivers := matchingDeleteEventReceivers(postDeleteEventReceivers, meta)
+				if c.PostDeleteHook != nil || len(receivers) > 0 || len(eventReceivers) > 0 {
+					using := c.Using
+					if using == "" {
+						using = dbAliasOrDefault(c.DB)
+					}
 					for _, obj := range instances {
 						if c.PostDeleteHook != nil {
 							if err := c.PostDeleteHook(txCtx, meta, obj); err != nil {
@@ -1135,6 +1220,14 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 						for _, fn := range receivers {
 							if err := fn(txCtx, meta, obj); err != nil {
 								return err
+							}
+						}
+						if len(eventReceivers) > 0 {
+							ev := DeleteSignalEvent{Ctx: txCtx, DB: c.DB, Sender: meta, Instance: obj, Using: using}
+							for _, fn := range eventReceivers {
+								if err := fn(ev); err != nil {
+									return err
+								}
 							}
 						}
 					}
@@ -1177,6 +1270,26 @@ func pkKey(meta *ModelMeta, obj Model) string {
 func comparePKs(a, b any) int {
 	na := normalizePKForCompare(a)
 	nb := normalizePKForCompare(b)
+	if sa, okA := na.([]any); okA {
+		if sb, okB := nb.([]any); okB {
+			minLen := len(sa)
+			if len(sb) < minLen {
+				minLen = len(sb)
+			}
+			for i := 0; i < minLen; i++ {
+				if cmp := comparePKs(sa[i], sb[i]); cmp != 0 {
+					return cmp
+				}
+			}
+			if len(sa) < len(sb) {
+				return -1
+			}
+			if len(sa) > len(sb) {
+				return 1
+			}
+			return 0
+		}
+	}
 	switch va := na.(type) {
 	case int64:
 		if vb, ok := nb.(int64); ok {
@@ -1311,17 +1424,16 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 	}
 	meta := ki.Model
 	if !isRoot {
-		// Check if PK column is NULL (for nullable LEFT OUTER JOIN select_related)
-		pkAtt := ""
-		if meta.PK != nil {
-			pkAtt = meta.PK.Attname()
+		// Check if any PK column is NULL (for nullable LEFT OUTER JOIN select_related)
+		pkAtts := make(map[string]struct{}, len(meta.PKFields()))
+		for _, pf := range meta.PKFields() {
+			pkAtts[pf.Attname()] = struct{}{}
 		}
 		for _, idx := range ki.SelectFields {
-			if idx < len(sel) && sel[idx].Target != nil && sel[idx].Target.Attname() == pkAtt {
-				if row[idx] == nil {
+			if idx < len(sel) && sel[idx].Target != nil {
+				if _, isPK := pkAtts[sel[idx].Target.Attname()]; isPK && row[idx] == nil {
 					return nil, nil
 				}
-				break
 			}
 		}
 	}

@@ -33,6 +33,8 @@ const (
 	EnvBackend = "ORMTEST_BACKEND"
 	// EnvDSN selects the test database DSN when Config.DSN is empty.
 	EnvDSN = "ORMTEST_DSN"
+	// EnvOtherDSN selects the secondary ("other") test database DSN when Config.OtherDSN is empty.
+	EnvOtherDSN = "ORMTEST_OTHER_DSN"
 )
 
 // BackendFactory constructs a backend.Backend instance.
@@ -81,6 +83,11 @@ type Config struct {
 	Backend backend.Backend
 	// DSN is the data source name (defaults to ORMTEST_DSN, or ":memory:" for SQLite).
 	DSN string
+	// OtherDSN is the DSN for the secondary "other" database (defaults to ORMTEST_OTHER_DSN, or ":memory:" for SQLite).
+	OtherDSN string
+	// Databases lists extra database aliases to open and manage (e.g. "default", "other").
+	// When "other" is included (or OtherDSN is non-empty), a secondary DB is opened and registered under "other".
+	Databases []string
 	// Registry holds registered models. When nil, an isolated orm.NewRegistry() is created.
 	Registry *orm.Registry
 	// Models are additional ModelMeta definitions registered into Registry.
@@ -117,6 +124,20 @@ func WithDSN(dsn string) Option {
 func WithAlias(alias string) Option {
 	return func(c *Config) {
 		c.Alias = alias
+	}
+}
+
+// WithOtherDSN sets Config.OtherDSN.
+func WithOtherDSN(dsn string) Option {
+	return func(c *Config) {
+		c.OtherDSN = dsn
+	}
+}
+
+// WithDatabases configures extra database aliases (e.g. "default", "other") for multi-DB tests.
+func WithDatabases(aliases ...string) Option {
+	return func(c *Config) {
+		c.Databases = append([]string(nil), aliases...)
 	}
 }
 
@@ -183,6 +204,38 @@ func OpenTestDB(cfg ...Config) (*conn.DB, error) {
 	return db, nil
 }
 
+// OpenOtherTestDB opens the secondary ("other") test *conn.DB using cfg,
+// falling back to ORMTEST_OTHER_DSN (or ":memory:" for SQLite).
+func OpenOtherTestDB(cfg ...Config) (*conn.DB, error) {
+	var c Config
+	if len(cfg) > 0 {
+		c = cfg[0]
+	}
+	b := c.Backend
+	if b == nil {
+		var err error
+		b, err = resolveBackend(os.Getenv(EnvBackend))
+		if err != nil {
+			return nil, err
+		}
+	}
+	dsn := c.OtherDSN
+	if dsn == "" {
+		dsn = os.Getenv(EnvOtherDSN)
+	}
+	if dsn == "" && b.Vendor() == "sqlite" {
+		dsn = ":memory:"
+	}
+	if dsn == "" && b.Vendor() != "sqlite" {
+		return nil, fmt.Errorf("ormtest: %s must be set for secondary database on %s", EnvOtherDSN, b.Vendor())
+	}
+	db, err := conn.Open("other", b, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("ormtest: open %s (other): %w", b.Vendor(), err)
+	}
+	return db, nil
+}
+
 // Suite manages a shared test database, connection registry, and schema lifecycle
 // across multiple TestCase and TransactionTestCase runs.
 type Suite struct {
@@ -209,21 +262,79 @@ func NewSuite(t *testing.T, cfg ...Config) *Suite {
 	if err != nil {
 		t.Fatal(err)
 	}
-	include := bindModelFilter(db, c.ModelFilter)
-	t.Cleanup(func() {
-		if b := db.Backend(); b != nil && b.Vendor() != "sqlite" {
-			_ = dropExistingManagedTablesFiltered(context.Background(), db, reg, include)
-		}
-		if closeErr := db.Close(); closeErr != nil {
-			t.Errorf("ormtest: close test db: %v", closeErr)
-		}
-	})
 
 	conns := conn.NewConnections()
 	conns.Add(db.Alias(), db)
 
-	if err := flushSchemaFiltered(context.Background(), db, reg, include); err != nil {
-		t.Fatalf("ormtest: CreateSchema failed: %v", err)
+	wantOther := c.OtherDSN != ""
+	var extraAliases []string
+	for _, a := range c.Databases {
+		if a == "" || a == db.Alias() {
+			continue
+		}
+		if a == "other" {
+			wantOther = true
+		} else if !slices.Contains(extraAliases, a) {
+			extraAliases = append(extraAliases, a)
+		}
+	}
+	if wantOther {
+		otherCfg := c
+		if otherCfg.Backend == nil {
+			otherCfg.Backend = db.Backend()
+		}
+		otherDB, oErr := OpenOtherTestDB(otherCfg)
+		if oErr != nil {
+			_ = db.Close()
+			t.Fatal(oErr)
+		}
+		conns.Add("other", otherDB)
+	}
+	for _, alias := range extraAliases {
+		b := c.Backend
+		if b == nil {
+			b, err = resolveBackend(os.Getenv(EnvBackend))
+			if err != nil {
+				_ = conns.CloseAll()
+				t.Fatal(err)
+			}
+		}
+		dsn := ""
+		if b.Vendor() == "sqlite" {
+			dsn = ":memory:"
+		}
+		extraDB, eErr := conn.Open(alias, b, dsn)
+		if eErr != nil {
+			_ = conns.CloseAll()
+			t.Fatalf("ormtest: open %s (%s): %v", b.Vendor(), alias, eErr)
+		}
+		conns.Add(alias, extraDB)
+	}
+
+	t.Cleanup(func() {
+		for _, alias := range conns.Aliases() {
+			cdb, gErr := conns.Get(alias)
+			if gErr != nil || cdb == nil {
+				continue
+			}
+			if b := cdb.Backend(); b != nil && b.Vendor() != "sqlite" {
+				_ = dropExistingManagedTablesFiltered(context.Background(), cdb, reg, bindModelFilter(cdb, c.ModelFilter))
+			}
+		}
+		if closeErr := conns.CloseAll(); closeErr != nil {
+			t.Errorf("ormtest: close test dbs: %v", closeErr)
+		}
+	})
+
+	for _, alias := range conns.Aliases() {
+		cdb, gErr := conns.Get(alias)
+		if gErr != nil || cdb == nil {
+			continue
+		}
+		include := bindModelFilter(cdb, c.ModelFilter)
+		if err := flushSchemaFiltered(context.Background(), cdb, reg, include); err != nil {
+			t.Fatalf("ormtest: CreateSchema (%s) failed: %v", alias, err)
+		}
 	}
 
 	return &Suite{
@@ -235,8 +346,25 @@ func NewSuite(t *testing.T, cfg ...Config) *Suite {
 	}
 }
 
-// DB returns the suite's *conn.DB connection.
+// DB returns the suite's default *conn.DB connection.
 func (s *Suite) DB() *conn.DB { return s.db }
+
+// OtherDB returns the suite's secondary ("other") *conn.DB connection, or nil if not configured.
+func (s *Suite) OtherDB() *conn.DB {
+	return s.DBFor("other")
+}
+
+// DBFor returns the *conn.DB registered under alias, or nil if not present.
+func (s *Suite) DBFor(alias string) *conn.DB {
+	if s.conns == nil {
+		return nil
+	}
+	db, err := s.conns.Get(alias)
+	if err != nil {
+		return nil
+	}
+	return db
+}
 
 // Connections returns the suite's *conn.Connections registry.
 func (s *Suite) Connections() *conn.Connections { return s.conns }
@@ -244,19 +372,46 @@ func (s *Suite) Connections() *conn.Connections { return s.conns }
 // Registry returns the suite's finalized *orm.Registry.
 func (s *Suite) Registry() *orm.Registry { return s.reg }
 
-// CreateSchema creates all managed tables in the suite's registry.
+// CreateSchema creates all managed tables in the suite's registry across all suite databases.
 func (s *Suite) CreateSchema(ctx context.Context) error {
-	return orm.CreateSchemaFiltered(ctx, s.db, s.reg, bindModelFilter(s.db, s.cfg.ModelFilter))
+	for _, alias := range s.conns.Aliases() {
+		cdb, err := s.conns.Get(alias)
+		if err != nil {
+			return err
+		}
+		if err := orm.CreateSchemaFiltered(ctx, cdb, s.reg, bindModelFilter(cdb, s.cfg.ModelFilter)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// DropSchema drops all managed tables in the suite's registry.
+// DropSchema drops all managed tables in the suite's registry across all suite databases.
 func (s *Suite) DropSchema(ctx context.Context) error {
-	return orm.DropSchemaFiltered(ctx, s.db, s.reg, bindModelFilter(s.db, s.cfg.ModelFilter))
+	for _, alias := range s.conns.Aliases() {
+		cdb, err := s.conns.Get(alias)
+		if err != nil {
+			return err
+		}
+		if err := orm.DropSchemaFiltered(ctx, cdb, s.reg, bindModelFilter(cdb, s.cfg.ModelFilter)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Flush drops and recreates all managed tables in the suite's registry.
+// Flush drops and recreates all managed tables in the suite's registry across all suite databases.
 func (s *Suite) Flush(ctx context.Context) error {
-	return flushSchemaFiltered(ctx, s.db, s.reg, bindModelFilter(s.db, s.cfg.ModelFilter))
+	for _, alias := range s.conns.Aliases() {
+		cdb, err := s.conns.Get(alias)
+		if err != nil {
+			return err
+		}
+		if err := flushSchemaFiltered(ctx, cdb, s.reg, bindModelFilter(cdb, s.cfg.ModelFilter)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // TestCase returns a TestCase bound to t sharing the suite's DB and schema.
@@ -346,6 +501,23 @@ func RunTestCase(t *testing.T, reg *orm.Registry, fn func(t *testing.T, ctx cont
 // DB returns the underlying *conn.DB.
 func (tc *TestCase) DB() *conn.DB { return tc.db }
 
+// OtherDB returns the secondary ("other") *conn.DB, or nil if not configured.
+func (tc *TestCase) OtherDB() *conn.DB {
+	return tc.DBFor("other")
+}
+
+// DBFor returns the *conn.DB registered under alias, or nil if not present.
+func (tc *TestCase) DBFor(alias string) *conn.DB {
+	if tc.conns == nil {
+		return nil
+	}
+	db, err := tc.conns.Get(alias)
+	if err != nil {
+		return nil
+	}
+	return db
+}
+
 // Connections returns the *conn.Connections registry containing DB.
 func (tc *TestCase) Connections() *conn.Connections { return tc.conns }
 
@@ -361,8 +533,9 @@ func (tc *TestCase) Ctx() context.Context {
 	return tc.ctx
 }
 
-// StartTx starts an outer test transaction via db.BeginTestTransaction, updates
-// tc.Ctx() to the transaction context, and registers rollback on t.Cleanup.
+// StartTx starts an outer test transaction via db.BeginTestTransaction across all
+// connections in the suite, updates tc.Ctx() to the transaction context, and
+// registers rollback on t.Cleanup.
 func (tc *TestCase) StartTx(t *testing.T) context.Context {
 	t.Helper()
 	prevCtx := tc.ctx
@@ -370,15 +543,37 @@ func (tc *TestCase) StartTx(t *testing.T) context.Context {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	txCtx, cleanup, err := tc.db.BeginTestTransaction(baseCtx)
-	if err != nil {
-		t.Fatalf("ormtest: BeginTestTransaction failed: %v", err)
+	var dbs []*conn.DB
+	if tc.conns != nil {
+		for _, alias := range tc.conns.Aliases() {
+			if cdb, err := tc.conns.Get(alias); err == nil && cdb != nil {
+				dbs = append(dbs, cdb)
+			}
+		}
+	}
+	if len(dbs) == 0 && tc.db != nil {
+		dbs = []*conn.DB{tc.db}
+	}
+	txCtx := baseCtx
+	var cleanups []func() error
+	for _, cdb := range dbs {
+		nextCtx, cleanup, err := cdb.BeginTestTransaction(txCtx)
+		if err != nil {
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				_ = cleanups[i]()
+			}
+			t.Fatalf("ormtest: BeginTestTransaction (%s) failed: %v", cdb.Alias(), err)
+		}
+		txCtx = nextCtx
+		cleanups = append(cleanups, cleanup)
 	}
 	tc.ctx = txCtx
 	t.Cleanup(func() {
 		tc.ctx = prevCtx
-		if rbErr := cleanup(); rbErr != nil {
-			t.Errorf("ormtest: rollback test transaction failed: %v", rbErr)
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			if rbErr := cleanups[i](); rbErr != nil {
+				t.Errorf("ormtest: rollback test transaction failed: %v", rbErr)
+			}
 		}
 	})
 	return txCtx
@@ -434,6 +629,23 @@ func NewTransactionTestCase(t *testing.T, reg *orm.Registry, opts ...Option) *Tr
 // DB returns the underlying *conn.DB.
 func (ttc *TransactionTestCase) DB() *conn.DB { return ttc.db }
 
+// OtherDB returns the secondary ("other") *conn.DB, or nil if not configured.
+func (ttc *TransactionTestCase) OtherDB() *conn.DB {
+	return ttc.DBFor("other")
+}
+
+// DBFor returns the *conn.DB registered under alias, or nil if not present.
+func (ttc *TransactionTestCase) DBFor(alias string) *conn.DB {
+	if ttc.conns == nil {
+		return nil
+	}
+	db, err := ttc.conns.Get(alias)
+	if err != nil {
+		return nil
+	}
+	return db
+}
+
 // Connections returns the *conn.Connections registry containing DB.
 func (ttc *TransactionTestCase) Connections() *conn.Connections { return ttc.conns }
 
@@ -448,11 +660,24 @@ func (ttc *TransactionTestCase) Ctx() context.Context {
 	return ttc.ctx
 }
 
-// Flush drops and recreates all managed tables for ttc.Registry().
+// Flush drops and recreates all managed tables for ttc.Registry() across all suite connections.
 func (ttc *TransactionTestCase) Flush(t *testing.T) {
 	t.Helper()
-	if err := flushSchemaFiltered(ttc.Ctx(), ttc.db, ttc.reg, bindModelFilter(ttc.db, ttc.modelFilter)); err != nil {
-		t.Fatalf("ormtest: Flush failed: %v", err)
+	var dbs []*conn.DB
+	if ttc.conns != nil {
+		for _, alias := range ttc.conns.Aliases() {
+			if cdb, err := ttc.conns.Get(alias); err == nil && cdb != nil {
+				dbs = append(dbs, cdb)
+			}
+		}
+	}
+	if len(dbs) == 0 && ttc.db != nil {
+		dbs = []*conn.DB{ttc.db}
+	}
+	for _, cdb := range dbs {
+		if err := flushSchemaFiltered(ttc.Ctx(), cdb, ttc.reg, bindModelFilter(cdb, ttc.modelFilter)); err != nil {
+			t.Fatalf("ormtest: Flush (%s) failed: %v", cdb.Alias(), err)
+		}
 	}
 }
 
@@ -480,13 +705,26 @@ func (ttc *TransactionTestCase) RunCtx(name string, fn func(t *testing.T, ctx co
 func (ttc *TransactionTestCase) cleanupSubtest(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
-	if !conn.GetAutocommit(ctx, ttc.db) {
-		if err := conn.SetAutocommit(ctx, ttc.db, true); err != nil {
-			t.Errorf("ormtest: restore autocommit failed: %v", err)
+	var dbs []*conn.DB
+	if ttc.conns != nil {
+		for _, alias := range ttc.conns.Aliases() {
+			if cdb, err := ttc.conns.Get(alias); err == nil && cdb != nil {
+				dbs = append(dbs, cdb)
+			}
 		}
 	}
-	if err := flushSchemaFiltered(ctx, ttc.db, ttc.reg, bindModelFilter(ttc.db, ttc.modelFilter)); err != nil {
-		t.Errorf("ormtest: flush schema failed: %v", err)
+	if len(dbs) == 0 && ttc.db != nil {
+		dbs = []*conn.DB{ttc.db}
+	}
+	for _, cdb := range dbs {
+		if !conn.GetAutocommit(ctx, cdb) {
+			if err := conn.SetAutocommit(ctx, cdb, true); err != nil {
+				t.Errorf("ormtest: restore autocommit (%s) failed: %v", cdb.Alias(), err)
+			}
+		}
+		if err := flushSchemaFiltered(ctx, cdb, ttc.reg, bindModelFilter(cdb, ttc.modelFilter)); err != nil {
+			t.Errorf("ormtest: flush schema (%s) failed: %v", cdb.Alias(), err)
+		}
 	}
 }
 

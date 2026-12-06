@@ -371,9 +371,18 @@ func (d *DynamicModel) SetPK(val any) error {
 		d.Values = make(map[string]any)
 	}
 	if d.Meta.IsCompositePK() {
-		vals, ok := val.([]any)
-		if !ok || len(vals) != len(d.Meta.CompositePKFields) {
-			return dberr.NewFieldError("composite primary key requires slice matching CompositePKFields length", nil)
+		if val == nil {
+			for _, pkf := range d.Meta.CompositePKFields {
+				d.Values[pkf.Attname()] = nil
+			}
+			return nil
+		}
+		vals, ok := toTupleAnySlice(val)
+		if !ok {
+			return dberr.NewFieldError("'pk' must be a list or a tuple.", nil)
+		}
+		if len(vals) != len(d.Meta.CompositePKFields) {
+			return dberr.NewFieldError(fmt.Sprintf("'pk' must have %d elements.", len(d.Meta.CompositePKFields)), nil)
 		}
 		for i, pkf := range d.Meta.CompositePKFields {
 			d.Values[pkf.Attname()] = vals[i]
@@ -485,9 +494,14 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 	originMeta := model.ModelMeta()
 	concreteMeta := originMeta.GetConcreteModel()
 	state := model.State()
+	resolvedDB, err := resolveRoutedDB(db, db.Connections(), cfg.using, originMeta, true, model)
+	if err != nil {
+		return err
+	}
+	db = resolvedDB
 	using := cfg.using
 	if using == "" {
-		using = db.Alias()
+		using = dbAliasOrDefault(db)
 	}
 
 	var forceInsertTargets []*ModelMeta
@@ -579,6 +593,24 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 			state.UpdateFields = loaded
 			defer func() { state.UpdateFields = nil }()
 		}
+	} else if !cfg.raw && len(state.DeferredFields) > 0 && using != state.DB && state.DB != "" {
+		var toRefresh []string
+		for _, f := range originMeta.ConcreteFields {
+			if f.IsPrimaryKey() || f.IsGenerated() || f.IsManyToMany() {
+				continue
+			}
+			if !state.IsDeferred(f.Attname()) {
+				continue
+			}
+			if val, err := model.GetFieldValue(f.Attname()); err == nil && isDeferredFieldZero(val) {
+				toRefresh = append(toRefresh, f.Attname())
+			}
+		}
+		if len(toRefresh) > 0 {
+			if err := RefreshFromDB(ctx, db, model, WithRefreshFields(toRefresh...), WithFromDB(state.DB)); err != nil {
+				return err
+			}
+		}
 	}
 
 	if err := prepareRelatedFieldsForSave(ctx, db, model, concreteMeta, updateFieldsSet); err != nil {
@@ -587,6 +619,19 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 
 	if !originMeta.AutoCreated && originMeta.BeforeSave != nil {
 		if err := originMeta.BeforeSave(ctx, model, state.Adding); err != nil {
+			return err
+		}
+	}
+	if !originMeta.AutoCreated {
+		if err := sendPreSave(SaveSignalEvent{
+			Ctx:          ctx,
+			DB:           db,
+			Sender:       originMeta,
+			Instance:     model,
+			Created:      state.Adding,
+			Using:        using,
+			UpdateFields: state.UpdateFields,
+		}); err != nil {
 			return err
 		}
 	}
@@ -637,6 +682,19 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 			return err
 		}
 	}
+	if !originMeta.AutoCreated {
+		if err := sendPostSave(SaveSignalEvent{
+			Ctx:          ctx,
+			DB:           db,
+			Sender:       originMeta,
+			Instance:     model,
+			Created:      !updated,
+			Using:        using,
+			UpdateFields: state.UpdateFields,
+		}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -663,6 +721,11 @@ func prepareRelatedFieldsForSave(ctx context.Context, db *conn.DB, model Model, 
 			continue
 		}
 		relMeta := relModel.ModelMeta()
+		if state.DB != "" && relModel.State().DB != "" {
+			if err := CheckRelationAllowed(model, relModel); err != nil {
+				return err
+			}
+		}
 		if !isModelPKSetForRelation(relModel, relMeta) {
 			if fk.RemoteRel != nil && !fk.RemoteRel.IsMultiple() {
 				if acc := fk.RemoteRel.AccessorName(); acc != "" {
@@ -769,6 +832,11 @@ func prepareRelatedFieldsForSave(ctx context.Context, db *conn.DB, model Model, 
 			continue
 		}
 		relMeta := relModel.ModelMeta()
+		if state.DB != "" && relModel.State().DB != "" {
+			if err := CheckRelationAllowed(model, relModel); err != nil {
+				return err
+			}
+		}
 		if !isModelPKSetForRelation(relModel, relMeta) {
 			return dberr.NewFieldError(fmt.Sprintf("save() prohibited to prevent data loss due to unsaved related object '%s'.", gfk.Name), nil)
 		}
@@ -1293,9 +1361,13 @@ func isModelPKSet(model Model, meta *ModelMeta) bool {
 	if len(pkFields) == 0 {
 		return false
 	}
+	adding := model.State().Adding
 	for _, pf := range pkFields {
 		val, err := model.GetFieldValue(pf.Attname())
 		if err != nil || !isValueSetForPK(pf, val) {
+			return false
+		}
+		if adding && isGoZeroValue(val) {
 			return false
 		}
 	}
@@ -1312,15 +1384,11 @@ func isAutoFieldOrParentLink(f Field) bool {
 			return false
 		}
 		seen[cur] = struct{}{}
-		o2o, ok := cur.(*OneToOneField)
-		if !ok || !o2o.ParentLink {
-			return false
+		if fk, ok := asFK(cur); ok {
+			cur = fk.resolveTargetField()
+			continue
 		}
-		targets := o2o.ForeignRelatedFields()
-		if len(targets) != 1 {
-			return false
-		}
-		cur = targets[0]
+		return false
 	}
 	return false
 }
@@ -1515,6 +1583,7 @@ func RefreshFromDBBase(ctx context.Context, db *conn.DB, model Model, opts ...Re
 		}
 	} else {
 		dbInstanceQS = NewQuerySet[Model](db, meta)
+		dbInstanceQS.hintInstance = model
 		if cfg.fromDB != "" {
 			dbInstanceQS = dbInstanceQS.Using(cfg.fromDB)
 		}
@@ -1630,6 +1699,13 @@ func normalizePKForCompare(v any) any {
 		}
 		v = u
 	}
+	if slice, ok := v.([]any); ok {
+		out := make([]any, len(slice))
+		for i, item := range slice {
+			out[i] = normalizePKForCompare(item)
+		}
+		return out
+	}
 	switch x := v.(type) {
 	case int:
 		return int64(x)
@@ -1690,6 +1766,9 @@ func GetNextOrPreviousByField[T Model](ctx context.Context, db *conn.DB, instanc
 		KV{field.Name() + "__" + op: param},
 	)
 	qs := NewQuerySet[T](db, meta)
+	if dbAlias := instance.State().DB; dbAlias != "" {
+		qs = qs.Using(dbAlias)
+	}
 	if len(args) > 0 {
 		qs = qs.Filter(args...)
 	}

@@ -64,6 +64,7 @@ type Query struct {
 	MaxDepth           int
 	DeferredLoading    DeferredLoadingState
 	ValuesSelect       []string
+	ValuesFieldGroups  []ValuesFieldGroup
 	ValuesMode         bool
 	FilteredRelations  map[string]*FilteredRelation
 	SelectForUpdate    bool
@@ -80,6 +81,12 @@ type Query struct {
 	BaseTable          string
 	UsingAlias         string
 	FilterIsSticky     bool
+}
+
+// ValuesFieldGroup records the logical field name and SQL column width for Values()/ValuesList().
+type ValuesFieldGroup struct {
+	Name  string
+	Width int
 }
 
 // NewQuery creates a new Query rooted at model meta.
@@ -198,6 +205,7 @@ func (q *Query) Clone() *Query {
 		}
 	}
 	cp.ValuesSelect = append([]string(nil), q.ValuesSelect...)
+	cp.ValuesFieldGroups = append([]ValuesFieldGroup(nil), q.ValuesFieldGroups...)
 	cp.FilteredRelations = make(map[string]*FilteredRelation, len(q.FilteredRelations))
 	for k, v := range q.FilteredRelations {
 		cp.FilteredRelations[k] = v.CloneFilteredRelation()
@@ -802,7 +810,11 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 	for pos, name := range names {
 		curNames := names[pos:]
 		if name == "pk" {
-			finalField = curOpts.PK
+			if curOpts.CompositePKField != nil {
+				finalField = curOpts.CompositePKField
+			} else {
+				finalField = curOpts.PK
+			}
 			targets = curOpts.PKFields()
 			rest = curNames[1:]
 			return path, finalField, targets, rest, nil
@@ -1228,6 +1240,15 @@ func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct
 		return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
 	}
 	if len(targets) != 1 {
+		if len(targets) > 1 {
+			cp := NewColPairs(finalAlias, targets, targets, joinInfo.FinalField)
+			if reuse != nil {
+				for _, jl := range joinList {
+					reuse[jl] = struct{}{}
+				}
+			}
+			return cp, nil
+		}
 		return nil, dberr.NewFieldError("Referencing composite/multi-column fields with F() is not supported", nil)
 	}
 	expr, err := joinInfo.TransformFunc(targets[0], finalAlias)
@@ -1897,7 +1918,7 @@ func (q *Query) buildFilterPredicate(
 			LHSStr:       fmt.Sprintf("'%s'", relFieldName),
 			TargetFields: joinInfo.Targets,
 			TargetMeta:   joinInfo.Opts,
-			FromRelation: true,
+			FromRelation: joinInfo.FinalField == nil || joinInfo.FinalField.IsRelation(),
 		}
 		tl.validateAndPrep(q)
 		resExpr, rErr := tl.ResolveExpression(q, allowJoins, canReuse, summarize, false)
@@ -2661,6 +2682,7 @@ func (q *Query) clearSelectFields() {
 	q.Select = nil
 	q.DefaultCols = false
 	q.ValuesSelect = nil
+	q.ValuesFieldGroups = nil
 	q.ValuesMode = false
 }
 
@@ -2673,11 +2695,13 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 		if ann, ok := q.Annotations[name]; ok {
 			q.Select = append(q.Select, ann)
 			q.ValuesSelect = append(q.ValuesSelect, name)
+			q.ValuesFieldGroups = append(q.ValuesFieldGroups, ValuesFieldGroup{Name: name, Width: 1})
 			continue
 		}
 		if es, ok := q.ExtraSelect[name]; ok {
 			q.Select = append(q.Select, NewRawSQL(es.SQL, es.Params))
 			q.ValuesSelect = append(q.ValuesSelect, name)
+			q.ValuesFieldGroups = append(q.ValuesFieldGroups, ValuesFieldGroup{Name: name, Width: 1})
 			continue
 		}
 		parts := strings.Split(name, LookupSep)
@@ -2708,6 +2732,9 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 			}
 			q.Select = append(q.Select, expr)
 			q.ValuesSelect = append(q.ValuesSelect, name)
+		}
+		if len(targets) > 0 {
+			q.ValuesFieldGroups = append(q.ValuesFieldGroups, ValuesFieldGroup{Name: name, Width: len(targets)})
 		}
 	}
 	return nil
@@ -2783,11 +2810,22 @@ func (q *Query) AddDeferredLoading(fieldNames []string, deferMode bool) {
 	// Normalize "pk" to the model's PK field name so later defer(pkName) cancels properly.
 	immSet := make(map[string]struct{}, len(fieldNames))
 	for _, n := range fieldNames {
-		if n == "pk" && q.Model != nil && q.Model.PK != nil {
-			immSet[q.Model.PK.Name()] = struct{}{}
-		} else {
-			immSet[n] = struct{}{}
+		if n == "pk" && q.Model != nil {
+			if q.Model.IsCompositePK() {
+				for _, pkf := range q.Model.PKFields() {
+					immSet[pkf.Name()] = struct{}{}
+					if pkf.Attname() != "" {
+						immSet[pkf.Attname()] = struct{}{}
+					}
+				}
+				continue
+			}
+			if q.Model.PK != nil {
+				immSet[q.Model.PK.Name()] = struct{}{}
+				continue
+			}
 		}
+		immSet[n] = struct{}{}
 	}
 	if q.DeferredLoading.ExistingIsDefer {
 		newSet := make(map[string]struct{})

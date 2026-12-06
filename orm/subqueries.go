@@ -72,6 +72,49 @@ func (uq *UpdateQuery) AddUpdateValues(values map[string]any) error {
 		if name == "pk" && concreteRoot.IsCompositePK() {
 			return dberr.NewFieldError("Composite primary key fields must be updated individually.", nil)
 		}
+		if fo, isFO := field.(*ForeignObject); isFO {
+			pairs := fo.RelatedFields()
+			if len(pairs) == 0 {
+				return dberr.NewFieldError(fmt.Sprintf("Cannot update model field %q (only non-relations and foreign keys permitted).", field.Name()), nil)
+			}
+			m, isM := val.(Model)
+			if val != nil && !isM {
+				return dberr.NewFieldError(fmt.Sprintf("Cannot update field %q with %T", field.Name(), val), nil)
+			}
+			if val == nil || isNilModel(m) {
+				for _, p := range pairs {
+					owner := p[0].ModelMeta()
+					if owner != nil {
+						owner = owner.GetConcreteModel()
+					}
+					if owner != nil && owner != concreteRoot {
+						uq.AddRelatedUpdate(owner, p[0], nil)
+					} else {
+						seq = append(seq, UpdateValue{Field: p[0], Model: owner, Val: nil})
+					}
+				}
+				continue
+			}
+			if !isModelPKSetForRelation(m, m.ModelMeta()) {
+				return dberr.NewFieldError(fmt.Sprintf("Unsaved model instance %v cannot be used in an ORM query.", m), nil)
+			}
+			for _, p := range pairs {
+				tv, gErr := m.GetFieldValue(p[1].Attname())
+				if gErr != nil {
+					return gErr
+				}
+				owner := p[0].ModelMeta()
+				if owner != nil {
+					owner = owner.GetConcreteModel()
+				}
+				if owner != nil && owner != concreteRoot {
+					uq.AddRelatedUpdate(owner, p[0], tv)
+				} else {
+					seq = append(seq, UpdateValue{Field: p[0], Model: owner, Val: tv})
+				}
+			}
+			continue
+		}
 		if !field.IsConcrete() || field.IsManyToMany() {
 			return dberr.NewFieldError(fmt.Sprintf("Cannot update model field %q (only non-relations and foreign keys permitted).", field.Name()), nil)
 		}
@@ -169,19 +212,29 @@ const GetIteratorChunkSize = 100
 
 // DeleteBatch deletes rows in pkList in chunks of GetIteratorChunkSize.
 func (dq *DeleteQuery) DeleteBatch(ctx context.Context, exec backend.Executor, b backend.Backend, pkList []any) (int64, error) {
-	const chunkSize = GetIteratorChunkSize
+	chunkSize := GetIteratorChunkSize
+	meta := dq.GetMeta()
+	if nPK := len(meta.PKFields()); nPK > 1 {
+		chunkSize = chunkSize / nPK
+		if chunkSize < 1 {
+			chunkSize = 1
+		}
+	}
 	var numDeleted int64
-	pkField := dq.GetMeta().PK
+	filterPath := "pk__in"
+	if !meta.IsCompositePK() && meta.PK != nil {
+		filterPath = meta.PK.Attname() + "__in"
+	}
 	for offset := 0; offset < len(pkList); offset += chunkSize {
 		end := offset + chunkSize
 		if end > len(pkList) {
 			end = len(pkList)
 		}
 		dq.Where = NewWhereNode()
-		if err := dq.AddFilter(pkField.Attname()+"__in", pkList[offset:end]); err != nil {
+		if err := dq.AddFilter(filterPath, pkList[offset:end]); err != nil {
 			return numDeleted, err
 		}
-		n, err := dq.DoQuery(ctx, exec, b, dq.GetMeta().DBTable, dq.Where)
+		n, err := dq.DoQuery(ctx, exec, b, meta.DBTable, dq.Where)
 		if err != nil {
 			return numDeleted, err
 		}

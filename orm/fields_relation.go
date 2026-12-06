@@ -698,8 +698,8 @@ func (f *ForeignObject) GetPathInfo(filteredRelation *FilteredRelation) []PathIn
 
 func (f *ForeignObject) GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo {
 	var targetFields []Field
-	if f.Meta != nil && f.Meta.PK != nil {
-		targetFields = []Field{f.Meta.PK}
+	if f.Meta != nil {
+		targetFields = f.Meta.PKFields()
 	}
 	var jf RelatedField = f
 	if f.ReverseExtraRestriction != nil || f.EmptyJoiningFields {

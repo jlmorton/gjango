@@ -592,3 +592,44 @@ func TestOpenTestDBUnknownBackendEnv(t *testing.T) {
 		t.Fatalf("expected unknown backend error, got %v", err)
 	}
 }
+
+func TestMultiDBSuiteIsolation(t *testing.T) {
+	reg, authorMeta, _ := newIsolatedRegistry(t)
+	suite := ormtest.NewSuite(t, ormtest.Config{
+		Registry:  reg,
+		Databases: []string{"default", "other"},
+	})
+	if suite.OtherDB() == nil {
+		t.Fatal("expected OtherDB to be initialized")
+	}
+	if !suite.Connections().Has("default") || !suite.Connections().Has("other") {
+		t.Fatalf("expected both default and other in Connections, got %v", suite.Connections().Aliases())
+	}
+
+	suite.RunTestCase("create_on_other_isolated", func(t *testing.T, tc *ormtest.TestCase) {
+		ctx := tc.Ctx()
+		_, err := orm.Objects[*Author](tc.DB(), authorMeta).Create(ctx, orm.KV{"name": "Def", "slug": "def"})
+		ormtest.AssertNoError(t, err)
+		_, err = orm.Objects[*Author](tc.OtherDB(), authorMeta).Create(ctx, orm.KV{"name": "Oth", "slug": "oth"})
+		ormtest.AssertNoError(t, err)
+
+		defCnt, err := orm.Objects[*Author](tc.DB(), authorMeta).Count(ctx)
+		ormtest.AssertNoError(t, err)
+		othCnt, err := orm.Objects[*Author](tc.OtherDB(), authorMeta).Count(ctx)
+		ormtest.AssertNoError(t, err)
+		if defCnt != 1 || othCnt != 1 {
+			t.Fatalf("expected 1 on each DB, got default=%d other=%d", defCnt, othCnt)
+		}
+	})
+
+	suite.RunTestCase("verify_rolled_back", func(t *testing.T, tc *ormtest.TestCase) {
+		ctx := tc.Ctx()
+		defCnt, err := orm.Objects[*Author](tc.DB(), authorMeta).Count(ctx)
+		ormtest.AssertNoError(t, err)
+		othCnt, err := orm.Objects[*Author](tc.OtherDB(), authorMeta).Count(ctx)
+		ormtest.AssertNoError(t, err)
+		if defCnt != 0 || othCnt != 0 {
+			t.Fatalf("expected 0 on both DBs after rollback, got default=%d other=%d", defCnt, othCnt)
+		}
+	})
+}

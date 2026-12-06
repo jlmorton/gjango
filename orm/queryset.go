@@ -249,6 +249,7 @@ type QuerySet[T Model] struct {
 	knownRelatedObjects map[Field]map[any]Model
 	stickyFilter        bool
 	forWrite            bool
+	hintInstance        Model
 	err                 error
 }
 
@@ -262,8 +263,7 @@ func NewQuerySet[T Model](db *conn.DB, meta *ModelMeta, opts ...QuerySetOption[T
 		query: q,
 	}
 	if db != nil {
-		qs.usingAlias = db.Alias()
-		q.UsingAlias = db.Alias()
+		qs.conns = db.Connections()
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -287,13 +287,14 @@ func (qs *QuerySet[T]) clone() *QuerySet[T] {
 		q.FilterIsSticky = true
 	}
 	cp := &QuerySet[T]{
-		meta:       qs.meta,
-		db:         qs.db,
-		conns:      qs.conns,
-		usingAlias: qs.usingAlias,
-		query:      q,
-		forWrite:   qs.forWrite,
-		err:        qs.err,
+		meta:         qs.meta,
+		db:           qs.db,
+		conns:        qs.conns,
+		usingAlias:   qs.usingAlias,
+		query:        q,
+		forWrite:     qs.forWrite,
+		hintInstance: qs.hintInstance,
+		err:          qs.err,
 	}
 	if len(qs.prefetchLookups) > 0 {
 		cp.prefetchLookups = make([]*PrefetchSpec, len(qs.prefetchLookups))
@@ -315,23 +316,33 @@ func (qs *QuerySet[T]) clone() *QuerySet[T] {
 }
 
 func (qs *QuerySet[T]) resolveDB() (*conn.DB, error) {
+	return qs.resolveDBFor(qs.forWrite)
+}
+
+func (qs *QuerySet[T]) resolveWriteDB() (*conn.DB, error) {
+	return qs.resolveDBFor(true)
+}
+
+func (qs *QuerySet[T]) resolveDBFor(isWrite bool) (*conn.DB, error) {
 	if qs.err != nil {
 		return nil, qs.err
 	}
-	if qs.usingAlias != "" && qs.conns != nil {
-		db, err := qs.conns.Get(qs.usingAlias)
-		if err != nil {
-			return nil, err
-		}
-		return db, nil
+	return resolveRoutedDB(qs.db, qs.conns, qs.usingAlias, qs.meta, isWrite, qs.hintInstance)
+}
+
+// DBAlias returns the effective database alias for this QuerySet (consulting routers when unset).
+func (qs *QuerySet[T]) DBAlias() (string, error) {
+	if qs.usingAlias != "" {
+		return qs.usingAlias, nil
 	}
-	if qs.db != nil {
-		if qs.usingAlias != "" && qs.db.Alias() != qs.usingAlias && qs.conns == nil {
-			return nil, dberr.NewInterfaceError(fmt.Sprintf("The connection %q doesn't exist.", qs.usingAlias), nil)
-		}
-		return qs.db, nil
+	var hints map[string]any
+	if qs.hintInstance != nil && !isNilModel(qs.hintInstance) {
+		hints = map[string]any{HintInstance: qs.hintInstance}
 	}
-	return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+	if qs.forWrite {
+		return DefaultRouter().DBForWrite(qs.meta, hints)
+	}
+	return DefaultRouter().DBForRead(qs.meta, hints)
 }
 
 func (qs *QuerySet[T]) ModelMeta() *ModelMeta        { return qs.meta }
@@ -983,9 +994,17 @@ func (qs *QuerySet[T]) Using(alias string) *QuerySet[T] {
 	if cp.query != nil {
 		cp.query.UsingAlias = alias
 	}
-	if cp.conns != nil && alias != "" {
-		if db, err := cp.conns.Get(alias); err == nil {
+	conns := cp.conns
+	if conns == nil && cp.db != nil {
+		conns = cp.db.Connections()
+		cp.conns = conns
+	}
+	if conns != nil && alias != "" {
+		if db, err := conns.Get(alias); err == nil {
 			cp.db = db
+			if cp.query != nil {
+				cp.query.DB = db
+			}
 		}
 	}
 	return cp
@@ -997,12 +1016,19 @@ func (qs *QuerySet[T]) UsingDB(db *conn.DB) *QuerySet[T] {
 	cp.db = db
 	if db != nil {
 		cp.usingAlias = db.Alias()
+		if c := db.Connections(); c != nil {
+			cp.conns = c
+		}
 		if cp.query != nil {
 			cp.query.UsingAlias = db.Alias()
 			cp.query.DB = db
 		}
-	} else if cp.query != nil {
-		cp.query.DB = nil
+	} else {
+		cp.usingAlias = ""
+		if cp.query != nil {
+			cp.query.UsingAlias = ""
+			cp.query.DB = nil
+		}
 	}
 	return cp
 }
@@ -1360,6 +1386,10 @@ func (qs *QuerySet[T]) Get(ctx context.Context, args ...any) (T, error) {
 	db, err := clone.resolveDB()
 	if err != nil {
 		return zero, err
+	}
+	if clone.usingAlias == "" {
+		clone.db = db
+		clone.usingAlias = dbAliasOrDefault(db)
 	}
 	var limit int64
 	if !clone.query.SelectForUpdate || (db.Features() != nil && db.Features().SupportsSelectForUpdateWithLimit()) {
@@ -2155,6 +2185,7 @@ func (qs *QuerySet[T]) toModelQS() *QuerySet[Model] {
 		db:                  qs.db,
 		conns:               qs.conns,
 		usingAlias:          qs.usingAlias,
+		hintInstance:        qs.hintInstance,
 		query:               qs.query.Clone(),
 		forWrite:            qs.forWrite,
 		err:                 qs.err,
@@ -2366,7 +2397,7 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 	if qs.meta == nil {
 		return zero, dberr.NewFieldError("QuerySet has nil ModelMeta", nil)
 	}
-	db, err := qs.resolveDB()
+	db, err := qs.resolveWriteDB()
 	if err != nil {
 		return zero, err
 	}
@@ -2410,7 +2441,11 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 		}
 		inst.State().MarkFieldUnset(f.Attname())
 	}
-	if err := Save(ctx, db, inst, WithForceInsert(), WithUsing(db.Alias())); err != nil {
+	saveOpts := []SaveOption{WithForceInsert()}
+	if qs.usingAlias != "" {
+		saveOpts = append(saveOpts, WithUsing(qs.usingAlias))
+	}
+	if err := Save(ctx, db, inst, saveOpts...); err != nil {
 		return zero, err
 	}
 	inst.State().ClearUnsetFields()
@@ -2439,10 +2474,18 @@ func applyModelAttrsWithDB(ctx context.Context, db *conn.DB, inst Model, meta *M
 		return dberr.NewFieldError(fmt.Sprintf("Direct assignment to the reverse side of a related set is prohibited. Use %s.Set() instead.", acc), nil)
 	}
 	keys := make([]string, 0, len(attrs))
+	hasPK := false
 	for k := range attrs {
+		if k == "pk" {
+			hasPK = true
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	if hasPK {
+		keys = append(keys, "pk")
+	}
 
 	for _, k := range keys {
 		val := attrs[k]
@@ -2450,11 +2493,11 @@ func applyModelAttrsWithDB(ctx context.Context, db *conn.DB, inst Model, meta *M
 			val = fn()
 		}
 		if k == "pk" {
-			if meta.PK != nil {
-				inst.State().ClearFieldUnset(meta.PK.Attname())
+			for _, pf := range meta.PKFields() {
+				inst.State().ClearFieldUnset(pf.Attname())
 			}
 			if expr, ok := val.(Expression); ok {
-				if meta.PK != nil {
+				if meta.PK != nil && !meta.IsCompositePK() {
 					inst.State().SetPendingExpr(meta.PK.Attname(), expr)
 				}
 				continue
@@ -2805,7 +2848,7 @@ func (qs *QuerySet[T]) Update(ctx context.Context, updates KV) (int64, error) {
 	if len(updates) == 0 {
 		return 0, nil
 	}
-	db, err := qs.resolveDB()
+	db, err := qs.resolveWriteDB()
 	if err != nil {
 		return 0, err
 	}
@@ -2870,7 +2913,7 @@ func (qs *QuerySet[T]) Delete(ctx context.Context) (int64, map[string]int64, err
 	if qs.query.ValuesMode {
 		return 0, nil, dberr.NewFieldError("Cannot call delete() after .values() or .values_list().", nil)
 	}
-	db, err := qs.resolveDB()
+	db, err := qs.resolveWriteDB()
 	if err != nil {
 		return 0, nil, err
 	}
@@ -2907,7 +2950,7 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 		return objs, nil
 	}
 
-	db, err := qs.resolveDB()
+	db, err := qs.resolveWriteDB()
 	if err != nil {
 		return nil, err
 	}
@@ -3234,7 +3277,7 @@ func (qs *QuerySet[T]) BulkUpdate(ctx context.Context, objs []T, fields []string
 		}
 	}
 
-	db, err := qs.resolveDB()
+	db, err := qs.resolveWriteDB()
 	if err != nil {
 		return 0, err
 	}
@@ -3401,6 +3444,7 @@ func (qs *QuerySet[T]) InBulk(ctx context.Context, idList []any, fieldName ...st
 		if u, isNil, err := unwrapValue(key); err == nil && !isNil {
 			key = u
 		}
+		key = PKKey(key)
 		out[key] = item
 	}
 	return out, nil
@@ -4061,10 +4105,55 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 			}
 			visibleRow = append(visibleRow, vals[i])
 		}
-		result = append(result, visibleRow)
+		if groups := v.base.query.ValuesFieldGroups; len(groups) > 0 {
+			groupedRow := make([]any, 0, len(groups))
+			pos := 0
+			for _, g := range groups {
+				w := g.Width
+				if w <= 1 {
+					if pos < len(visibleRow) {
+						groupedRow = append(groupedRow, visibleRow[pos])
+					}
+					pos++
+				} else {
+					end := pos + w
+					if end > len(visibleRow) {
+						end = len(visibleRow)
+					}
+					tup := make([]any, end-pos)
+					copy(tup, visibleRow[pos:end])
+					groupedRow = append(groupedRow, tup)
+					pos = end
+				}
+			}
+			for pos < len(visibleRow) {
+				groupedRow = append(groupedRow, visibleRow[pos])
+				pos++
+			}
+			result = append(result, groupedRow)
+		} else {
+			result = append(result, visibleRow)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, db.TranslateError(err)
+	}
+	if groups := v.base.query.ValuesFieldGroups; len(groups) > 0 {
+		groupedNames := make([]string, 0, len(groups))
+		pos := 0
+		for _, g := range groups {
+			groupedNames = append(groupedNames, g.Name)
+			if g.Width <= 1 {
+				pos++
+			} else {
+				pos += g.Width
+			}
+		}
+		for pos < len(names) {
+			groupedNames = append(groupedNames, names[pos])
+			pos++
+		}
+		names = groupedNames
 	}
 	return names, result, nil
 }
@@ -4259,8 +4348,13 @@ func (r *RawQuerySet[T]) String() string {
 func (r *RawQuerySet[T]) Using(alias string) *RawQuerySet[T] {
 	cp := r.clone()
 	cp.usingAlias = alias
-	if cp.conns != nil && alias != "" {
-		if db, err := cp.conns.Get(alias); err == nil {
+	conns := cp.conns
+	if conns == nil && cp.db != nil {
+		conns = cp.db.Connections()
+		cp.conns = conns
+	}
+	if conns != nil && alias != "" {
+		if db, err := conns.Get(alias); err == nil {
 			cp.db = db
 		}
 	}
@@ -4272,6 +4366,11 @@ func (r *RawQuerySet[T]) UsingDB(db *conn.DB) *RawQuerySet[T] {
 	cp.db = db
 	if db != nil {
 		cp.usingAlias = db.Alias()
+		if c := db.Connections(); c != nil {
+			cp.conns = c
+		}
+	} else {
+		cp.usingAlias = ""
 	}
 	return cp
 }
@@ -4371,16 +4470,9 @@ func (r *RawQuerySet[T]) Slice(ctx context.Context, start, stop int) ([]T, error
 
 // Iterator executes the raw query fresh without reading or populating the result cache.
 func (r *RawQuerySet[T]) Iterator(ctx context.Context) ([]T, error) {
-	db := r.db
-	if db == nil && r.conns != nil && r.usingAlias != "" {
-		var err error
-		db, err = r.conns.Get(r.usingAlias)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if db == nil {
-		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+	db, err := resolveRoutedDB(r.db, r.conns, r.usingAlias, r.meta, false, nil)
+	if err != nil {
+		return nil, err
 	}
 	b := db.Backend()
 	sqlStr := r.rawSQL

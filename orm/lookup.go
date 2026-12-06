@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
 )
@@ -381,18 +382,36 @@ func (l *BuiltinLookup) GetGroupByCols() []*Col {
 }
 
 func effectiveDBAlias(q *Query) string {
-	if q == nil || q.UsingAlias == "" {
-		return "default"
+	if q != nil && q.UsingAlias != "" {
+		return q.UsingAlias
 	}
-	return q.UsingAlias
+	if q != nil && DefaultRouter().HasRouters() {
+		if alias, err := DefaultRouter().DBForRead(q.Model, nil); err == nil && alias != "" {
+			return alias
+		}
+	}
+	if q != nil && q.DB != nil && q.DB.Alias() != "" {
+		return q.DB.Alias()
+	}
+	return conn.DefaultAlias
+}
+
+func checkSubqueryDB(subq, outer *Query) error {
+	if subq == nil || subq.UsingAlias == "" {
+		return nil
+	}
+	if subq.UsingAlias != effectiveDBAlias(outer) {
+		return dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
+	}
+	return nil
 }
 
 func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Subquery, error) {
 	if subq == nil {
 		return nil, dberr.NewFieldError("Subquery has nil Query", nil)
 	}
-	if outer != nil && effectiveDBAlias(subq) != effectiveDBAlias(outer) {
-		return nil, dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
+	if err := checkSubqueryDB(subq, outer); err != nil {
+		return nil, err
 	}
 	if lookupName == "exact" && subq.IsSliced() {
 		if subq.HighMark == nil || *subq.HighMark-subq.LowMark != 1 {
@@ -403,6 +422,11 @@ func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Su
 		numCols := len(subq.Select)
 		if numCols == 0 && len(subq.ValuesSelect) > 0 {
 			numCols = len(subq.ValuesSelect)
+		}
+		if numCols == 0 && subq.DefaultCols && !subq.ValuesMode && subq.Model != nil {
+			if pkFields := subq.Model.PKFields(); len(pkFields) > 1 {
+				numCols = len(pkFields)
+			}
 		}
 		if numCols > 1 {
 			label := lookupName
@@ -448,6 +472,9 @@ func (l *BuiltinLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[s
 		resRHS, err := expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 		if err != nil {
 			return nil, err
+		}
+		if _, isCP := resRHS.(*ColPairs); isCP {
+			return nil, dberr.NewFieldError("CompositePrimaryKey cannot be used as a lookup value.", nil)
 		}
 		cp.Rhs = resRHS
 		cp.RhsIsExpr = true
@@ -760,6 +787,9 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 	}
 	stripUUIDHyphens := b != nil && !b.Features().HasNativeUUIDField() && l.isUUIDTextTarget() && !isBinaryComparisonLookup(l.Name)
 	if expr, ok := l.Rhs.(Expression); ok {
+		if _, isCP := expr.(*ColPairs); isCP {
+			return "", nil, dberr.NewFieldError("CompositePrimaryKey cannot be used as a lookup value.", nil)
+		}
 		if b != nil && b.Vendor() == "postgresql" && l.Name == "exact" {
 			if tr, ok := l.Lhs.(*Transform); ok && tr.IsJSONKeyTransform {
 				if v, isVal := expr.(*Value); isVal && v != nil && v.Val == nil && v.OutputField != nil && v.OutputField.InternalType() == "JSONField" {
@@ -1314,7 +1344,7 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		}
 		ph := compiler.NextPlaceholder()
 		if isJSONKeyTr || isTopJSON {
-			if b != nil && b.Vendor() == "postgresql" {
+			if b != nil && b.Features() != nil && b.Features().SupportsTupleLookups() {
 				placeholders = append(placeholders, ph+"::jsonb")
 			} else if isTopJSON && (b == nil || b.Vendor() == "sqlite") {
 				placeholders = append(placeholders, fmt.Sprintf("JSON(%s)", ph))
@@ -2108,7 +2138,7 @@ func (l *JSONHasKeyLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (stri
 				targetKeys = []string{rhsKeys[len(rhsKeys)-1]}
 			}
 		} else if expr, ok := l.Rhs.(Expression); ok {
-			if b != nil && b.Vendor() == "postgresql" {
+			if b != nil && b.Features() != nil && b.Features().SupportsTupleLookups() {
 				baseExpr := root
 				for _, k := range prefixKeys {
 					baseExpr = KeyTransform(k, baseExpr)
@@ -2240,7 +2270,7 @@ func (l *JSONContainsLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (st
 			return "", nil, err
 		}
 		ph := compiler.NextPlaceholder()
-		if b != nil && b.Vendor() == "postgresql" {
+		if b != nil && b.Features() != nil && b.Features().SupportsTupleLookups() {
 			rhsSQL = ph + "::jsonb"
 		} else {
 			rhsSQL = ph
@@ -2451,6 +2481,9 @@ func rhsTypeNameForError(rhs any) string {
 		if v.TypeTag != "" {
 			return v.TypeTag
 		}
+		if v.Name != "" {
+			return strings.ToUpper(v.Name[:1]) + v.Name[1:]
+		}
 		return v.Name
 	case *IsNullLookup:
 		return "IsNull"
@@ -2555,32 +2588,16 @@ func (l *TupleLookup) validateAndPrep(outer *Query) {
 			l.err = dberr.NewFieldError("Subquery has nil Query", nil)
 			return
 		}
-		if outer != nil && effectiveDBAlias(subq) != effectiveDBAlias(outer) {
-			l.err = dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
+		if err := checkSubqueryDB(subq, outer); err != nil {
+			l.err = err
 			return
 		}
 		if l.Name != "in" && l.Name != "exact" {
 			l.err = dberr.NewFieldError(fmt.Sprintf("'%s' doesn't support multi-column subqueries.", l.Name), nil)
 			return
 		}
-		if l.Name == "exact" {
-			numCols := len(subq.Select)
-			if numCols == 0 && len(subq.ValuesSelect) > 0 {
-				numCols = len(subq.ValuesSelect)
-			}
-			if numCols == 0 && subq.DefaultCols && !subq.ValuesMode {
-				numCols = 1
-			}
-			if numCols != nLHS {
-				l.err = dberr.NewFieldError(fmt.Sprintf("The QuerySet value for the exact lookup must have %d selected fields (received %d)", nLHS, numCols), nil)
-				return
-			}
-			l.err = dberr.NewFieldError("'exact' doesn't support multi-column subqueries.", nil)
-			return
-		}
-		// l.Name == "in"
 		cloned := subq.Clone()
-		if l.FromRelation && !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
+		if l.Name == "in" && l.FromRelation && !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
 			l.TargetMeta != nil && cloned.Model != nil &&
 			cloned.Model.GetConcreteModel() == l.TargetMeta.GetConcreteModel() && len(l.TargetFields) == nLHS {
 			sel := make([]Expression, nLHS)
@@ -2591,16 +2608,35 @@ func (l *TupleLookup) validateAndPrep(outer *Query) {
 			cloned.Select = sel
 			cloned.DefaultCols = false
 			cloned.AnnotationMask = make(map[string]bool)
+		} else if !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
+			cloned.Model != nil && len(cloned.Model.PKFields()) == nLHS {
+			pkFields := cloned.Model.PKFields()
+			sel := make([]Expression, nLHS)
+			initAlias := cloned.GetInitialAlias()
+			for i, pf := range pkFields {
+				sel[i] = pf.GetCol(initAlias)
+			}
+			cloned.Select = sel
+			cloned.DefaultCols = false
+			cloned.AnnotationMask = make(map[string]bool)
 		} else {
 			numCols := len(cloned.Select)
 			if numCols == 0 && len(cloned.ValuesSelect) > 0 {
 				numCols = len(cloned.ValuesSelect)
 			}
 			if numCols == 0 && cloned.DefaultCols && !cloned.ValuesMode {
-				numCols = 1
+				if cloned.Model != nil && len(cloned.Model.PKFields()) > 0 {
+					numCols = len(cloned.Model.PKFields())
+				} else {
+					numCols = 1
+				}
 			}
 			if numCols != nLHS {
-				l.err = dberr.NewFieldError(fmt.Sprintf("The QuerySet value for the 'in' lookup must have %d selected fields (received %d)", nLHS, numCols), nil)
+				lookupLabel := l.Name
+				if l.Name == "in" {
+					lookupLabel = "'in'"
+				}
+				l.err = dberr.NewFieldError(fmt.Sprintf("The QuerySet value for the %s lookup must have %d selected fields (received %d)", lookupLabel, nLHS, numCols), nil)
 				return
 			}
 		}
@@ -2609,6 +2645,28 @@ func (l *TupleLookup) validateAndPrep(outer *Query) {
 	}
 
 	if expr, isExpr := l.RHSRaw.(Expression); isExpr {
+		switch ev := expr.(type) {
+		case *ColPairs:
+			switch l.Name {
+			case "exact", "gt", "gte", "lt", "lte":
+				if len(ev.Targets) != nLHS {
+					l.err = dberr.NewFieldError("Composite field lookups only work with composite expressions.", nil)
+					return
+				}
+				cols := ev.GetCols()
+				l.RHSTuple = make([]any, len(cols))
+				for i, c := range cols {
+					l.RHSTuple[i] = c
+				}
+				l.RHSRaw = nil
+				return
+			}
+		case *ResolvedOuterRef, *OuterRefExpr:
+			switch l.Name {
+			case "exact", "gt", "gte", "lt", "lte":
+				return
+			}
+		}
 		if l.Name == "in" {
 			l.err = dberr.NewFieldError(fmt.Sprintf("'in' subquery lookup of %s must be a Query object (received %q)", l.LHSStr, rhsTypeNameForError(expr)), nil)
 			return
@@ -2816,6 +2874,51 @@ func (l *TupleLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[str
 			}
 		}
 	}
+	if len(l.RHSTuples) > 0 {
+		cp.RHSTuples = make([][]any, len(l.RHSTuples))
+		for ti, tup := range l.RHSTuples {
+			cpTup := make([]any, len(tup))
+			for ci, rv := range tup {
+				if re, ok := rv.(Expression); ok {
+					res, err := re.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+					if err != nil {
+						return nil, err
+					}
+					cpTup[ci] = res
+				} else {
+					cpTup[ci] = rv
+				}
+			}
+			cp.RHSTuples[ti] = cpTup
+		}
+	}
+	if len(cp.RHSTuple) == 0 && cp.RHSSubquery == nil && cp.RHSRaw != nil {
+		if expr, ok := cp.RHSRaw.(Expression); ok {
+			if ror, isROR := expr.(*ResolvedOuterRef); isROR && q != nil && q.OuterQuery == nil {
+				cp.RHSRaw = ror.Clone()
+			} else {
+				res, err := expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+				if err != nil {
+					return nil, err
+				}
+				if cpRHS, isCP := res.(*ColPairs); isCP {
+					if len(cpRHS.Targets) != len(cp.LHSExprs) {
+						return nil, dberr.NewFieldError("Composite field lookups only work with composite expressions.", nil)
+					}
+					cols := cpRHS.GetCols()
+					cp.RHSTuple = make([]any, len(cols))
+					for i, c := range cols {
+						cp.RHSTuple[i] = c
+					}
+					cp.RHSRaw = nil
+				} else if resROR, stillROR := res.(*ResolvedOuterRef); stillROR {
+					cp.RHSRaw = resROR
+				} else {
+					return nil, dberr.NewFieldError("Composite field lookups only work with composite expressions.", nil)
+				}
+			}
+		}
+	}
 	return &cp, nil
 }
 
@@ -2827,6 +2930,30 @@ func (l *TupleLookup) RelabeledClone(changeMap map[string]string) Expression {
 	}
 	if l.RHSSubquery != nil {
 		cp.RHSSubquery = l.RHSSubquery.RelabeledClone(changeMap).(*Subquery)
+	}
+	if len(l.RHSTuple) > 0 {
+		cp.RHSTuple = make([]any, len(l.RHSTuple))
+		for i, rv := range l.RHSTuple {
+			if re, ok := rv.(Expression); ok {
+				cp.RHSTuple[i] = re.RelabeledClone(changeMap)
+			} else {
+				cp.RHSTuple[i] = rv
+			}
+		}
+	}
+	if len(l.RHSTuples) > 0 {
+		cp.RHSTuples = make([][]any, len(l.RHSTuples))
+		for ti, tup := range l.RHSTuples {
+			cpTup := make([]any, len(tup))
+			for ci, rv := range tup {
+				if re, ok := rv.(Expression); ok {
+					cpTup[ci] = re.RelabeledClone(changeMap)
+				} else {
+					cpTup[ci] = rv
+				}
+			}
+			cp.RHSTuples[ti] = cpTup
+		}
 	}
 	return &cp
 }
@@ -2945,7 +3072,7 @@ func (l *TupleLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, [
 		if err != nil {
 			return "", nil, err
 		}
-		if b != nil && b.Vendor() == "postgresql" {
+		if b != nil && b.Features() != nil && b.Features().SupportsTupleLookups() {
 			tupleStrs := make([]string, len(validTuples))
 			for ti, tup := range validTuples {
 				elemSQLs := make([]string, len(tup))
@@ -2985,7 +3112,23 @@ func (l *TupleLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, [
 	if err != nil {
 		return "", nil, err
 	}
-	if b != nil && b.Vendor() == "postgresql" {
+	if l.Name == "exact" && l.RHSSubquery != nil {
+		subSQL, subParams, err := l.RHSSubquery.AsSQL(compiler, b)
+		if err != nil {
+			return "", nil, err
+		}
+		params = append(params, subParams...)
+		return fmt.Sprintf("(%s) = %s", strings.Join(lhsSQLs, ", "), subSQL), params, nil
+	}
+	if len(l.RHSTuple) == 0 && l.RHSRaw != nil {
+		if expr, ok := l.RHSRaw.(Expression); ok {
+			if _, _, err := compiler.Compile(expr); err != nil {
+				return "", nil, err
+			}
+		}
+		return "", nil, dberr.NewFieldError("Composite field lookups only work with composite expressions.", nil)
+	}
+	if b != nil && b.Features() != nil && b.Features().SupportsTupleLookups() {
 		op := "="
 		switch l.Name {
 		case "gt":
