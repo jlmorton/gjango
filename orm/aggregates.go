@@ -112,6 +112,24 @@ func (a *Aggregate) ContainsColumnReferences() bool {
 	return anySourceContainsCols(a.GetSourceExpressions())
 }
 
+// DefaultAlias returns Django's automatic aggregate alias (e.g. "book__pages__sum").
+func (a *Aggregate) DefaultAlias() string {
+	suffix := strings.ToLower(a.Function)
+	if len(a.Expressions) > 0 {
+		switch v := a.Expressions[0].(type) {
+		case *FExpr:
+			return v.Name + LookupSep + suffix
+		case *Col:
+			if v.Target != nil {
+				return v.Target.Name() + LookupSep + suffix
+			}
+		case *Star:
+			return "star" + LookupSep + suffix
+		}
+	}
+	return suffix
+}
+
 func (a *Aggregate) GetSourceExpressions() []Expression {
 	out := append([]Expression(nil), a.Expressions...)
 	if a.FilterExpr != nil {

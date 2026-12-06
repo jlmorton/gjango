@@ -771,6 +771,50 @@ func (c *SQLCompiler) findOrderingName(
 	return []*OrderBy{NewOrderBy(expr, !defaultAsc)}, nil
 }
 
+func collectGroupByExprs(e Expression) []Expression {
+	if e == nil {
+		return nil
+	}
+	switch v := e.(type) {
+	case *Value, *Star, *Aggregate:
+		return nil
+	case *OrderBy:
+		return collectGroupByExprs(v.Expr)
+	case *Ref:
+		return collectGroupByExprs(v.Source)
+	case *Window:
+		cols := v.GetGroupByCols()
+		out := make([]Expression, len(cols))
+		for i, col := range cols {
+			out[i] = col
+		}
+		return out
+	case *Func:
+		if strings.EqualFold(v.Function, "RANDOM") {
+			return nil
+		}
+		if !v.ContainsAggregate() {
+			return []Expression{v}
+		}
+		var out []Expression
+		for _, src := range v.GetSourceExpressions() {
+			out = append(out, collectGroupByExprs(src)...)
+		}
+		return out
+	case *Col, *RawSQL, *Subquery, *Exists:
+		return []Expression{v}
+	default:
+		if !e.ContainsAggregate() {
+			return []Expression{e}
+		}
+		var out []Expression
+		for _, src := range e.GetSourceExpressions() {
+			out = append(out, collectGroupByExprs(src)...)
+		}
+		return out
+	}
+}
+
 // GetGroupBy computes GROUP BY items when aggregates or explicit GroupBy are present.
 func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem) ([]SelectItem, error) {
 	q := c.Query
@@ -790,34 +834,17 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 		return nil, nil
 	}
 
-	var cols []*Col
-	seen := make(map[string]struct{})
-	addCol := func(col *Col) {
-		if col == nil || col.Target == nil {
-			return
-		}
-		key := col.Alias + "." + col.Target.Column()
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		cols = append(cols, col)
-	}
-
+	var exprs []Expression
 	if len(q.GroupBy) > 0 {
 		for _, g := range q.GroupBy {
-			for _, col := range g.GetGroupByCols() {
-				addCol(col)
-			}
+			exprs = append(exprs, collectGroupByExprs(g)...)
 		}
 	} else {
 		for _, item := range selectItems {
 			if item.Expr == nil || item.Expr.ContainsAggregate() {
 				continue
 			}
-			for _, col := range item.Expr.GetGroupByCols() {
-				addCol(col)
-			}
+			exprs = append(exprs, collectGroupByExprs(item.Expr)...)
 		}
 	}
 
@@ -825,24 +852,39 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 		if ob.Expr == nil || ob.Expr.ContainsAggregate() {
 			continue
 		}
-		for _, col := range ob.Expr.GetGroupByCols() {
-			addCol(col)
-		}
+		exprs = append(exprs, collectGroupByExprs(ob.Expr)...)
 	}
 
-	// If GROUP BY has columns, also collapse to PK when grouping by the primary key of the base table.
-	if len(cols) == 0 {
+	if len(exprs) == 0 {
 		return nil, nil
 	}
 
-	out := make([]SelectItem, 0, len(cols))
-	for _, col := range cols {
-		sqlStr, params, err := c.Compile(col)
+	out := make([]SelectItem, 0, len(exprs))
+	seen := make(map[string]struct{}, len(exprs))
+	for _, expr := range exprs {
+		sqlStr, params, err := c.Compile(expr)
+		if err == dberr.ErrEmptyResultSet {
+			if val, ok := emptyResultSetValue(expr); ok {
+				sqlStr, params, err = c.Compile(NewValue(val))
+			} else {
+				sqlStr, params, err = "0", nil, nil
+			}
+		} else if err == dberr.ErrFullResultSet {
+			sqlStr, params, err = c.Compile(NewValue(true))
+		}
 		if err != nil {
 			return nil, err
 		}
+		if sqlStr == "" {
+			continue
+		}
+		key := sqlStr + "|" + fmt.Sprintf("%#v", params)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
 		out = append(out, SelectItem{
-			Expr:   col,
+			Expr:   expr,
 			SQL:    sqlStr,
 			Params: params,
 		})
@@ -906,6 +948,15 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	var params []any
 	for _, item := range selItems {
 		exprSQL, exprParams, err := c.Compile(item.Expr)
+		if err == dberr.ErrEmptyResultSet {
+			if val, ok := emptyResultSetValue(item.Expr); ok {
+				exprSQL, exprParams, err = c.Compile(NewValue(val))
+			} else {
+				exprSQL, exprParams, err = "0", nil, nil
+			}
+		} else if err == dberr.ErrFullResultSet {
+			exprSQL, exprParams, err = c.Compile(NewValue(true))
+		}
 		if err != nil {
 			return "", nil, err
 		}

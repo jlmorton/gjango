@@ -201,8 +201,10 @@ func inferOutputField(val any) Field {
 		return NewDateField("")
 	case types.Time:
 		return NewTimeField("")
-	case types.Duration:
+	case types.Duration, time.Duration:
 		return NewDurationField("")
+	case time.Time:
+		return NewDateTimeField("")
 	case types.UUID:
 		return NewUUIDField("")
 	case string:
@@ -304,6 +306,12 @@ func (v *Value) Hash() uint64 {
 func (v *Value) String() string {
 	return fmt.Sprintf("Value(%s)", formatExprValueRepr(v.Val))
 }
+
+func (v *Value) Add(rhs any) *CombinedExpression { return NewCombinedExpression(v, "+", asExpression(rhs)) }
+func (v *Value) Sub(rhs any) *CombinedExpression { return NewCombinedExpression(v, "-", asExpression(rhs)) }
+func (v *Value) Mul(rhs any) *CombinedExpression { return NewCombinedExpression(v, "*", asExpression(rhs)) }
+func (v *Value) Div(rhs any) *CombinedExpression { return NewCombinedExpression(v, "/", asExpression(rhs)) }
+func (v *Value) Mod(rhs any) *CombinedExpression { return NewCombinedExpression(v, "%%", asExpression(rhs)) }
 
 func formatExprValueRepr(val any) string {
 	switch x := val.(type) {
@@ -497,13 +505,50 @@ func (c *CombinedExpression) GetOutputField() (Field, error) {
 	if c.OutputField != nil {
 		return c.OutputField, nil
 	}
+	var lhsField, rhsField Field
+	var lhsType, rhsType string
 	if c.LHS != nil {
 		if f, err := c.LHS.GetOutputField(); err == nil && f != nil {
-			return f, nil
+			lhsField = f
+			lhsType = f.InternalType()
 		}
 	}
 	if c.RHS != nil {
-		return c.RHS.GetOutputField()
+		if f, err := c.RHS.GetOutputField(); err == nil && f != nil {
+			rhsField = f
+			rhsType = f.InternalType()
+		}
+	}
+	isTemporal := func(t string) bool {
+		return t == "DateField" || t == "DateTimeField" || t == "TimeField"
+	}
+	if c.Connector == "-" && isTemporal(lhsType) && lhsType == rhsType {
+		return NewDurationField(""), nil
+	}
+	if lhsType == "DurationField" && isTemporal(rhsType) {
+		return rhsField, nil
+	}
+	if rhsType == "DurationField" && isTemporal(lhsType) {
+		return lhsField, nil
+	}
+	if lhsType == "DurationField" || rhsType == "DurationField" {
+		return NewDurationField(""), nil
+	}
+	isIntType := func(t string) bool {
+		switch t {
+		case "IntegerField", "BigIntegerField", "SmallIntegerField", "PositiveIntegerField", "PositiveBigIntegerField", "PositiveSmallIntegerField", "AutoField", "BigAutoField", "SmallAutoField":
+			return true
+		}
+		return false
+	}
+	if (lhsType == "FloatField" && isIntType(rhsType)) || (rhsType == "FloatField" && isIntType(lhsType)) {
+		return NewFloatField(""), nil
+	}
+	if lhsField != nil {
+		return lhsField, nil
+	}
+	if rhsField != nil {
+		return rhsField, nil
 	}
 	return nil, nil
 }
@@ -537,6 +582,36 @@ func (c *CombinedExpression) AsSQL(compiler *SQLCompiler, b backend.Backend) (st
 	if conn == "%%" {
 		conn = "%"
 	}
+
+	var lhsType, rhsType string
+	if c.LHS != nil {
+		if f, err := c.LHS.GetOutputField(); err == nil && f != nil {
+			lhsType = f.InternalType()
+		}
+	}
+	if c.RHS != nil {
+		if f, err := c.RHS.GetOutputField(); err == nil && f != nil {
+			rhsType = f.InternalType()
+		}
+	}
+	isTemporal := func(t string) bool {
+		return t == "DateField" || t == "DateTimeField" || t == "TimeField"
+	}
+	if b != nil && b.Vendor() == "sqlite" {
+		if conn == "-" && isTemporal(lhsType) && lhsType == rhsType {
+			if lhsType == "TimeField" {
+				return fmt.Sprintf("django_time_diff(%s, %s)", lhsSQL, rhsSQL), params, nil
+			}
+			return fmt.Sprintf("django_timestamp_diff(%s, %s)", lhsSQL, rhsSQL), params, nil
+		}
+		if (lhsType == "DurationField" || rhsType == "DurationField") && lhsType != rhsType {
+			switch conn {
+			case "+", "-", "*", "/":
+				return fmt.Sprintf("(django_format_dtdelta('%s', %s, %s))", conn, lhsSQL, rhsSQL), params, nil
+			}
+		}
+	}
+
 	sqlStr := fmt.Sprintf("(%s %s %s)", lhsSQL, conn, rhsSQL)
 	if b != nil && b.Vendor() == "sqlite" {
 		if outF, err := c.GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DecimalField" {
@@ -745,6 +820,47 @@ func (f *Func) ResolveExpression(q *Query, allowJoins bool, reuse map[string]str
 	return &cp, nil
 }
 
+func emptyResultSetValue(expr Expression) (any, bool) {
+	switch e := expr.(type) {
+	case *Subquery:
+		return nil, true
+	case *Exists:
+		return false, true
+	case *Aggregate:
+		if e.Function == "COUNT" {
+			return int64(0), true
+		}
+		return nil, true
+	case *Func:
+		if strings.EqualFold(e.Function, "COALESCE") {
+			for _, arg := range e.Expressions {
+				v, ok := emptyResultSetValue(arg)
+				if !ok || v != nil {
+					return v, ok
+				}
+			}
+			return nil, true
+		}
+	case *ExpressionWrapper:
+		return emptyResultSetValue(e.Expr)
+	}
+	return nil, false
+}
+
+func compileFuncArg(compiler *SQLCompiler, e Expression) (string, []any, error) {
+	sqlStr, params, err := compiler.Compile(e)
+	if err == dberr.ErrEmptyResultSet {
+		if val, ok := emptyResultSetValue(e); ok {
+			return compiler.Compile(NewValue(val))
+		}
+		return "", nil, dberr.ErrEmptyResultSet
+	}
+	if err == dberr.ErrFullResultSet {
+		return compiler.Compile(NewValue(true))
+	}
+	return sqlStr, params, err
+}
+
 func (f *Func) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	if f.Err != nil {
 		return "", nil, f.Err
@@ -755,7 +871,7 @@ func (f *Func) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 	argSQLs := make([]string, 0, len(f.Expressions))
 	var params []any
 	for _, e := range f.Expressions {
-		sqlStr, p, err := compiler.Compile(e)
+		sqlStr, p, err := compileFuncArg(compiler, e)
 		if err != nil {
 			return "", nil, err
 		}
@@ -1370,6 +1486,17 @@ func NewRawSQL(sql string, params []any, outputField ...Field) *RawSQL {
 }
 
 func (r *RawSQL) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if q != nil && q.Model != nil && len(q.Model.Parents) > 0 {
+		lowerSQL := strings.ToLower(r.SQL)
+		for _, parent := range q.Model.GetParentList() {
+			for _, pf := range parent.LocalFields {
+				if pf.Column() != "" && strings.Contains(lowerSQL, strings.ToLower(pf.Column())) {
+					_, _ = q.ResolveRef(pf.Name(), allowJoins, reuse, summarize)
+					break
+				}
+			}
+		}
+	}
 	return r.Clone(), nil
 }
 
@@ -1695,6 +1822,12 @@ func (n *NegatedExpression) ResolveExpression(q *Query, allowJoins bool, reuse m
 func (n *NegatedExpression) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	sqlStr, params, err := compiler.Compile(n.Inner)
 	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return "", nil, dberr.ErrFullResultSet
+		}
+		if err == dberr.ErrFullResultSet {
+			return "", nil, dberr.ErrEmptyResultSet
+		}
 		return "", nil, err
 	}
 	return fmt.Sprintf("NOT (%s)", sqlStr), params, nil

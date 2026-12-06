@@ -1070,6 +1070,11 @@ func addPKFilterToQuery(q *Query, model Model, meta *ModelMeta) error {
 
 func queryExists(ctx context.Context, db *conn.DB, base *Query) (bool, error) {
 	q := base.Clone()
+	if q.GroupByAll && len(q.GroupBy) == 0 && q.Model != nil {
+		for _, pkf := range q.Model.PKFields() {
+			q.GroupBy = append(q.GroupBy, pkf.GetCol(q.GetInitialAlias()))
+		}
+	}
 	q.ClearSelectClause()
 	q.AddSelect(NewRawSQL("1", nil, NewIntegerField("")))
 	one := int64(1)

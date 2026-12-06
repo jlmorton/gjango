@@ -485,6 +485,40 @@ func (qs *QuerySet[T]) Distinct(fields ...string) *QuerySet[T] {
 	return cp
 }
 
+func validateDeferredFields(meta *ModelMeta, fields []string) error {
+	if meta == nil {
+		return nil
+	}
+	for _, f := range fields {
+		parts := strings.Split(f, LookupSep)
+		cur := meta
+		for i, p := range parts {
+			if p == "pk" {
+				if i < len(parts)-1 {
+					return dberr.NewFieldDoesNotExistError(cur.ObjectName, f, "", nil)
+				}
+				break
+			}
+			item, err := cur.GetAnyField(p)
+			if err != nil {
+				return dberr.NewFieldDoesNotExistError(cur.ObjectName, p, "", err)
+			}
+			if i < len(parts)-1 {
+				if rf, ok := item.(RelatedField); ok && rf.TargetModelMeta() != nil {
+					cur = rf.TargetModelMeta()
+					continue
+				}
+				if rr, ok := item.(ReverseRelation); ok && rr.Model() != nil {
+					cur = rr.Model()
+					continue
+				}
+				return dberr.NewFieldDoesNotExistError(cur.ObjectName, p, "", nil)
+			}
+		}
+	}
+	return nil
+}
+
 // Only restricts loaded concrete fields to the specified names.
 func (qs *QuerySet[T]) Only(fields ...string) *QuerySet[T] {
 	cp := qs.clone()
@@ -506,6 +540,10 @@ func (qs *QuerySet[T]) Only(fields ...string) *QuerySet[T] {
 			return cp
 		}
 	}
+	if err := validateDeferredFields(cp.meta, fields); err != nil {
+		cp.err = err
+		return cp
+	}
 	cp.query.AddDeferredLoading(fields, false)
 	return cp
 }
@@ -522,6 +560,10 @@ func (qs *QuerySet[T]) Defer(fields ...string) *QuerySet[T] {
 	}
 	if len(fields) == 0 {
 		cp.query.ClearDeferredLoading()
+		return cp
+	}
+	if err := validateDeferredFields(cp.meta, fields); err != nil {
+		cp.err = err
 		return cp
 	}
 	cp.query.AddDeferredLoading(fields, true)
@@ -1128,6 +1170,71 @@ func (qs *QuerySet[T]) Get(ctx context.Context, args ...any) (T, error) {
 	return zero, dberr.NewMultipleObjectsReturnedError(objName, len(items), msg, nil)
 }
 
+func containsSubqueryExpr(e Expression) bool {
+	if e == nil {
+		return false
+	}
+	if _, ok := e.(*Subquery); ok {
+		return true
+	}
+	for _, src := range e.GetSourceExpressions() {
+		if containsSubqueryExpr(src) {
+			return true
+		}
+	}
+	return false
+}
+
+func refNeedsSubquery(e Expression) bool {
+	if e == nil {
+		return false
+	}
+	if r, ok := e.(*Ref); ok && r.Source != nil {
+		if r.Source.ContainsOverClause() || containsSubqueryExpr(r.Source) {
+			return true
+		}
+	}
+	for _, src := range e.GetSourceExpressions() {
+		if refNeedsSubquery(src) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnorderedAggregationGrouping(q *Query) bool {
+	if q == nil || (!q.GroupByAll && len(q.GroupBy) == 0) {
+		return false
+	}
+	if !q.ValuesMode && len(q.GroupBy) == 0 {
+		return false
+	}
+	meta := q.GetMeta()
+	if meta == nil {
+		return true
+	}
+	pkFields := meta.PKFields()
+	if len(pkFields) == 0 {
+		return true
+	}
+	grouped := make(map[string]struct{})
+	src := q.GroupBy
+	if len(src) == 0 {
+		src = q.Select
+	}
+	for _, expr := range src {
+		if col, ok := expr.(*Col); ok && col.Target != nil {
+			grouped[col.Target.Attname()] = struct{}{}
+		}
+	}
+	for _, pkf := range pkFields {
+		if _, ok := grouped[pkf.Attname()]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // First returns the first object matching the QuerySet, or zero T and nil error if empty.
 func (qs *QuerySet[T]) First(ctx context.Context) (T, error) {
 	var zero T
@@ -1136,7 +1243,7 @@ func (qs *QuerySet[T]) First(ctx context.Context) (T, error) {
 	}
 	ordered := qs
 	if !qs.query.HasOrdering() {
-		if qs.query.GroupByAll || len(qs.query.GroupBy) > 0 {
+		if hasUnorderedAggregationGrouping(qs.query) {
 			return zero, dberr.NewFieldError("Cannot use QuerySet.First() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
 		}
 		ordered = qs.OrderBy("pk")
@@ -1161,7 +1268,7 @@ func (qs *QuerySet[T]) Last(ctx context.Context) (T, error) {
 	if qs.query.HasOrdering() {
 		ordered = qs.Reverse()
 	} else {
-		if qs.query.GroupByAll || len(qs.query.GroupBy) > 0 {
+		if hasUnorderedAggregationGrouping(qs.query) {
 			return zero, dberr.NewFieldError("Cannot use QuerySet.Last() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
 		}
 		ordered = qs.OrderBy("-pk")
@@ -1362,6 +1469,14 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 		(qualify != nil && len(qualify.Children) > 0) ||
 		q.Distinct ||
 		q.Combinator != ""
+	if !needsSubquery {
+		for _, r := range resolvedAggs {
+			if refNeedsSubquery(r) {
+				needsSubquery = true
+				break
+			}
+		}
+	}
 
 	if needsSubquery {
 		inner := q.Clone()
@@ -1404,6 +1519,13 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 	}
 
 	// Direct single-SELECT aggregation (no subquery needed)
+	for _, k := range keys {
+		res, err := aggs[k].ResolveExpression(q, true, nil, false, false)
+		if err != nil {
+			return nil, err
+		}
+		resolvedAggs[k] = res
+	}
 	q.ClearSelectClause()
 	q.ClearOrdering(true, true)
 	q.ClearSelectRelated()
@@ -2876,25 +2998,46 @@ func newValuesQuerySet(base *QuerySet[Model], fields ...string) *ValuesQuerySet 
 	if v.base.err != nil {
 		return v
 	}
-	v.maskAnnotationsForValues(fields)
+	if err := v.maskAnnotationsForValues(fields); err != nil {
+		v.base.err = err
+		return v
+	}
 	if err := v.applyFields(); err != nil {
 		v.base.err = err
 	}
 	return v
 }
 
-func (v *ValuesQuerySet) maskAnnotationsForValues(fields []string) {
+func (v *ValuesQuerySet) maskAnnotationsForValues(fields []string) error {
 	if len(fields) == 0 || v.base == nil || v.base.query == nil {
-		return
+		return nil
 	}
 	q := v.base.query
 	mask := make(map[string]bool)
 	for _, f := range fields {
-		if _, ok := q.Annotations[f]; ok {
-			mask[f] = true
+		parts := strings.Split(f, LookupSep)
+		matched := false
+		for i := len(parts); i >= 1; i-- {
+			cand := strings.Join(parts[:i], LookupSep)
+			if _, ok := q.Annotations[cand]; ok {
+				if q.AnnotationMask != nil {
+					if selected, exists := q.AnnotationMask[cand]; exists && !selected {
+						return dberr.NewFieldError(fmt.Sprintf("Cannot select the '%s' alias. Use annotate() to promote it.", cand), nil)
+					}
+				}
+				mask[cand] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			if _, ok := q.Annotations[f]; ok {
+				mask[f] = true
+			}
 		}
 	}
 	q.AnnotationMask = mask
+	return nil
 }
 
 func (v *ValuesQuerySet) applyFields() error {
@@ -3032,7 +3175,10 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 	}
 	cp.fields = append([]string(nil), fields...)
 	if cp.base.err == nil {
-		cp.maskAnnotationsForValues(fields)
+		if err := cp.maskAnnotationsForValues(fields); err != nil {
+			cp.base.err = err
+			return cp
+		}
 		if err := cp.applyFields(); err != nil {
 			cp.base.err = err
 		}
@@ -3205,7 +3351,7 @@ func (v *ValuesQuerySet) First(ctx context.Context) (map[string]any, error) {
 	}
 	ordered := v
 	if !v.base.query.HasOrdering() {
-		if v.base.query.GroupByAll || len(v.base.query.GroupBy) > 0 {
+		if hasUnorderedAggregationGrouping(v.base.query) {
 			return nil, dberr.NewFieldError("Cannot use QuerySet.First() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
 		}
 		ordered = v.OrderBy("pk")
@@ -3226,7 +3372,7 @@ func (v *ValuesQuerySet) Last(ctx context.Context) (map[string]any, error) {
 	if v.base.query.HasOrdering() {
 		ordered = v.Reverse()
 	} else {
-		if v.base.query.GroupByAll || len(v.base.query.GroupBy) > 0 {
+		if hasUnorderedAggregationGrouping(v.base.query) {
 			return nil, dberr.NewFieldError("Cannot use QuerySet.Last() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
 		}
 		ordered = v.OrderBy("-pk")

@@ -281,7 +281,9 @@ func (q *Query) TableAlias(tableName string, create bool, filteredRelation *Filt
 
 // Join adds join to the query (or reuses an existing matching join) and returns its alias.
 func (q *Query) Join(join *Join, reuse map[string]struct{}) string {
-	for _, existingAlias := range q.TableMap[join.TableName] {
+	aliases := q.TableMap[join.TableName]
+	for i := len(aliases) - 1; i >= 0; i-- {
+		existingAlias := aliases[i]
 		existing, ok := q.AliasMap[existingAlias].(*Join)
 		if !ok {
 			continue
@@ -699,27 +701,31 @@ func (q *Query) SolveLookupType(arg string, summarize bool) (lookups []string, p
 		return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("invalid lookup path %q", arg), nil)
 	}
 
-	if ann, ok := q.Annotations[split[0]]; ok {
-		reffedExpr = ann
-		if len(split) == 1 {
-			return []string{"exact"}, nil, reffedExpr, nil
-		}
-		for _, trName := range split[1 : len(split)-1] {
-			tr, ok := transformRegistryLookup(trName)
-			if !ok {
-				return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q on annotation %q", trName, split[0]), nil)
+	for i := len(split); i >= 1; i-- {
+		cand := strings.Join(split[:i], LookupSep)
+		if ann, ok := q.Annotations[cand]; ok {
+			reffedExpr = ann
+			if i == len(split) {
+				return []string{"exact"}, nil, reffedExpr, nil
 			}
-			reffedExpr = tr(reffedExpr)
+			rem := split[i:]
+			for _, trName := range rem[:len(rem)-1] {
+				tr, ok := transformRegistryLookup(trName)
+				if !ok {
+					return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q on annotation %q", trName, cand), nil)
+				}
+				reffedExpr = tr(reffedExpr)
+			}
+			last := rem[len(rem)-1]
+			if _, ok := lookupRegistryLookup(last); ok {
+				return []string{last}, nil, reffedExpr, nil
+			}
+			if tr, ok := transformRegistryLookup(last); ok {
+				reffedExpr = tr(reffedExpr)
+				return []string{"exact"}, nil, reffedExpr, nil
+			}
+			return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("unsupported lookup %q for annotation %q", last, cand), nil)
 		}
-		last := split[len(split)-1]
-		if _, ok := lookupRegistryLookup(last); ok {
-			return []string{last}, nil, reffedExpr, nil
-		}
-		if tr, ok := transformRegistryLookup(last); ok {
-			reffedExpr = tr(reffedExpr)
-			return []string{"exact"}, nil, reffedExpr, nil
-		}
-		return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("unsupported lookup %q for annotation %q", last, split[0]), nil)
 	}
 
 	return []string{}, split, nil, nil
@@ -776,6 +782,10 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 		switch v := item.(type) {
 		case Field:
 			if rf, ok := v.(RelatedField); ok {
+				if v.ModelMeta() != nil && v.ModelMeta() != curOpts {
+					parentPath := curOpts.GetPathToParent(v.ModelMeta())
+					path = append(path, parentPath...)
+				}
 				stepPath = rf.GetPathInfo(nil)
 				finalField = v
 				targets = rf.ForeignRelatedFields()
@@ -1039,25 +1049,37 @@ func hasJoinedColumn(expr Expression, aliasMap map[string]TableOrJoin) bool {
 
 // ResolveRef resolves an F("field") or F("rel__field") or annotation reference.
 func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct{}, summarize bool) (Expression, error) {
-	if ann, ok := q.Annotations[name]; ok {
-		if !allowJoins && hasJoinedColumn(ann, q.AliasMap) {
-			return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
-		}
-		if summarize {
-			return NewRef(name, ann), nil
-		}
-		return ann.Clone(), nil
-	}
-
 	parts := strings.Split(name, LookupSep)
-	if ann, ok := q.Annotations[parts[0]]; ok {
+	for i := len(parts); i >= 1; i-- {
+		cand := strings.Join(parts[:i], LookupSep)
+		ann, ok := q.Annotations[cand]
+		if !ok {
+			continue
+		}
+		if summarize && q.AnnotationMask != nil {
+			if selected, masked := q.AnnotationMask[cand]; masked && !selected {
+				return nil, dberr.NewFieldError(fmt.Sprintf("Cannot aggregate over the '%s' alias. Use annotate() to promote it.", cand), nil)
+			}
+		}
+		if i == len(parts) {
+			if !allowJoins && hasJoinedColumn(ann, q.AliasMap) {
+				return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
+			}
+			if summarize {
+				return NewRef(cand, ann), nil
+			}
+			return ann.Clone(), nil
+		}
 		expr := ann.Clone()
-		for _, trName := range parts[1:] {
+		for _, trName := range parts[i:] {
 			trCtor, ok := transformRegistryLookup(trName)
 			if !ok {
 				return nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q", trName), nil)
 			}
 			expr = trCtor(expr)
+		}
+		if summarize {
+			return NewRef(cand, expr), nil
 		}
 		return expr, nil
 	}
@@ -1815,8 +1837,32 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 	return cond, nil, nil
 }
 
+// checkAlias validates that an annotation or filtered relation alias is non-empty
+// and does not contain characters susceptible to SQL injection (matching Django 5.2's check_alias).
+func checkAlias(alias string) error {
+	if alias == "" {
+		return dberr.NewFieldError("Column aliases cannot be empty.", nil)
+	}
+	for _, r := range alias {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return dberr.NewFieldError("Column aliases cannot contain whitespace characters, hashes, control characters, quotation marks, semicolons, or SQL comments.", nil)
+		}
+		switch r {
+		case ' ', '\t', '\n', '\r', '\v', '\f', '#', '"', '\'', '`', ';', '[', ']':
+			return dberr.NewFieldError("Column aliases cannot contain whitespace characters, hashes, control characters, quotation marks, semicolons, or SQL comments.", nil)
+		}
+	}
+	if strings.Contains(alias, "--") || strings.Contains(alias, "/*") || strings.Contains(alias, "*/") {
+		return dberr.NewFieldError("Column aliases cannot contain whitespace characters, hashes, control characters, quotation marks, semicolons, or SQL comments.", nil)
+	}
+	return nil
+}
+
 // AddAnnotation adds a named annotation expression to the Query.
 func (q *Query) AddAnnotation(alias string, expr Expression) error {
+	if err := checkAlias(alias); err != nil {
+		return err
+	}
 	if expr == nil {
 		return dberr.NewFieldError("annotation expression cannot be nil", nil)
 	}
@@ -1833,6 +1879,9 @@ func (q *Query) AddAnnotation(alias string, expr Expression) error {
 
 // AddFilteredRelation validates and registers a FilteredRelation under alias on the Query.
 func (q *Query) AddFilteredRelation(fr *FilteredRelation, alias string) error {
+	if err := checkAlias(alias); err != nil {
+		return err
+	}
 	if fr == nil || fr.RelationName == "" {
 		return dberr.NewFieldError("FilteredRelation relation_name cannot be empty.", nil)
 	}

@@ -325,6 +325,7 @@ func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Su
 		if cloned.Model != nil && cloned.Model.PK != nil {
 			cloned.Select = []Expression{cloned.Model.PK.GetCol(cloned.GetInitialAlias())}
 			cloned.DefaultCols = false
+			cloned.AnnotationMask = make(map[string]bool)
 		}
 	}
 	return NewSubquery(cloned), nil
