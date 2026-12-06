@@ -24,16 +24,26 @@ type ValidatorFunc func(val any) error
 
 func (f ValidatorFunc) Validate(val any) error { return f(val) }
 
-// MinValueValidator constructs a Validator enforcing val >= limit (supports int64 or func() int64).
+// MinValueValidator constructs a Validator enforcing val >= limit (supports int, int64, *big.Int, or callables).
 type MinValueValidator struct {
 	Limit     int64
-	LimitFunc func() int64
+	LimitBig  *big.Int
+	LimitFunc func() any
 }
 
 func NewMinValueValidator(limit any) *MinValueValidator {
 	switch v := limit.(type) {
 	case func() int64:
+		return &MinValueValidator{LimitFunc: func() any { return v() }}
+	case func() *big.Int:
+		return &MinValueValidator{LimitFunc: func() any { return v() }}
+	case func() any:
 		return &MinValueValidator{LimitFunc: v}
+	case *big.Int:
+		if v != nil {
+			return &MinValueValidator{LimitBig: new(big.Int).Set(v)}
+		}
+		return &MinValueValidator{}
 	case int:
 		return &MinValueValidator{Limit: int64(v)}
 	case int64:
@@ -43,9 +53,21 @@ func NewMinValueValidator(limit any) *MinValueValidator {
 	}
 }
 
-func (v *MinValueValidator) EffectiveLimit() int64 {
+func (v *MinValueValidator) EffectiveBigLimit() *big.Int {
 	if v.LimitFunc != nil {
-		return v.LimitFunc()
+		if bi, err := toBigInt(v.LimitFunc()); err == nil {
+			return bi
+		}
+	}
+	if v.LimitBig != nil {
+		return new(big.Int).Set(v.LimitBig)
+	}
+	return big.NewInt(v.Limit)
+}
+
+func (v *MinValueValidator) EffectiveLimit() int64 {
+	if bi := v.EffectiveBigLimit(); bi != nil && bi.IsInt64() {
+		return bi.Int64()
 	}
 	return v.Limit
 }
@@ -58,7 +80,7 @@ func (v *MinValueValidator) Validate(val any) error {
 	if err != nil {
 		return nil
 	}
-	lim := big.NewInt(v.EffectiveLimit())
+	lim := v.EffectiveBigLimit()
 	if n.Cmp(lim) < 0 {
 		return dberr.NewValidationError(
 			fmt.Sprintf("Ensure this value is greater than or equal to %s.", lim.String()),
@@ -69,16 +91,26 @@ func (v *MinValueValidator) Validate(val any) error {
 	return nil
 }
 
-// MaxValueValidator constructs a Validator enforcing val <= limit (supports int64 or func() int64).
+// MaxValueValidator constructs a Validator enforcing val <= limit (supports int, int64, *big.Int, or callables).
 type MaxValueValidator struct {
 	Limit     int64
-	LimitFunc func() int64
+	LimitBig  *big.Int
+	LimitFunc func() any
 }
 
 func NewMaxValueValidator(limit any) *MaxValueValidator {
 	switch v := limit.(type) {
 	case func() int64:
+		return &MaxValueValidator{LimitFunc: func() any { return v() }}
+	case func() *big.Int:
+		return &MaxValueValidator{LimitFunc: func() any { return v() }}
+	case func() any:
 		return &MaxValueValidator{LimitFunc: v}
+	case *big.Int:
+		if v != nil {
+			return &MaxValueValidator{LimitBig: new(big.Int).Set(v)}
+		}
+		return &MaxValueValidator{}
 	case int:
 		return &MaxValueValidator{Limit: int64(v)}
 	case int64:
@@ -88,9 +120,21 @@ func NewMaxValueValidator(limit any) *MaxValueValidator {
 	}
 }
 
-func (v *MaxValueValidator) EffectiveLimit() int64 {
+func (v *MaxValueValidator) EffectiveBigLimit() *big.Int {
 	if v.LimitFunc != nil {
-		return v.LimitFunc()
+		if bi, err := toBigInt(v.LimitFunc()); err == nil {
+			return bi
+		}
+	}
+	if v.LimitBig != nil {
+		return new(big.Int).Set(v.LimitBig)
+	}
+	return big.NewInt(v.Limit)
+}
+
+func (v *MaxValueValidator) EffectiveLimit() int64 {
+	if bi := v.EffectiveBigLimit(); bi != nil && bi.IsInt64() {
+		return bi.Int64()
 	}
 	return v.Limit
 }
@@ -103,7 +147,7 @@ func (v *MaxValueValidator) Validate(val any) error {
 	if err != nil {
 		return nil
 	}
-	lim := big.NewInt(v.EffectiveLimit())
+	lim := v.EffectiveBigLimit()
 	if n.Cmp(lim) > 0 {
 		return dberr.NewValidationError(
 			fmt.Sprintf("Ensure this value is less than or equal to %s.", lim.String()),
@@ -222,6 +266,8 @@ func toBigInt(val any) (*big.Int, error) {
 		return nil, fmt.Errorf("nil value")
 	}
 	switch v := u.(type) {
+	case big.Int:
+		return new(big.Int).Set(&v), nil
 	case *big.Int:
 		if v == nil {
 			return nil, fmt.Errorf("nil big.Int")
@@ -256,6 +302,11 @@ func toBigInt(val any) (*big.Int, error) {
 	default:
 		return nil, fmt.Errorf("cannot convert %T to big.Int", val)
 	}
+}
+
+// GetFieldBase returns the underlying *BaseField for f if accessible.
+func GetFieldBase(f Field) *BaseField {
+	return fieldBase(f)
 }
 
 func fieldBase(f Field) *BaseField {

@@ -677,6 +677,129 @@ func (f *ForeignKey) GetReversePathInfo(filteredRelation *FilteredRelation) []Pa
 	}}
 }
 
+type choicesOptions struct {
+	includeBlank   bool
+	blankChoices   []Choice
+	limitChoicesTo *QNode
+	hasLimit       bool
+	ordering       []string
+}
+
+// GetChoicesOption configures ForeignKey/ReverseRelation.GetChoices.
+type GetChoicesOption func(*choicesOptions)
+
+// WithIncludeBlank toggles prepending blank choices (default true).
+func WithIncludeBlank(include bool) GetChoicesOption {
+	return func(o *choicesOptions) { o.includeBlank = include }
+}
+
+// WithBlankChoices overrides the blank choice entries prepended when includeBlank is true.
+func WithBlankChoices(choices ...Choice) GetChoicesOption {
+	return func(o *choicesOptions) { o.blankChoices = choices }
+}
+
+// WithChoicesLimitTo sets or clears limit_choices_to filtering.
+func WithChoicesLimitTo(q *QNode) GetChoicesOption {
+	return func(o *choicesOptions) {
+		o.limitChoicesTo = q
+		o.hasLimit = true
+	}
+}
+
+// WithChoicesOrdering sets explicit ORDER BY fields for relation GetChoices.
+func WithChoicesOrdering(fields ...string) GetChoicesOption {
+	return func(o *choicesOptions) {
+		o.ordering = append([]string(nil), fields...)
+	}
+}
+
+func resolveChoiceLabel(obj Model) string {
+	if s, ok := obj.(fmt.Stringer); ok {
+		return s.String()
+	}
+	return fmt.Sprintf("%v", obj.PK())
+}
+
+func buildQueryChoices(
+	ctx context.Context,
+	db *conn.DB,
+	targetMeta *ModelMeta,
+	targetField Field,
+	defaultLimit *QNode,
+	opts ...GetChoicesOption,
+) ([]Choice, error) {
+	cfg := choicesOptions{
+		includeBlank: true,
+		blankChoices: []Choice{{Value: "", Label: "---------"}},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if targetMeta == nil {
+		return nil, dberr.NewFieldError("relation has no target ModelMeta", nil)
+	}
+	qs := NewManager[Model](db, targetMeta).All()
+	limit := defaultLimit
+	if cfg.hasLimit {
+		limit = cfg.limitChoicesTo
+	}
+	if limit != nil {
+		qs = qs.Filter(limit)
+	}
+	if len(cfg.ordering) > 0 {
+		orderArgs := make([]any, len(cfg.ordering))
+		for i, o := range cfg.ordering {
+			orderArgs[i] = o
+		}
+		qs = qs.OrderBy(orderArgs...)
+	}
+	objs, err := qs.Fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Choice, 0, len(objs)+len(cfg.blankChoices))
+	if cfg.includeBlank {
+		out = append(out, cfg.blankChoices...)
+	}
+	for _, obj := range objs {
+		val := obj.PK()
+		if targetField != nil {
+			if fv, ferr := obj.GetFieldValue(targetField.Attname()); ferr == nil {
+				if u, isNil, uerr := unwrapValue(fv); uerr == nil && !isNil {
+					val = u
+				} else if !isNil {
+					val = fv
+				}
+			}
+		}
+		out = append(out, Choice{Value: val, Label: resolveChoiceLabel(obj)})
+	}
+	return out, nil
+}
+
+// GetChoices returns form/selection choices for this ForeignKey, matching Django's Field.get_choices.
+func (f *ForeignKey) GetChoices(ctx context.Context, db *conn.DB, opts ...GetChoicesOption) ([]Choice, error) {
+	cfg := choicesOptions{
+		includeBlank: true,
+		blankChoices: []Choice{{Value: "", Label: "---------"}},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if staticChoices := GetFieldChoices(f, false); len(staticChoices) > 0 || f.HasChoices {
+		return GetFieldChoices(f, cfg.includeBlank, cfg.blankChoices...), nil
+	}
+	targetField := f.resolveTargetField()
+	if targetField == nil && f.TargetMeta != nil {
+		targetField = f.TargetMeta.PK
+	}
+	return buildQueryChoices(ctx, db, f.TargetMeta, targetField, f.LimitChoicesTo, opts...)
+}
+
 // --- OneToOneField ---
 
 // OneToOneField represents Django's OneToOneField.
@@ -1003,6 +1126,15 @@ func (r *ManyToOneRel) GetPathInfo(filteredRelation *FilteredRelation) []PathInf
 	return r.FieldRel.GetReversePathInfo(filteredRelation)
 }
 
+// GetChoices returns selection choices for this reverse relation, matching Django's ForeignObjectRel.get_choices.
+func (r *ManyToOneRel) GetChoices(ctx context.Context, db *conn.DB, opts ...GetChoicesOption) ([]Choice, error) {
+	var targetField Field
+	if r.RelatedModelMeta != nil {
+		targetField = r.RelatedModelMeta.PK
+	}
+	return buildQueryChoices(ctx, db, r.RelatedModelMeta, targetField, nil, opts...)
+}
+
 // OneToOneRel represents the reverse side of a OneToOneField on the target model.
 type OneToOneRel struct {
 	ManyToOneRel
@@ -1052,6 +1184,15 @@ func (r *ManyToManyRel) GetPathInfo(filteredRelation *FilteredRelation) []PathIn
 		return nil
 	}
 	return r.FieldRel.GetReversePathInfo(filteredRelation)
+}
+
+// GetChoices returns selection choices for this reverse M2M relation.
+func (r *ManyToManyRel) GetChoices(ctx context.Context, db *conn.DB, opts ...GetChoicesOption) ([]Choice, error) {
+	var targetField Field
+	if r.RelatedModelMeta != nil {
+		targetField = r.RelatedModelMeta.PK
+	}
+	return buildQueryChoices(ctx, db, r.RelatedModelMeta, targetField, nil, opts...)
 }
 
 // Helper for diagnostics

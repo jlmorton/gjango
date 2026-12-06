@@ -1383,10 +1383,13 @@ func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...stri
 			return err
 		}
 	}
-	if err := ValidateUnique(ctx, db, instance, exclude...); err != nil {
-		return err
+	if db != nil {
+		if err := ValidateUnique(ctx, db, instance, exclude...); err != nil {
+			return err
+		}
+		return ValidateConstraints(ctx, db, instance, exclude...)
 	}
-	return ValidateConstraints(ctx, db, instance, exclude...)
+	return nil
 }
 
 func isEmptyFieldVal(val any) bool {

@@ -710,6 +710,9 @@ func NewFloatField(name string, opts ...FieldOption) *FloatField {
 }
 func (f *FloatField) InternalType() string { return "FloatField" }
 func (f *FloatField) GetPrepValue(val any) (any, error) {
+	if m, ok := val.(Model); ok {
+		return nil, dberr.NewFieldError(fmt.Sprintf("Tried to update field %s with a model instance, %v. Use a value compatible with FloatField.", FieldStr(f), m), nil)
+	}
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
 		return nil, err

@@ -287,6 +287,24 @@ func NormalizeChoices(raw any) ([]Choice, error) {
 			}
 		}
 		return out, nil
+	case reflect.Map:
+		var out []Choice
+		for _, k := range rv.MapKeys() {
+			kv := k.Interface()
+			vv := rv.MapIndex(k).Interface()
+			if nested, err := NormalizeChoices(vv); err == nil && (reflect.ValueOf(vv).Kind() == reflect.Slice || reflect.ValueOf(vv).Kind() == reflect.Map) {
+				groupName := fmt.Sprint(kv)
+				for _, nc := range nested {
+					if nc.Group == "" {
+						nc.Group = groupName
+					}
+					out = append(out, nc)
+				}
+			} else {
+				out = append(out, Choice{Value: kv, Label: fmt.Sprint(vv)})
+			}
+		}
+		return out, nil
 	}
 	return nil, dberr.NewValidationError(fmt.Sprintf("unsupported choices type %T", raw), "invalid_choice", nil)
 }

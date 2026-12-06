@@ -1944,7 +1944,12 @@ func buildConstraintExpr(c ir.ConstraintIR) string {
 		if len(c.Expressions) > 0 && len(c.Fields) == 0 {
 			var exprs []string
 			for _, e := range c.Expressions {
-				exprs = append(exprs, fmt.Sprintf("orm.NewRawSQL(%q, nil)", e))
+				if strings.HasPrefix(e, "F(") && strings.HasSuffix(e, ")") {
+					fname := strings.Trim(e[2:len(e)-1], `"'`)
+					exprs = append(exprs, fmt.Sprintf("orm.F(%q)", fname))
+				} else {
+					exprs = append(exprs, fmt.Sprintf("orm.NewRawSQL(%q, nil)", e))
+				}
 			}
 			return fmt.Sprintf("orm.UniqueConstraintExpr(%q, []orm.Expression{%s}%s)", c.Name, strings.Join(exprs, ", "), optSuffix)
 		}
