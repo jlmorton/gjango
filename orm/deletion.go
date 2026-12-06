@@ -1351,7 +1351,13 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 		if err != nil {
 			return nil, err
 		}
-		if childKI.Field != nil {
+		if childKI.RemoteName != "" {
+			if childObj == nil {
+				state.SetCachedField(childKI.RemoteName, nil)
+			} else {
+				state.SetCachedField(childKI.RemoteName, childObj)
+			}
+		} else if childKI.Field != nil {
 			if childObj == nil {
 				state.SetCachedField(childKI.Field.Name(), nil)
 			} else {

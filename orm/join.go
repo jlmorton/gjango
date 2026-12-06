@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
 	"github.com/go-django-orm/go-django-orm/db/types"
 )
 
@@ -83,7 +84,13 @@ func (fr *FilteredRelation) Clone() Expression {
 }
 
 func (fr *FilteredRelation) RelabeledClone(changeMap map[string]string) Expression {
-	return fr.CloneFilteredRelation()
+	cp := fr.CloneFilteredRelation()
+	if cp != nil {
+		if mapped, ok := changeMap[cp.Alias]; ok {
+			cp.Alias = mapped
+		}
+	}
+	return cp
 }
 
 func (fr *FilteredRelation) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
@@ -106,6 +113,7 @@ type Join struct {
 	Nullable         bool
 	FilteredRelation *FilteredRelation
 	ExtraCond        Expression
+	ExtraCondErr     error
 }
 
 func (j *Join) GetTableName() string        { return j.TableName }
@@ -156,6 +164,9 @@ func (j *Join) RelabeledClone(changeMap map[string]string) TableOrJoin {
 	if mapped, ok := changeMap[j.TableAlias]; ok {
 		cp.TableAlias = mapped
 	}
+	if j.FilteredRelation != nil {
+		cp.FilteredRelation = j.FilteredRelation.RelabeledClone(changeMap).(*FilteredRelation)
+	}
 	if j.ExtraCond != nil {
 		cp.ExtraCond = j.ExtraCond.RelabeledClone(changeMap)
 	}
@@ -192,12 +203,18 @@ func (j *Join) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 		conds = append(conds, fmt.Sprintf("%s.%s = %s.%s", parentRef, qn(lhsField.Column()), tableRef, qn(rhsField.Column())))
 	}
 
+	if j.ExtraCondErr != nil {
+		return "", nil, j.ExtraCondErr
+	}
 	if j.ExtraCond != nil {
 		extraSQL, extraParams, err := compiler.Compile(j.ExtraCond)
 		if err != nil {
-			return "", nil, err
-		}
-		if extraSQL != "" {
+			if err == dberr.ErrEmptyResultSet {
+				conds = append(conds, "0 = 1")
+			} else if err != dberr.ErrFullResultSet {
+				return "", nil, err
+			}
+		} else if extraSQL != "" {
 			conds = append(conds, extraSQL)
 			params = append(params, extraParams...)
 		}

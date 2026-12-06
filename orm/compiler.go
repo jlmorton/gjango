@@ -33,6 +33,7 @@ type OrderByItem struct {
 type KlassInfo struct {
 	Model          *ModelMeta
 	Field          Field
+	RemoteName     string
 	SelectFields   []int
 	RelatedKlasses []*KlassInfo
 }
@@ -388,6 +389,75 @@ func (c *SQLCompiler) appendSelectRelated(
 		parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
 		if selectAll || len(subMap) > 0 {
 			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, nextPrefix, items, childKI, seenColNames)
+		}
+	}
+
+	// Support FilteredRelations at the topmost level of select_related.
+	if depth == 0 && !selectAll && relMap != nil && len(c.Query.FilteredRelations) > 0 {
+		frNames := make([]string, 0, len(relMap))
+		for name := range relMap {
+			if _, ok := c.Query.FilteredRelations[name]; ok {
+				frNames = append(frNames, name)
+			}
+		}
+		for i := 0; i < len(frNames); i++ {
+			for j := i + 1; j < len(frNames); j++ {
+				if frNames[j] < frNames[i] {
+					frNames[i], frNames[j] = frNames[j], frNames[i]
+				}
+			}
+		}
+		for _, name := range frNames {
+			rawSub := relMap[name]
+			joinInfo, err := c.Query.SetupJoins([]string{name}, meta, parentAlias, nil, true)
+			if err != nil || len(joinInfo.Joins) == 0 || joinInfo.Opts == nil {
+				continue
+			}
+			isMulti := false
+			for _, step := range joinInfo.Path {
+				if step.M2M {
+					isMulti = true
+					break
+				}
+				if !step.Direct {
+					if _, isO2O := step.JoinField.(*OneToOneField); !isO2O {
+						isMulti = true
+						break
+					}
+				}
+			}
+			if isMulti {
+				continue
+			}
+			targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
+			startIdx := len(*items)
+			nextPrefix := prefix + name + LookupSep
+			cols, childKI := c.getDefaultCols(joinInfo.Opts, targetAlias, nextPrefix)
+			childKI.Field = joinInfo.FinalField
+			childKI.RemoteName = name
+			childKI.SelectFields = make([]int, len(cols))
+			for i, col := range cols {
+				childKI.SelectFields[i] = startIdx + i
+				var colAlias string
+				if seenColNames != nil && col.Target != nil {
+					cn := col.Target.Column()
+					if _, dup := seenColNames[cn]; dup {
+						colAlias = fmt.Sprintf("col%d", len(*items)+1)
+					} else {
+						seenColNames[cn] = struct{}{}
+					}
+				}
+				*items = append(*items, SelectItem{
+					Expr:     col,
+					Target:   col.Target,
+					ColAlias: colAlias,
+				})
+			}
+			parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
+			subMap, _ := rawSub.(map[string]any)
+			if len(subMap) > 0 {
+				c.appendSelectRelated(joinInfo.Opts, targetAlias, subMap, false, depth+1, nextPrefix, items, childKI, seenColNames)
+			}
 		}
 	}
 }

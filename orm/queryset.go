@@ -631,7 +631,8 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 		}
 	}
 
-	addedAgg := false
+	// Register FilteredRelations first so subsequent annotations in the same call can reference them.
+	var exprKeys []string
 	for _, alias := range keys {
 		expr := annotations[alias]
 		if expr == nil {
@@ -643,15 +644,18 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 			return cp
 		}
 		if fr, ok := any(expr).(*FilteredRelation); ok {
-			if strings.Contains(alias, ".") {
-				cp.err = dberr.NewFieldError(fmt.Sprintf("FilteredRelation doesn't support aliases with periods (got '%s').", alias), nil)
+			if err := cp.query.AddFilteredRelation(fr, alias); err != nil {
+				cp.err = err
 				return cp
 			}
-			cloned := fr.CloneFilteredRelation()
-			cloned.Alias = alias
-			cp.query.FilteredRelations[alias] = cloned
 			continue
 		}
+		exprKeys = append(exprKeys, alias)
+	}
+
+	addedAgg := false
+	for _, alias := range exprKeys {
+		expr := annotations[alias]
 		if err := cp.query.AddAnnotation(alias, expr); err != nil {
 			cp.err = err
 			return cp

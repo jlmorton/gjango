@@ -311,16 +311,36 @@ func (q *Query) Join(join *Join, reuse map[string]struct{}) string {
 			j.JoinType = types.LOUTER
 		}
 	}
-	if j.FilteredRelation != nil && j.FilteredRelation.Condition != nil {
-		// Resolve extra condition on join
-		cond, _, err := q.buildFilterQ(j.FilteredRelation.Condition, false, false, nil, false, true, true, false, false)
-		if err == nil && cond != nil {
-			j.ExtraCond = cond
-		}
-	}
 	q.AliasMap[alias] = &j
 	q.AliasOrder = append(q.AliasOrder, alias)
 	q.AliasRefcount[alias] = 1
+	if j.FilteredRelation != nil && j.FilteredRelation.Condition != nil {
+		resolveReuse := make(map[string]struct{}, len(reuse)+1)
+		for k := range reuse {
+			resolveReuse[k] = struct{}{}
+		}
+		resolveReuse[alias] = struct{}{}
+		origRefcount := q.AliasRefcount[alias]
+		joinsLen := len(q.AliasMap)
+		cond, _, err := q.buildFilterQ(j.FilteredRelation.Condition, false, false, resolveReuse, true, false, true, false, false)
+		q.AliasRefcount[alias] = origRefcount
+		if err != nil {
+			j.ExtraCondErr = err
+		} else if cond != nil {
+			j.ExtraCond = cond
+		}
+		if joinsLen < len(q.AliasMap) {
+			newOrder := make([]string, 0, len(q.AliasOrder))
+			for _, a := range q.AliasOrder {
+				if a != alias {
+					newOrder = append(newOrder, a)
+				}
+			}
+			newOrder = append(newOrder, alias)
+			q.AliasOrder = newOrder
+		}
+		q.AliasMap[alias] = &j
+	}
 	return alias
 }
 
@@ -714,8 +734,8 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 			return path, finalField, targets, rest, nil
 		}
 
-		// Check filtered relations first.
-		if fr, ok := q.FilteredRelations[name]; ok {
+		// Check filtered relations first (at root position).
+		if fr, ok := q.FilteredRelations[name]; ok && pos == 0 {
 			frPath, frFinal, frTargets, _, err := q.NamesToPath(strings.Split(fr.RelationName, LookupSep), curOpts, allowMany, failOnMissing)
 			if err != nil {
 				return nil, nil, nil, nil, err
@@ -921,7 +941,7 @@ func (q *Query) SetupJoins(names []string, opts *ModelMeta, alias string, canReu
 			FilteredRelation: step.FilteredRelation,
 		}
 		var reuseSet map[string]struct{}
-		if step.M2M || !step.Direct {
+		if (step.M2M || !step.Direct) && step.FilteredRelation == nil {
 			reuseSet = canReuse
 		}
 		curAlias = q.Join(conn, reuseSet)
@@ -1801,6 +1821,146 @@ func (q *Query) AddAnnotation(alias string, expr Expression) error {
 	}
 	q.Annotations[alias] = res
 	return nil
+}
+
+// AddFilteredRelation validates and registers a FilteredRelation under alias on the Query.
+func (q *Query) AddFilteredRelation(fr *FilteredRelation, alias string) error {
+	if fr == nil || fr.RelationName == "" {
+		return dberr.NewFieldError("FilteredRelation relation_name cannot be empty.", nil)
+	}
+	if strings.Contains(alias, ".") {
+		return dberr.NewFieldError(fmt.Sprintf("FilteredRelation doesn't support aliases with periods (got '%s').", alias), nil)
+	}
+	if q.Model != nil {
+		if _, err := q.Model.GetField(alias); err == nil {
+			return dberr.NewFieldError(fmt.Sprintf("The annotation %q conflicts with a field on the model.", alias), nil)
+		}
+	}
+
+	relParts := strings.Split(fr.RelationName, LookupSep)
+	if q.Model != nil {
+		relPath, _, _, relRest, err := q.NamesToPath(relParts, q.Model, true, true)
+		if err != nil {
+			return err
+		}
+		if len(relRest) > 0 {
+			return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's relation_name cannot contain lookups (got %q).", fr.RelationName), nil)
+		}
+		if fr.Condition != nil {
+			if err := q.validateFilteredRelationQ(fr.Condition, fr.RelationName, relPath); err != nil {
+				return err
+			}
+		}
+	}
+
+	cloned := fr.CloneFilteredRelation()
+	cloned.Alias = alias
+	if cloned.Condition != nil {
+		cloned.Condition = renamePrefixFromQ(fr.RelationName, alias, cloned.Condition)
+	}
+	if q.FilteredRelations == nil {
+		q.FilteredRelations = make(map[string]*FilteredRelation)
+	}
+	q.FilteredRelations[alias] = cloned
+	return nil
+}
+
+func (q *Query) validateFilteredRelationQ(qNode *QNode, relationName string, relPath []PathInfo) error {
+	if qNode == nil {
+		return nil
+	}
+	for _, child := range qNode.Children {
+		switch v := child.(type) {
+		case *QNode:
+			if err := q.validateFilteredRelationQ(v, relationName, relPath); err != nil {
+				return err
+			}
+		case KV:
+			if err := q.validateFilteredRelationQ(Q(v), relationName, relPath); err != nil {
+				return err
+			}
+		case Predicate:
+			parts := strings.Split(v.Path, LookupSep)
+			path, _, _, _, err := q.NamesToPath(parts, q.Model, true, false)
+			if err != nil {
+				return err
+			}
+			if len(path) == 0 {
+				return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's condition doesn't support relations outside %q (got %q).", relationName, v.Path), nil)
+			}
+			if len(path) > len(relPath) {
+				return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's condition doesn't support nested relations deeper than the relation_name (got %q for %q).", v.Path, relationName), nil)
+			}
+			for i := 0; i < len(path); i++ {
+				if path[i].JoinField != relPath[i].JoinField || path[i].Direct != relPath[i].Direct {
+					return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's condition doesn't support relations outside %q (got %q).", relationName, v.Path), nil)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func renamePrefixInPath(prefix, replacement, path string) string {
+	if path == prefix {
+		return replacement
+	}
+	if strings.HasPrefix(path, prefix+LookupSep) {
+		return replacement + path[len(prefix):]
+	}
+	return path
+}
+
+func renamePrefixInExpr(prefix, replacement string, expr Expression) Expression {
+	if expr == nil {
+		return nil
+	}
+	if fExpr, ok := expr.(*FExpr); ok {
+		return F(renamePrefixInPath(prefix, replacement, fExpr.Name))
+	}
+	cp := expr.Clone()
+	srcs := cp.GetSourceExpressions()
+	if len(srcs) > 0 {
+		updated := make([]Expression, len(srcs))
+		for i, s := range srcs {
+			updated[i] = renamePrefixInExpr(prefix, replacement, s)
+		}
+		cp.SetSourceExpressions(updated)
+	}
+	return cp
+}
+
+func renamePrefixFromQ(prefix, replacement string, qNode *QNode) *QNode {
+	if qNode == nil {
+		return nil
+	}
+	cp := &QNode{
+		Connector: qNode.Connector,
+		Negated:   qNode.Negated,
+		Children:  make([]QItem, len(qNode.Children)),
+	}
+	for i, child := range qNode.Children {
+		switch v := child.(type) {
+		case *QNode:
+			cp.Children[i] = renamePrefixFromQ(prefix, replacement, v)
+		case KV:
+			cp.Children[i] = renamePrefixFromQ(prefix, replacement, Q(v))
+		case Predicate:
+			val := v.Value
+			if expr, ok := val.(Expression); ok {
+				val = renamePrefixInExpr(prefix, replacement, expr)
+			}
+			cp.Children[i] = Predicate{
+				Path:  renamePrefixInPath(prefix, replacement, v.Path),
+				Value: val,
+			}
+		case Expression:
+			cp.Children[i] = renamePrefixInExpr(prefix, replacement, v)
+		default:
+			cp.Children[i] = child
+		}
+	}
+	return cp
 }
 
 // AddOrdering appends ordering criteria ("-field", "?", or *OrderBy).
