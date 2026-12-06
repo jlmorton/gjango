@@ -126,6 +126,7 @@ type ModelMeta struct {
 	BeforeSave             func(ctx context.Context, model Model, adding bool) error
 	AfterSave              func(ctx context.Context, model Model, created bool) error
 	CustomSave             func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
+	CustomDelete           func(ctx context.Context, db *conn.DB, model Model, opts ...DeleteOption) (int64, map[string]int64, error)
 	PropertyGetters        map[string]func(model Model) (any, error)
 	PropertySetters        map[string]func(model Model, val any) error
 	DefaultManagerFilter   func(*QuerySet[Model]) *QuerySet[Model]

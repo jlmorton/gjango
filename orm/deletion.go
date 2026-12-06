@@ -200,7 +200,18 @@ func Delete(ctx context.Context, db *conn.DB, models ...Model) (int64, map[strin
 }
 
 // DeleteWithOptions deletes models with optional DeleteOptions (such as WithKeepParents()).
+// If a single model is passed and its ModelMeta defines CustomDelete, CustomDelete is invoked.
 func DeleteWithOptions(ctx context.Context, db *conn.DB, models []Model, opts ...DeleteOption) (int64, map[string]int64, error) {
+	if len(models) == 1 && models[0] != nil {
+		if meta := models[0].ModelMeta(); meta != nil && meta.CustomDelete != nil {
+			return meta.CustomDelete(ctx, db, models[0], opts...)
+		}
+	}
+	return DeleteBase(ctx, db, models, opts...)
+}
+
+// DeleteBase executes Django's collector-based deletion directly (bypassing CustomDelete).
+func DeleteBase(ctx context.Context, db *conn.DB, models []Model, opts ...DeleteOption) (int64, map[string]int64, error) {
 	if len(models) == 0 {
 		return 0, map[string]int64{}, nil
 	}

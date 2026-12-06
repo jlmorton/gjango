@@ -1551,3 +1551,43 @@ func GetCachedAncestorField(m Model, fieldName, attname string) (any, bool) {
 	}
 	return nil, false
 }
+
+// Str returns m's string representation, using fmt.Stringer if implemented or DefaultStr otherwise.
+func Str(m Model) string {
+	if isNilModel(m) {
+		return "None"
+	}
+	if s, ok := m.(fmt.Stringer); ok {
+		return s.String()
+	}
+	return DefaultStr(m)
+}
+
+// DefaultStr returns Django's Model.__str__ format: "<ObjectName> object (<pk>)" or "<ObjectName> object (None)".
+func DefaultStr(m Model) string {
+	if isNilModel(m) {
+		return "None"
+	}
+	meta := m.ModelMeta()
+	name := "Model"
+	if meta != nil && meta.ObjectName != "" {
+		name = meta.ObjectName
+	}
+	if !isModelPKSet(m, meta) {
+		return fmt.Sprintf("%s object (None)", name)
+	}
+	return fmt.Sprintf("%s object (%v)", name, m.PK())
+}
+
+// Repr returns Django's Model.__repr__ format: "<<ObjectName>: <Str(m)>>".
+func Repr(m Model) string {
+	if isNilModel(m) {
+		return "<None>"
+	}
+	meta := m.ModelMeta()
+	name := "Model"
+	if meta != nil && meta.ObjectName != "" {
+		name = meta.ObjectName
+	}
+	return fmt.Sprintf("<%s: %s>", name, Str(m))
+}
