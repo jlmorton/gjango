@@ -106,6 +106,9 @@ func (m *Manager[T]) Alias(aliases map[string]Expression) *QuerySet[T] {
 func (m *Manager[T]) Extra(selectMap map[string]string, params ...any) *QuerySet[T] {
 	return m.GetQuerySet().Extra(selectMap, params...)
 }
+func (m *Manager[T]) ExtraWithOrderBy(selectMap map[string]string, orderBy []string, params ...any) *QuerySet[T] {
+	return m.GetQuerySet().ExtraWithOrderBy(selectMap, orderBy, params...)
+}
 func (m *Manager[T]) Slice(start, stop int64) *QuerySet[T] { return m.GetQuerySet().Slice(start, stop) }
 func (m *Manager[T]) Limit(n int64) *QuerySet[T]           { return m.GetQuerySet().Limit(n) }
 func (m *Manager[T]) Offset(n int64) *QuerySet[T]          { return m.GetQuerySet().Offset(n) }

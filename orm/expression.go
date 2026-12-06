@@ -551,6 +551,9 @@ func NewFunc(function string, args ...any) *Func {
 	}
 }
 
+func (f *Func) Asc(opts ...OrderOption) *OrderBy  { return NewOrderBy(f, false, opts...) }
+func (f *Func) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, opts...) }
+
 func (f *Func) GetSourceExpressions() []Expression        { return f.Expressions }
 func (f *Func) SetSourceExpressions(exprs []Expression)   { f.Expressions = exprs }
 func (f *Func) ContainsAggregate() bool                   { return anySourceContainsAggregate(f.Expressions) }
@@ -1137,6 +1140,13 @@ func (o *OrderBy) GetGroupByCols() []*Col {
 func (o *OrderBy) ReverseOrdering() *OrderBy {
 	cp := *o
 	cp.Descending = !cp.Descending
+	if cp.NullsFirst {
+		cp.NullsFirst = false
+		cp.NullsLast = true
+	} else if cp.NullsLast {
+		cp.NullsLast = false
+		cp.NullsFirst = true
+	}
 	return &cp
 }
 

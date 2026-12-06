@@ -644,7 +644,7 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 		}
 		if fr, ok := any(expr).(*FilteredRelation); ok {
 			if strings.Contains(alias, ".") {
-				cp.err = dberr.NewFieldError(fmt.Sprintf("FilteredRelation doesn't support aliases with periods (got %q).", alias), nil)
+				cp.err = dberr.NewFieldError(fmt.Sprintf("FilteredRelation doesn't support aliases with periods (got '%s').", alias), nil)
 				return cp
 			}
 			cloned := fr.CloneFilteredRelation()
@@ -2627,6 +2627,12 @@ func (v *ValuesQuerySet) clone() *ValuesQuerySet {
 		base:   v.base.clone(),
 		fields: append([]string(nil), v.fields...),
 	}
+}
+
+func (v *ValuesQuerySet) RawQuery() *Query { return v.base.query }
+
+func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
+	return newValuesQuerySet(v.base.clone(), fields...)
 }
 
 func (v *ValuesQuerySet) All() *ValuesQuerySet { return v.clone() }
