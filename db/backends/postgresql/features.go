@@ -58,6 +58,7 @@ func NewFeatures() PostgresFeatures {
 	f.HasOnlySupportsUnboundedWithPrecedingAndFollowing = true
 	f.HasSupportsAggregateFilterClause = true
 	f.HasSupportsSlicingOrderingInCompound = true
+	f.HasAllowsGroupBySelectedPKs = true
 
 	// Constraints, indexes, generated columns, composite PKs, and upsert
 	f.HasSupportsPartialIndexes = true

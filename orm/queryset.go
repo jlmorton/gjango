@@ -670,6 +670,36 @@ func (qs *QuerySet[T]) Annotate(annotations map[string]Expression) *QuerySet[T] 
 	return qs.annotate(annotations, true)
 }
 
+// AnnotateWithPositional attaches positional expressions (using their DefaultAlias()) and named annotations,
+// rejecting collisions between default aliases and named aliases (matching Django QuerySet._annotate).
+func (qs *QuerySet[T]) AnnotateWithPositional(positional []Expression, annotations map[string]Expression) *QuerySet[T] {
+	merged := make(map[string]Expression, len(positional)+len(annotations))
+	for k, v := range annotations {
+		merged[k] = v
+	}
+	for _, expr := range positional {
+		if expr == nil {
+			continue
+		}
+		var alias string
+		if da, ok := expr.(interface{ DefaultAlias() string }); ok {
+			alias = da.DefaultAlias()
+		}
+		if alias == "" {
+			cp := qs.clone()
+			cp.err = dberr.NewFieldError("Positional annotation expression has no default alias.", nil)
+			return cp
+		}
+		if _, exists := merged[alias]; exists {
+			cp := qs.clone()
+			cp.err = dberr.NewFieldError(fmt.Sprintf("The named annotation %q conflicts with the default name for another annotation.", alias), nil)
+			return cp
+		}
+		merged[alias] = expr
+	}
+	return qs.annotate(merged, true)
+}
+
 // Alias attaches named Expression aliases usable in Filter/OrderBy without adding them to SELECT.
 func (qs *QuerySet[T]) Alias(aliases map[string]Expression) *QuerySet[T] {
 	return qs.annotate(aliases, false)
@@ -690,10 +720,31 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 
 	fieldNames := make(map[string]struct{})
 	if cp.meta != nil {
-		for _, f := range cp.meta.Fields {
-			fieldNames[f.Name()] = struct{}{}
-			if f.Attname() != "" {
-				fieldNames[f.Attname()] = struct{}{}
+		if cp.query.ValuesMode && len(cp.query.ValuesSelect) > 0 {
+			for _, vs := range cp.query.ValuesSelect {
+				fieldNames[vs] = struct{}{}
+			}
+		} else {
+			for _, f := range cp.meta.Fields {
+				fieldNames[f.Name()] = struct{}{}
+				if f.Attname() != "" {
+					fieldNames[f.Attname()] = struct{}{}
+				}
+			}
+			for _, rel := range cp.meta.RelatedObjects {
+				if rel != nil && !rel.IsHidden() && rel.AccessorName() != "" {
+					fieldNames[rel.AccessorName()] = struct{}{}
+				}
+			}
+			for _, rel := range cp.meta.ReverseManyToMany {
+				if rel != nil && !rel.IsHidden() && rel.AccessorName() != "" {
+					fieldNames[rel.AccessorName()] = struct{}{}
+				}
+			}
+			for _, rel := range cp.meta.ReverseGenericRelations {
+				if rel != nil && rel.GenericRelation != nil && rel.GenericRelation.RelatedQueryName != "" {
+					fieldNames[rel.GenericRelation.RelatedQueryName] = struct{}{}
+				}
 			}
 		}
 	}
@@ -1596,6 +1647,60 @@ func collectReferencedAliases(e Expression, out map[string]struct{}) {
 	}
 }
 
+func forwardSubqueryCols(expr Expression, inner *Query, colRefs map[string]*Ref) Expression {
+	if expr == nil {
+		return nil
+	}
+	switch v := expr.(type) {
+	case *Ref, *Subquery, *Exists:
+		return expr
+	case *Col:
+		if v == nil || v.Target == nil {
+			return expr
+		}
+		key := v.Alias + "." + v.Target.Column()
+		if ref, ok := colRefs[key]; ok {
+			return ref
+		}
+		colAlias := fmt.Sprintf("__col%d", len(colRefs)+1)
+		ref := NewRef(colAlias, v)
+		colRefs[key] = ref
+		if inner.Annotations == nil {
+			inner.Annotations = make(map[string]Expression)
+		}
+		if _, exists := inner.Annotations[colAlias]; !exists {
+			inner.AnnotationOrder = append(inner.AnnotationOrder, colAlias)
+		}
+		inner.Annotations[colAlias] = v.Clone()
+		if inner.AnnotationMask != nil {
+			inner.AnnotationMask[colAlias] = true
+		}
+		return ref
+	default:
+		cp := expr.Clone()
+		srcs := cp.GetSourceExpressions()
+		if len(srcs) == 0 {
+			return cp
+		}
+		changed := false
+		updated := make([]Expression, len(srcs))
+		for i, src := range srcs {
+			if src == nil {
+				continue
+			}
+			rep := forwardSubqueryCols(src, inner, colRefs)
+			updated[i] = rep
+			if rep != src {
+				changed = true
+			}
+		}
+		if changed {
+			cp.SetSourceExpressions(updated)
+		}
+		return cp
+	}
+}
+
 func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[string]Expression) (map[string]any, error) {
 	q := base.Clone()
 
@@ -1717,7 +1822,8 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 			collectReferencedAliases(g, referenced)
 		}
 
-		// Prune unreferenced aggregate annotations from the subquery SELECT.
+		// Prune unreferenced aggregate annotations from the subquery SELECT, and unmask
+		// any referenced annotations (including those masked by an earlier ValuesQuery).
 		if len(inner.Annotations) > 0 {
 			if inner.AnnotationMask == nil {
 				inner.AnnotationMask = make(map[string]bool, len(inner.AnnotationOrder))
@@ -1726,10 +1832,10 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 				}
 			}
 			for _, ak := range inner.AnnotationOrder {
-				if _, isRef := referenced[ak]; !isRef {
-					if inner.Annotations[ak] != nil && inner.Annotations[ak].ContainsAggregate() {
-						inner.AnnotationMask[ak] = false
-					}
+				if _, isRef := referenced[ak]; isRef {
+					inner.AnnotationMask[ak] = true
+				} else if inner.Annotations[ak] != nil && inner.Annotations[ak].ContainsAggregate() {
+					inner.AnnotationMask[ak] = false
 				}
 			}
 		}
@@ -1745,6 +1851,9 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 						}
 					}
 				}
+			}
+			if !inner.ValuesMode && inner.DefaultCols {
+				inner.DefaultCols = false
 			}
 			if !hasExistingAgg && !inner.GroupByAll && len(inner.GroupBy) == 0 && len(inner.Annotations) == 0 && !inner.ValuesMode {
 				// Select minimal column (1 or PK) if only COUNT(*) is requested, else default cols.
@@ -1766,6 +1875,26 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 				}
 			}
 		}
+
+		// Forward any un-referenced *Col nodes inside outer aggregates into inner SELECT
+		// as __col1, __col2, ... and replace them with Ref("__colN", col) (matching Django get_aggregation).
+		colRefs := make(map[string]*Ref)
+		for _, k := range keys {
+			resolvedAggs[k] = forwardSubqueryCols(resolvedAggs[k], inner, colRefs)
+		}
+		if len(inner.Select) == 0 && !inner.DefaultCols {
+			hasActiveAnn := false
+			for _, ak := range inner.AnnotationOrder {
+				if inner.AnnotationMask == nil || inner.AnnotationMask[ak] {
+					hasActiveAnn = true
+					break
+				}
+			}
+			if !hasActiveAnn && inner.Model != nil && inner.Model.PK != nil {
+				inner.AddSelect(inner.Model.PK.GetCol(inner.GetInitialAlias()))
+			}
+		}
+
 		aq := NewAggregateQuery(q.Model, inner)
 		for _, k := range keys {
 			aq.AnnotationOrder = append(aq.AnnotationOrder, k)
@@ -1812,7 +1941,11 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 		if err == dberr.ErrEmptyResultSet {
 			out := make(map[string]any, len(keys))
 			for _, k := range keys {
-				out[k] = nil
+				if val, ok := aggEmptyResultSetValue(resolvedAggs[k]); ok {
+					out[k] = val
+				} else {
+					out[k] = nil
+				}
 			}
 			return out, nil
 		}
@@ -3308,14 +3441,16 @@ func (qs *QuerySet[T]) Raw(rawSQL string, params ...any) *RawQuerySet[T] {
 
 // ValuesQuerySet is a chainable QuerySet variant returning maps, value tuples, or flat slices.
 type ValuesQuerySet struct {
-	base   *QuerySet[Model]
-	fields []string
+	base           *QuerySet[Model]
+	fields         []string
+	explicitFields bool
 }
 
 func newValuesQuerySet(base *QuerySet[Model], fields ...string) *ValuesQuerySet {
 	v := &ValuesQuerySet{
-		base:   base,
-		fields: append([]string(nil), fields...),
+		base:           base,
+		fields:         append([]string(nil), fields...),
+		explicitFields: len(fields) > 0,
 	}
 	if v.base.err != nil {
 		return v
@@ -3417,8 +3552,9 @@ func isValidExtraIdent(s string) bool {
 
 func (v *ValuesQuerySet) clone() *ValuesQuerySet {
 	return &ValuesQuerySet{
-		base:   v.base.clone(),
-		fields: append([]string(nil), v.fields...),
+		base:           v.base.clone(),
+		fields:         append([]string(nil), v.fields...),
+		explicitFields: v.explicitFields,
 	}
 }
 
@@ -3549,11 +3685,30 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 		}
 	}
 	cp.fields = append([]string(nil), fields...)
+	cp.explicitFields = len(fields) > 0
 	if cp.base.err == nil {
 		if err := cp.maskAnnotationsForValues(fields); err != nil {
 			cp.base.err = err
 			return cp
 		}
+		if err := cp.applyFields(); err != nil {
+			cp.base.err = err
+		}
+	}
+	return cp
+}
+
+// ValuesListQuery narrows or replaces the selected fields on a ValuesQuerySet.
+func (v *ValuesQuerySet) ValuesListQuery(fields ...string) *ValuesQuerySet {
+	return v.ValuesQuery(fields...)
+}
+
+// Extra adds raw SQL select expressions to a ValuesQuerySet.
+func (v *ValuesQuerySet) Extra(selectMap map[string]string, params ...any) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Extra(selectMap, params...)
+	if cp.base.err == nil && !cp.explicitFields && len(selectMap) > 0 {
+		cp.fields = nil
 		if err := cp.applyFields(); err != nil {
 			cp.base.err = err
 		}

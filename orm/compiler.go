@@ -1288,14 +1288,22 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 		exprs = append(exprs, collectGroupByExprs(ob.Expr, q, false)...)
 	}
 
+	_, havingNode, _, _ := q.Where.SplitHavingQualify(false, true)
+	if havingNode != nil {
+		for _, hc := range havingNode.GetGroupByCols() {
+			if hc != nil {
+				exprs = append(exprs, hc)
+			}
+		}
+	}
+
 	if len(exprs) == 0 {
 		return nil, nil
 	}
 
 	// Functional dependency reduction on PostgreSQL: when a table's primary key is in GROUP BY,
 	// non-PK columns from that same table alias (outside HAVING) are functionally dependent.
-	if c.Backend != nil && c.Backend.Vendor() == "postgresql" {
-		_, havingNode, _, _ := q.Where.SplitHavingQualify(false, true)
+	if c.Backend != nil && c.Backend.Features().AllowsGroupBySelectedPKs() {
 		havingCols := make(map[string]struct{})
 		if havingNode != nil {
 			for _, hc := range havingNode.GetGroupByCols() {
@@ -1308,7 +1316,7 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 		pkAliases := make(map[string]struct{})
 		for _, expr := range exprs {
 			if col, ok := expr.(*Col); ok && col != nil && col.Target != nil && col.Target.IsPrimaryKey() {
-				if col.Target.ModelMeta() == nil || col.Target.ModelMeta().Managed {
+				if col.Target.ModelMeta() == nil || col.Target.ModelMeta().Managed || q.AllowsGroupBySelectedPKsUnmanaged {
 					pkSet[col] = struct{}{}
 					pkAliases[col.Alias] = struct{}{}
 				}
@@ -2872,7 +2880,11 @@ func (c *SQLAggregateCompiler) ExecuteSQL(ctx context.Context, exec backend.Exec
 		if err == dberr.ErrEmptyResultSet {
 			out := make(map[string]any, len(c.AggQuery.AnnotationOrder))
 			for _, k := range c.AggQuery.AnnotationOrder {
-				out[k] = nil
+				if val, ok := aggEmptyResultSetValue(c.AggQuery.Annotations[k]); ok {
+					out[k] = val
+				} else {
+					out[k] = nil
+				}
 			}
 			return out, nil
 		}

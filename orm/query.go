@@ -46,8 +46,9 @@ type Query struct {
 	Select             []Expression
 	DefaultCols        bool
 	AliasCols          bool
-	Distinct           bool
-	DistinctFields     []string
+	Distinct                          bool
+	DistinctFields                    []string
+	AllowsGroupBySelectedPKsUnmanaged bool
 	OrderBy            []any // string or Expression (*OrderBy, *RawSQL, etc.)
 	DefaultOrdering    bool
 	Reversed           bool
@@ -1132,9 +1133,6 @@ func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct
 		return nil, err
 	}
 	targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
-	if len(joinList) > 1 {
-		q.PromoteJoins(joinList[1:])
-	}
 	if !allowJoins && len(joinList) > 1 {
 		return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
 	}

@@ -418,6 +418,8 @@ type Features interface {
 	UpdateCanSelfSelect() bool
 	DeleteCanSelfReferenceSubquery() bool
 	AllowsAutoPK0() bool
+	AllowsGroupBySelectedPKs() bool
+	SupportsSubqueriesInGroupBy() bool
 	MaxQueryParams() int
 	MaxInListSize() int
 }
@@ -503,6 +505,8 @@ type BaseFeatures struct {
 	HasUpdateCanSelfSelect                     bool
 	HasDeleteCanSelfReferenceSubquery          bool
 	HasAllowsAutoPK0                           bool
+	HasAllowsGroupBySelectedPKs                bool
+	HasSupportsSubqueriesInGroupBy             bool
 	MaxQueryParamsLimit                        int
 	MaxInListLimit                             int
 }
@@ -544,6 +548,7 @@ func DefaultBaseFeatures() BaseFeatures {
 		HasUpdateCanSelfSelect:                   true,
 		HasDeleteCanSelfReferenceSubquery:        true,
 		HasAllowsAutoPK0:                         true,
+		HasSupportsSubqueriesInGroupBy:           true,
 	}
 }
 
@@ -630,6 +635,8 @@ func (f BaseFeatures) TestDBAllowsMultipleConnections() bool       { return f.Ha
 func (f BaseFeatures) UpdateCanSelfSelect() bool                   { return f.HasUpdateCanSelfSelect }
 func (f BaseFeatures) DeleteCanSelfReferenceSubquery() bool        { return f.HasDeleteCanSelfReferenceSubquery }
 func (f BaseFeatures) AllowsAutoPK0() bool                         { return f.HasAllowsAutoPK0 }
+func (f BaseFeatures) AllowsGroupBySelectedPKs() bool              { return f.HasAllowsGroupBySelectedPKs }
+func (f BaseFeatures) SupportsSubqueriesInGroupBy() bool           { return f.HasSupportsSubqueriesInGroupBy }
 func (f BaseFeatures) MaxQueryParams() int                         { return f.MaxQueryParamsLimit }
 func (f BaseFeatures) MaxInListSize() int                          { return f.MaxInListLimit }
 
