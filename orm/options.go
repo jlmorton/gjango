@@ -17,8 +17,9 @@ import (
 
 // Config holds ORM-wide runtime configuration such as timezone behavior.
 type Config struct {
-	UseTZ    bool
-	TimeZone *time.Location
+	UseTZ                   bool
+	TimeZone                *time.Location
+	DefaultAutoFieldFactory func(name string) Field
 }
 
 // DefaultConfig returns the default ORM configuration (UseTZ: false, UTC).

@@ -388,6 +388,7 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 		Unique:        f.Unique && !f.PrimaryKey,
 		Collation:     f.DBCollation,
 		Comment:       f.DBComment,
+		Tablespace:    f.DBTablespace,
 	}
 	if f.HasDBDefaultVal || f.DBDefaultExpr != nil {
 		if sqlStr, err := f.DBDefaultSQLForBackend(b); err == nil {

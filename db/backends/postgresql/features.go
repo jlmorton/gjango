@@ -78,6 +78,7 @@ func NewFeatures() PostgresFeatures {
 	// Comments
 	f.HasSupportsComments = true
 	f.HasSupportsCommentsInline = false
+	f.HasSupportsTablespaces = true
 
 	return PostgresFeatures{BaseFeatures: f}
 }

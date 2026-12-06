@@ -171,3 +171,61 @@ func SQLSequenceReset(_ context.Context, db *conn.DB, reg *Registry, appLabels .
 	}
 	return strings.Join(stmts, "\n") + "\n", "", nil
 }
+
+// ResolveDefaultAutoField resolves a Django DEFAULT_AUTO_FIELD / AppConfig.default_auto_field
+// dotted path into a Field constructor, matching Django's AutoField resolution and error messages.
+func ResolveDefaultAutoField(
+	appConfigName string,
+	appDefault *string,
+	settingDefault *string,
+	customFields map[string]func(string) Field,
+) (func(string) Field, error) {
+	var source string
+	var dotted string
+	if appDefault != nil {
+		source = appConfigName + ".default_auto_field"
+		dotted = *appDefault
+	} else if settingDefault != nil {
+		source = "DEFAULT_AUTO_FIELD"
+		dotted = *settingDefault
+	} else {
+		dotted = "django.db.models.AutoField"
+		source = "DEFAULT_AUTO_FIELD"
+	}
+
+	if strings.TrimSpace(dotted) == "" {
+		return nil, dberr.NewImproperlyConfiguredError(fmt.Sprintf("%s must not be empty.", source), nil)
+	}
+
+	builtin := map[string]func(string) Field{
+		"django.db.models.AutoField":      func(name string) Field { return NewAutoField(name, WithPrimaryKey(), WithAutoCreated(), WithBlank(), WithUnique()) },
+		"django.db.models.BigAutoField":   func(name string) Field { return NewBigAutoField(name, WithPrimaryKey(), WithAutoCreated(), WithBlank(), WithUnique()) },
+		"django.db.models.SmallAutoField": func(name string) Field { return NewSmallAutoField(name, WithPrimaryKey(), WithAutoCreated(), WithBlank(), WithUnique()) },
+		"django.db.models.TextField":      func(name string) Field { return NewTextField(name) },
+		"django.db.models.CharField":      func(name string) Field { return NewCharField(name) },
+		"django.db.models.IntegerField":   func(name string) Field { return NewIntegerField(name) },
+	}
+	var factory func(string) Field
+	if fn, ok := customFields[dotted]; ok {
+		factory = fn
+	} else if fn, ok := builtin[dotted]; ok {
+		factory = fn
+	}
+	if factory == nil {
+		var msg string
+		if appDefault != nil {
+			msg = fmt.Sprintf("%s refers to the module '%s' that could not be imported.", source, dotted)
+		} else {
+			msg = fmt.Sprintf("DEFAULT_AUTO_FIELD refers to the module '%s' that could not be imported.", dotted)
+		}
+		return nil, dberr.NewImproperlyConfiguredError(msg, nil)
+	}
+	probe := factory("id")
+	if probe == nil || !probe.IsAutoField() {
+		return nil, dberr.NewFieldError(
+			fmt.Sprintf("Primary key '%s' referred by %s must subclass AutoField.", dotted, source),
+			nil,
+		)
+	}
+	return factory, nil
+}

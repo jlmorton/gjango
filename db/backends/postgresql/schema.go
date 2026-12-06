@@ -248,8 +248,14 @@ func (s *PostgresSchemaEditor) columnDefinitionSQL(col backend.ColumnSpec, inclu
 
 	if allowPrimaryKey && col.PrimaryKey {
 		parts = append(parts, "PRIMARY KEY")
+		if col.Tablespace != "" {
+			parts = append(parts, "USING INDEX TABLESPACE "+s.ops.QuoteName(col.Tablespace))
+		}
 	} else if col.Unique {
 		parts = append(parts, "UNIQUE")
+		if col.Tablespace != "" {
+			parts = append(parts, "USING INDEX TABLESPACE "+s.ops.QuoteName(col.Tablespace))
+		}
 	}
 
 	if typeCheck != "" {
@@ -459,9 +465,10 @@ func (s *PostgresSchemaEditor) CreateTable(ctx context.Context, table backend.Ta
 	for _, col := range table.Columns {
 		if col.References != nil && !col.PrimaryKey && !col.Unique && !explicitIndexedCols[strings.ToLower(col.Name)] {
 			fkIdx := backend.IndexSpec{
-				Name:    s.fkIndexName(table.Name, col.Name),
-				Table:   table.Name,
-				Columns: []string{col.Name},
+				Name:       s.fkIndexName(table.Name, col.Name),
+				Table:      table.Name,
+				Columns:    []string{col.Name},
+				Tablespace: col.Tablespace,
 			}
 			if err := s.CreateIndex(ctx, table.Name, fkIdx); err != nil {
 				return err

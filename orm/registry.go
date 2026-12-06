@@ -425,8 +425,8 @@ func (r *Registry) finalizeForeignObject(source *ModelMeta, fo *ForeignObject) e
 		hidden = true
 	} else if relName != "" {
 		relName = formatRelatedName(relName, source)
-	} else if target.DefaultRelatedName != "" {
-		relName = formatRelatedName(target.DefaultRelatedName, source)
+	} else if source.DefaultRelatedName != "" {
+		relName = formatRelatedName(source.DefaultRelatedName, source)
 	} else {
 		relName = source.ModelName + "_set"
 	}
@@ -435,6 +435,8 @@ func (r *Registry) finalizeForeignObject(source *ModelMeta, fo *ForeignObject) e
 		relQueryName = formatRelatedName(relQueryName, source)
 	} else if fo.RelatedName != "" && !hidden {
 		relQueryName = formatRelatedName(fo.RelatedName, source)
+	} else if source.DefaultRelatedName != "" && !hidden {
+		relQueryName = formatRelatedName(source.DefaultRelatedName, source)
 	} else {
 		relQueryName = source.ModelName
 	}
@@ -512,8 +514,8 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 		hidden = true
 	} else if relName != "" {
 		relName = formatRelatedName(relName, source)
-	} else if target.DefaultRelatedName != "" {
-		relName = formatRelatedName(target.DefaultRelatedName, source)
+	} else if source.DefaultRelatedName != "" {
+		relName = formatRelatedName(source.DefaultRelatedName, source)
 	} else if isO2O {
 		relName = source.ModelName
 	} else {
@@ -524,6 +526,8 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 		relQueryName = formatRelatedName(relQueryName, source)
 	} else if fk.RelatedName != "" && !hidden {
 		relQueryName = formatRelatedName(fk.RelatedName, source)
+	} else if source.DefaultRelatedName != "" && !hidden {
+		relQueryName = formatRelatedName(source.DefaultRelatedName, source)
 	} else {
 		relQueryName = source.ModelName
 	}
@@ -604,10 +608,15 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 			toFieldName = "to_" + target.ModelName
 		}
 
-		pkField := NewAutoField("id")
-		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE))
+		pkField := Field(NewAutoField("id"))
+		if r.Config != nil && r.Config.DefaultAutoFieldFactory != nil {
+			if customPK := r.Config.DefaultAutoFieldFactory("id"); customPK != nil {
+				pkField = customPK
+			}
+		}
+		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
 		fkFrom.TargetMeta = source
-		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE))
+		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
 		fkTo.TargetMeta = target
 
 		objName := source.ObjectName + "_" + m2m.Name()
@@ -617,6 +626,7 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 			ModelName:      modelName,
 			ObjectName:     objName,
 			DBTable:        throughTable,
+			DBTablespace:   source.DBTablespace,
 			Managed:        source.Managed || target.Managed,
 			ManagedSet:     true,
 			AutoCreated:    true,
@@ -654,8 +664,8 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 	if !hidden && relName != "" {
 		relName = formatRelatedName(relName, source)
 	} else if !hidden && relName == "" {
-		if target.DefaultRelatedName != "" {
-			relName = formatRelatedName(target.DefaultRelatedName, source)
+		if source.DefaultRelatedName != "" {
+			relName = formatRelatedName(source.DefaultRelatedName, source)
 		} else {
 			relName = source.ModelName + "_set"
 		}
@@ -665,6 +675,8 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 		relQueryName = formatRelatedName(relQueryName, source)
 	} else if m2m.RelatedName != "" && !strings.HasSuffix(m2m.RelatedName, "+") {
 		relQueryName = formatRelatedName(m2m.RelatedName, source)
+	} else if source.DefaultRelatedName != "" && !hidden {
+		relQueryName = formatRelatedName(source.DefaultRelatedName, source)
 	} else {
 		relQueryName = source.ModelName
 	}
@@ -699,6 +711,7 @@ func formatRelatedName(tmpl string, source *ModelMeta) string {
 	r := strings.NewReplacer(
 		"%(app_label)s", source.AppLabel,
 		"%(class)s", source.ModelName,
+		"%(model_name)s", source.ModelName,
 	)
 	return r.Replace(tmpl)
 }
