@@ -1132,6 +1132,23 @@ func (qs *QuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 				if _, cached := m.State().GetCachedField(relField.Name()); cached {
 					continue
 				}
+				if len(objMap) == 1 && m.State().IsDeferred(relField.Attname()) {
+					for _, relObj := range objMap {
+						if relObj != nil {
+							toVal := relObj.PK()
+							if fk, isFK := asFK(relField); isFK && fk.ToField != "" {
+								if fv, fErr := relObj.GetFieldValue(fk.ToField); fErr == nil {
+									toVal = fv
+								}
+							}
+							if sErr := m.SetFieldValue(relField.Attname(), toVal); sErr == nil {
+								m.State().ClearDeferred(relField.Attname(), relField.Name())
+								m.State().SetCachedField(relField.Name(), relObj)
+							}
+						}
+					}
+					continue
+				}
 				val, err := m.GetFieldValue(relField.Attname())
 				if err != nil || val == nil {
 					continue

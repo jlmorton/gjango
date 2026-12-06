@@ -341,6 +341,14 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 			return typed, nil
 		}
 	}
+	if m.State().IsDeferred({{ printf "%q" .Attname }}) {
+		if db == nil {
+			return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+		}
+		if _, err := orm.GetDeferredField(ctx, db, m, {{ printf "%q" .Attname }}); err != nil {
+			return nil, err
+		}
+	}
 	{{- if .IDIsNull }}
 	if !m.{{ .IDFieldGoName }}.Valid {
 		m.State().SetCachedField({{ printf "%q" .FieldName }}, nil)

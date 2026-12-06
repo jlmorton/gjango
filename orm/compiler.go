@@ -336,6 +336,41 @@ func (c *SQLCompiler) appendSelectRelated(
 
 	restricted := !selectAll && relMap != nil
 
+	checkDeferConflict := func(fieldName, attName string) error {
+		if !restricted || len(c.Query.DeferredLoading.Fields) == 0 {
+			return nil
+		}
+		onlyFields, isDefer := c.Query.DeferredLoading.Fields, c.Query.DeferredLoading.ExistingIsDefer
+		nameKey := prefix + fieldName
+		attKey := prefix + attName
+		if isDefer {
+			if _, ok := onlyFields[nameKey]; ok {
+				return dberr.NewFieldError(fmt.Sprintf("Field %s.%s cannot be both deferred and traversed using select_related at the same time.", meta.ObjectName, fieldName), nil)
+			}
+			if attName != "" {
+				if _, ok := onlyFields[attKey]; ok {
+					return dberr.NewFieldError(fmt.Sprintf("Field %s.%s cannot be both deferred and traversed using select_related at the same time.", meta.ObjectName, fieldName), nil)
+				}
+			}
+			return nil
+		}
+		if _, ok := onlyFields[nameKey]; ok {
+			return nil
+		}
+		if attName != "" {
+			if _, ok := onlyFields[attKey]; ok {
+				return nil
+			}
+		}
+		subPrefix := nameKey + LookupSep
+		for k := range onlyFields {
+			if strings.HasPrefix(k, subPrefix) {
+				return nil
+			}
+		}
+		return dberr.NewFieldError(fmt.Sprintf("Field %s.%s cannot be both deferred and traversed using select_related at the same time.", meta.ObjectName, fieldName), nil)
+	}
+
 	getFieldChoices := func() string {
 		var choices []string
 		for _, f := range meta.ConcreteFields {
@@ -430,6 +465,9 @@ func (c *SQLCompiler) appendSelectRelated(
 		if !include {
 			continue
 		}
+		if err := checkDeferConflict(fk.Name(), fk.Attname()); err != nil {
+			return err
+		}
 
 		joinInfo, err := c.Query.SetupJoins([]string{fk.Name()}, meta, parentAlias, nil, true)
 		if err != nil || len(joinInfo.Joins) == 0 {
@@ -515,6 +553,9 @@ func (c *SQLCompiler) appendSelectRelated(
 			rawSub, ok := relMap[relQueryName]
 			if !ok {
 				continue
+			}
+			if err := checkDeferConflict(relQueryName, ""); err != nil {
+				return err
 			}
 			subMap, _ := rawSub.(map[string]any)
 			joinInfo, err := c.Query.SetupJoins([]string{relQueryName}, meta, parentAlias, nil, true)

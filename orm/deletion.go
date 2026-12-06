@@ -1355,6 +1355,7 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 		}
 	}
 
+	syncParentLinkPKValues(inst, meta, loadedAtts)
 	populateParentCaches(inst, meta, loadedAtts, dbAlias)
 
 	for _, childKI := range ki.RelatedKlasses {
@@ -1464,6 +1465,37 @@ func newModelForMeta(meta *ModelMeta) Model {
 		return meta.New()
 	}
 	return NewDynamicModel(meta)
+}
+
+func syncParentLinkPKValues(inst Model, meta *ModelMeta, loadedAtts map[string]struct{}) {
+	if inst == nil || meta == nil || len(meta.Parents) == 0 {
+		return
+	}
+	for _, parent := range meta.ParentOrder {
+		link := meta.Parents[parent]
+		if parent == nil || link == nil {
+			continue
+		}
+		if _, linkLoaded := loadedAtts[link.Attname()]; !linkLoaded {
+			continue
+		}
+		tf := link.resolveTargetField()
+		if tf == nil {
+			tf = parent.PK
+		}
+		if tf == nil {
+			continue
+		}
+		if _, tfLoaded := loadedAtts[tf.Attname()]; !tfLoaded {
+			if linkVal, err := inst.GetFieldValue(link.Attname()); err == nil {
+				if _, isNil, _ := unwrapValue(linkVal); !isNil {
+					_ = inst.SetFieldValue(tf.Attname(), linkVal)
+					loadedAtts[tf.Attname()] = struct{}{}
+				}
+			}
+		}
+		syncParentLinkPKValues(inst, parent, loadedAtts)
+	}
 }
 
 func populateParentCaches(inst Model, meta *ModelMeta, loadedAtts map[string]struct{}, dbAlias string) {

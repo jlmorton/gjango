@@ -2293,43 +2293,66 @@ func (q *Query) AddDeferredLoading(fieldNames []string, deferMode bool) {
 		q.DeferredLoading.Fields = make(map[string]struct{})
 		q.DeferredLoading.ExistingIsDefer = deferMode
 	}
-	if deferMode == q.DeferredLoading.ExistingIsDefer {
-		if deferMode {
+	if deferMode {
+		if q.DeferredLoading.ExistingIsDefer {
 			for _, n := range fieldNames {
 				q.DeferredLoading.Fields[n] = struct{}{}
 			}
-		} else {
-			// Intersect or replace only() fields
-			if len(q.DeferredLoading.Fields) == 0 {
-				for _, n := range fieldNames {
-					q.DeferredLoading.Fields[n] = struct{}{}
-				}
-			} else {
-				newSet := make(map[string]struct{}, len(fieldNames))
-				for _, n := range fieldNames {
-					newSet[n] = struct{}{}
-				}
-				q.DeferredLoading.Fields = newSet
+			return
+		}
+		// Existing was only(), now deferring: remove fieldNames from existing.
+		deferSet := make(map[string]struct{}, len(fieldNames))
+		for _, n := range fieldNames {
+			deferSet[n] = struct{}{}
+		}
+		newExisting := make(map[string]struct{})
+		for k := range q.DeferredLoading.Fields {
+			if _, drop := deferSet[k]; !drop {
+				newExisting[k] = struct{}{}
 			}
 		}
-	} else {
-		if deferMode {
-			// Existing was only(), now deferring fields: remove from only set
-			for _, n := range fieldNames {
-				delete(q.DeferredLoading.Fields, n)
+		if len(newExisting) > 0 {
+			q.DeferredLoading.Fields = newExisting
+			return
+		}
+		// Existing became empty: clear and defer any newly requested names not in old existing.
+		newOnly := make(map[string]struct{})
+		for _, n := range fieldNames {
+			if _, wasExisting := q.DeferredLoading.Fields[n]; !wasExisting {
+				newOnly[n] = struct{}{}
 			}
+		}
+		q.ClearDeferredLoading()
+		if len(newOnly) > 0 {
+			q.DeferredLoading.Fields = newOnly
+			q.DeferredLoading.ExistingIsDefer = true
+		}
+		return
+	}
+
+	// deferMode == false (only()):
+	// Normalize "pk" to the model's PK field name so later defer(pkName) cancels properly.
+	immSet := make(map[string]struct{}, len(fieldNames))
+	for _, n := range fieldNames {
+		if n == "pk" && q.Model != nil && q.Model.PK != nil {
+			immSet[q.Model.PK.Name()] = struct{}{}
 		} else {
-			// Existing was defer(), now only(): remove deferred fields from new only set
-			newSet := make(map[string]struct{})
-			for _, n := range fieldNames {
-				if _, isDeferred := q.DeferredLoading.Fields[n]; !isDeferred {
-					newSet[n] = struct{}{}
-				}
-			}
-			q.DeferredLoading.Fields = newSet
-			q.DeferredLoading.ExistingIsDefer = false
+			immSet[n] = struct{}{}
 		}
 	}
+	if q.DeferredLoading.ExistingIsDefer {
+		newSet := make(map[string]struct{})
+		for k := range immSet {
+			if _, isDeferred := q.DeferredLoading.Fields[k]; !isDeferred {
+				newSet[k] = struct{}{}
+			}
+		}
+		q.DeferredLoading.Fields = newSet
+		q.DeferredLoading.ExistingIsDefer = false
+		return
+	}
+	q.DeferredLoading.Fields = immSet
+	q.DeferredLoading.ExistingIsDefer = false
 }
 
 // SetGroupBy marks the query as needing GROUP BY over non-aggregate selected expressions.
