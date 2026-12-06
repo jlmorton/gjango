@@ -1,0 +1,8 @@
+third_party/django/
+python/.venv/
+**/__pycache__/
+*.pyc
+*.db
+*.sqlite3
+bin/
+.DS_Store
