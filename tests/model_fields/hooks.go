@@ -127,4 +127,12 @@ func init() {
 			}
 		}
 	}
+
+	// Provide structured Q check constraint matching models.py Q(a__gt=0) for FullClean validation.
+	GeneratedModelCheckConstraintMeta.Constraints = []orm.ConstraintDef{
+		orm.CheckConstraint("Generated model check constraint a > 0", orm.Q(orm.KV{"a__gt": 0})),
+	}
+	GeneratedModelCheckConstraintVirtualMeta.Constraints = []orm.ConstraintDef{
+		orm.CheckConstraint("Generated model check constraint a > 0", orm.Q(orm.KV{"a__gt": 0})),
+	}
 }
