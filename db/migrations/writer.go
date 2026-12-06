@@ -706,6 +706,9 @@ func serializeFieldState(f FieldState) (string, map[string]struct{}, error) {
 		if f.HasDefault {
 			kwargs["default"] = f.Default
 		}
+		if f.VerboseName != "" {
+			kwargs["verbose_name"] = f.VerboseName
+		}
 		if f.UploadTo != nil {
 			kwargs["upload_to"] = f.UploadTo
 		}

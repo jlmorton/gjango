@@ -643,12 +643,12 @@ func (g *MigrationGraph) MakeState(nodes []MigrationKey, atEnd bool, realApps []
 	if len(nodes) == 0 {
 		nodes = g.LeafNodes("")
 	}
+	if len(nodes) == 0 {
+		return NewProjectState(), nil
+	}
 	state := NewProjectState()
 	for _, app := range realApps {
 		state.RealApps[app] = struct{}{}
-	}
-	if len(nodes) == 0 {
-		return state, nil
 	}
 
 	targetSet := make(map[MigrationKey]struct{}, len(nodes))

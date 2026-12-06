@@ -44,11 +44,12 @@ func (e *KeyNotFoundError) Error() string { return e.Message }
 
 // MigrationModuleSpec configures where and how an app's migrations live for MigrationLoader.
 type MigrationModuleSpec struct {
-	Module     string       // e.g. "migrations.test_migrations"
-	Dir        string       // optional filesystem directory containing migration files
-	Disabled   bool         // corresponds to MIGRATION_MODULES[app] = None
-	Migrations []*Migration // in-memory or compiled migrations for this module
-	ImportErr  string       // simulated ImportError when non-empty
+	Module             string       // e.g. "migrations.test_migrations"
+	Dir                string       // optional filesystem directory containing migration files
+	Disabled           bool         // corresponds to MIGRATION_MODULES[app] = None
+	NamespaceAmbiguous bool         // true if namespace package without __init__.py spans multiple search paths
+	Migrations         []*Migration // in-memory or compiled migrations for this module
+	ImportErr          string       // simulated ImportError when non-empty
 }
 
 // LoaderOption configures NewMigrationLoader.
@@ -666,8 +667,7 @@ func (l *MigrationLoader) CollectSQL(ctx context.Context, plan []PlanStep) ([]st
 				return nil, err
 			}
 		}
-		editor := NewMigrationSchemaEditor(ctx, l.DB, step.Migration.IsAtomic())
-		editor.CollectSQL = true
+		editor := NewCollectSQLSchemaEditor(ctx, l.DB, step.Migration.IsAtomic())
 		var err error
 		if !step.Backwards {
 			state, err = applyWithCollectSQL(ctx, step.Migration, state, editor)

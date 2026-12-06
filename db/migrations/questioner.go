@@ -100,6 +100,9 @@ func (q *MigrationQuestioner) AskInitial(appLabel string) bool {
 		if spec.Disabled {
 			return q.defaultBool("ask_initial")
 		}
+		if spec.NamespaceAmbiguous {
+			return false
+		}
 		if spec.Dir != "" {
 			entries, err := os.ReadDir(spec.Dir)
 			if err != nil {
@@ -496,7 +499,7 @@ func (q *InteractiveMigrationQuestioner) AskAutoNowAddAdditionE(fieldName, model
 	}
 	choice, err := q.ChoiceInput(
 		fmt.Sprintf(
-			"It is impossible to add the field '%s' with 'auto_now_add=True' to %s without providing a default. This is because the database needs something to populate existing rows.\n",
+			"It is impossible to add the field '%s' with 'auto_now_add=True' to %s without providing a default. This is because the database needs something to populate existing rows.",
 			fieldName, modelName,
 		),
 		[]string{
@@ -532,7 +535,7 @@ func (q *InteractiveMigrationQuestioner) AskUniqueCallableDefaultAddition(fieldN
 	}
 	choice, err := q.ChoiceInput(
 		fmt.Sprintf(
-			"Callable default on unique field %s.%s will not generate unique values upon migrating.\nPlease choose how to proceed:\n",
+			"Callable default on unique field %s.%s will not generate unique values upon migrating.\nPlease choose how to proceed:",
 			modelName, fieldName,
 		),
 		[]string{

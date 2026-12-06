@@ -147,6 +147,7 @@ type FieldState struct {
 	CompositeFields     []string
 	Choices             []orm.Choice
 	Validators          []any
+	VerboseName         string
 	UploadTo            any
 	SwappableSetting    string
 	Relation            *RelationState

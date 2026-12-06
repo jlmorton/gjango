@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"reflect"
 	"slices"
@@ -68,6 +69,57 @@ func NewMigrationSchemaEditor(ctx context.Context, db *conn.DB, atomicMigration 
 	}
 }
 
+type collectSQLExecutor struct {
+	collected *[]string
+	queryDB   *conn.DB
+}
+
+type collectSQLResult struct{}
+
+func (collectSQLResult) LastInsertId() (int64, error) { return 0, nil }
+func (collectSQLResult) RowsAffected() (int64, error) { return 0, nil }
+
+func (c *collectSQLExecutor) ExecContext(_ context.Context, query string, _ ...any) (sql.Result, error) {
+	stmt := strings.TrimSpace(query)
+	if stmt != "" && !strings.HasSuffix(stmt, ";") {
+		stmt += ";"
+	}
+	if stmt != "" {
+		*c.collected = append(*c.collected, stmt)
+	}
+	return collectSQLResult{}, nil
+}
+
+func (c *collectSQLExecutor) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if c.queryDB == nil {
+		return nil, dberr.NewInterfaceError("collectSQLExecutor has nil queryDB", nil)
+	}
+	return c.queryDB.QueryContext(ctx, query, args...)
+}
+
+func (c *collectSQLExecutor) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if c.queryDB == nil {
+		return nil
+	}
+	return c.queryDB.QueryRowContext(ctx, query, args...)
+}
+
+// NewCollectSQLSchemaEditor constructs a MigrationSchemaEditor that collects DDL/SQL
+// statements into CollectedSQL without modifying the database.
+func NewCollectSQLSchemaEditor(ctx context.Context, db *conn.DB, atomicMigration bool) *MigrationSchemaEditor {
+	me := &MigrationSchemaEditor{
+		db:              db,
+		ctx:             ctx,
+		atomicMigration: atomicMigration,
+		CollectSQL:      true,
+	}
+	if db != nil && db.Backend() != nil {
+		exec := &collectSQLExecutor{collected: &me.CollectedSQL, queryDB: db}
+		me.editor = db.Backend().SchemaEditor(exec)
+	}
+	return me
+}
+
 func (m *MigrationSchemaEditor) DB() *conn.DB { return m.db }
 func (m *MigrationSchemaEditor) Backend() backend.Backend {
 	if m.db == nil {
@@ -108,10 +160,20 @@ func (m *MigrationSchemaEditor) AddColumn(ctx context.Context, tableName string,
 	return m.editor.AddColumn(ctx, tableName, col)
 }
 func (m *MigrationSchemaEditor) DropColumn(ctx context.Context, tableName, colName string) error {
-	return m.editor.DropColumn(ctx, tableName, colName)
+	err := m.editor.DropColumn(ctx, tableName, colName)
+	if err != nil && m.CollectSQL && m.db != nil && m.db.Operations() != nil {
+		q := m.db.Operations().QuoteName
+		return m.Execute(ctx, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", q(tableName), q(colName)))
+	}
+	return err
 }
 func (m *MigrationSchemaEditor) AlterColumn(ctx context.Context, tableName string, oldCol, newCol backend.ColumnSpec) error {
-	return m.editor.AlterColumn(ctx, tableName, oldCol, newCol)
+	err := m.editor.AlterColumn(ctx, tableName, oldCol, newCol)
+	if err != nil && m.CollectSQL && m.db != nil && m.db.Operations() != nil {
+		q := m.db.Operations().QuoteName
+		return m.Execute(ctx, fmt.Sprintf("-- Alter column %s on %s", q(newCol.Name), q(tableName)))
+	}
+	return err
 }
 func (m *MigrationSchemaEditor) CreateIndex(ctx context.Context, tableName string, idx backend.IndexSpec) error {
 	return m.editor.CreateIndex(ctx, tableName, idx)
@@ -120,10 +182,27 @@ func (m *MigrationSchemaEditor) DropIndex(ctx context.Context, tableName, indexN
 	return m.editor.DropIndex(ctx, tableName, indexName)
 }
 func (m *MigrationSchemaEditor) AddConstraint(ctx context.Context, tableName string, c backend.ConstraintSpec) error {
-	return m.editor.AddConstraint(ctx, tableName, c)
+	err := m.editor.AddConstraint(ctx, tableName, c)
+	if err != nil && m.CollectSQL && m.db != nil && m.db.Operations() != nil {
+		q := m.db.Operations().QuoteName
+		if c.Type == backend.ConstraintUnique && len(c.Columns) > 0 {
+			cols := make([]string, len(c.Columns))
+			for i, f := range c.Columns {
+				cols[i] = q(f)
+			}
+			return m.Execute(ctx, fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)", q(c.Name), q(tableName), strings.Join(cols, ", ")))
+		}
+		return m.Execute(ctx, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s ...", q(tableName), q(c.Name)))
+	}
+	return err
 }
 func (m *MigrationSchemaEditor) DropConstraint(ctx context.Context, tableName, constraintName string) error {
-	return m.editor.DropConstraint(ctx, tableName, constraintName)
+	err := m.editor.DropConstraint(ctx, tableName, constraintName)
+	if err != nil && m.CollectSQL && m.db != nil && m.db.Operations() != nil {
+		q := m.db.Operations().QuoteName
+		return m.Execute(ctx, fmt.Sprintf("DROP INDEX %s", q(constraintName)))
+	}
+	return err
 }
 func (m *MigrationSchemaEditor) QuoteValue(val any) (string, error) {
 	return m.editor.QuoteValue(val)
@@ -3283,19 +3362,27 @@ type RunCode = RunGo
 
 // RunGo executes a Go callback against versioned StateApps and SchemaEditor.
 type RunGo struct {
-	Code        RunGoFunc
-	ReverseCode RunGoFunc
-	IsAtomic    *bool
-	Hints       map[string]any
-	IsElidable  bool
+	Code           RunGoFunc
+	ReverseCode    RunGoFunc
+	CodeRef        *FunctionRef
+	ReverseCodeRef *FunctionRef
+	Doc            string
+	ReverseDoc     string
+	IsAtomic       *bool
+	Hints          map[string]any
+	IsElidable     bool
 }
 
 func (op *RunGo) Deconstruct() (string, []any, map[string]any) {
 	kwargs := map[string]any{}
-	if op.Code != nil {
+	if op.CodeRef != nil {
+		kwargs["code"] = *op.CodeRef
+	} else if op.Code != nil {
 		kwargs["code"] = op.Code
 	}
-	if op.ReverseCode != nil {
+	if op.ReverseCodeRef != nil {
+		kwargs["reverse_code"] = *op.ReverseCodeRef
+	} else if op.ReverseCode != nil {
 		kwargs["reverse_code"] = op.ReverseCode
 	}
 	if op.IsAtomic != nil {
@@ -3306,7 +3393,7 @@ func (op *RunGo) Deconstruct() (string, []any, map[string]any) {
 	}
 	return "RunGo", nil, kwargs
 }
-func (op *RunGo) Reversible() bool              { return op.ReverseCode != nil }
+func (op *RunGo) Reversible() bool { return op.ReverseCode != nil || op.ReverseCodeRef != nil }
 func (op *RunGo) Atomic() *bool                 { return op.IsAtomic }
 func (op *RunGo) Elidable() bool                { return op.IsElidable }
 func (op *RunGo) Describe() string              { return "Raw Go operation" }

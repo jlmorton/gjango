@@ -753,11 +753,28 @@ func (e *MigrationExecutor) DetectSoftApplied(ctx context.Context, projectState 
 	foundCreateModel := false
 	foundAddField := false
 
+	allowModel := func(ms *ModelState) bool {
+		if !shouldMigrateModel(ms) {
+			return false
+		}
+		if len(e.Routers) == 0 {
+			return true
+		}
+		dbAlias := conn.DefaultAlias
+		if e.DB != nil && e.DB.Alias() != "" {
+			dbAlias = e.DB.Alias()
+		}
+		return AllowMigrate(e.Routers, dbAlias, migration.AppLabel, map[string]any{
+			"model_name": strings.ToLower(ms.Name),
+			"model":      ms,
+		})
+	}
+
 	for _, op := range migration.Operations {
 		switch o := op.(type) {
 		case *CreateModel:
 			ms, ok := afterState.GetModel(migration.AppLabel, o.Name)
-			if !ok || !shouldMigrateModel(ms) {
+			if !ok || !allowModel(ms) {
 				continue
 			}
 			if _, exists := existingTables[strings.ToLower(ms.EffectiveDBTable())]; !exists {
@@ -776,7 +793,7 @@ func (e *MigrationExecutor) DetectSoftApplied(ctx context.Context, projectState 
 
 		case *AddField:
 			ms, ok := afterState.GetModel(migration.AppLabel, o.ModelName)
-			if !ok || !shouldMigrateModel(ms) {
+			if !ok || !allowModel(ms) {
 				continue
 			}
 			f, ok := ms.GetField(o.Name)
