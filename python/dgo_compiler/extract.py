@@ -578,6 +578,33 @@ def _extract_constraint(
     return out
 
 
+def _extract_ordering_item(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    # OrderBy(expr, descending=...)
+    if hasattr(item, "expression") and hasattr(item, "descending"):
+        inner = _extract_ordering_item(item.expression)
+        if not inner:
+            return ""
+        if getattr(item, "descending", False) and not inner.startswith("-"):
+            return f"-{inner}"
+        return inner
+    # F("field_name")
+    if hasattr(item, "name") and isinstance(getattr(item, "name", None), str):
+        return item.name
+    # Func transforms such as Lower(F("name")) -> "name__lower"
+    src_exprs = getattr(item, "source_expressions", None)
+    if src_exprs and len(src_exprs) == 1:
+        func_name = (
+            getattr(item, "function", None) or item.__class__.__name__
+        ).lower()
+        if func_name in ("lower", "upper", "trim", "length"):
+            inner = _extract_ordering_item(src_exprs[0])
+            if inner:
+                return f"{inner}__{func_name}"
+    return ""
+
+
 def _extract_model(model: type, ctx: _CompilerContext) -> dict[str, Any]:
     meta = model._meta
     pk = meta.pk
@@ -627,7 +654,9 @@ def _extract_model(model: type, ctx: _CompilerContext) -> dict[str, Any]:
     if composite_pk_fields:
         out["composite_pk_fields"] = composite_pk_fields
     if meta.ordering:
-        out["ordering"] = [str(o) for o in meta.ordering]
+        ordering = [item for o in meta.ordering if (item := _extract_ordering_item(o))]
+        if ordering:
+            out["ordering"] = ordering
     if get_latest_by:
         out["get_latest_by"] = get_latest_by
     if order_with_respect_to:

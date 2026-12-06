@@ -50,6 +50,7 @@ func init() {
 	for _, name := range []string{
 		"year", "iso_year", "month", "day", "week", "week_day", "iso_week_day", "quarter",
 		"hour", "minute", "second", "date", "time",
+		"lower", "upper", "trim", "length",
 	} {
 		n := name
 		RegisterTransform(n, func(lhs Expression) *Transform {
@@ -629,6 +630,8 @@ func NewTransform(lookupName string, lhs Expression) *Transform {
 		out = NewDateField("")
 	case "time":
 		out = NewTimeField("")
+	case "lower", "upper", "trim":
+		out = NewTextField("")
 	default:
 		out = NewIntegerField("")
 	}
@@ -686,6 +689,14 @@ func (t *Transform) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 	var sqlStr string
 	var params []any
 	switch t.LookupName {
+	case "lower":
+		return fmt.Sprintf("LOWER(%s)", lhsSQL), lhsParams, nil
+	case "upper":
+		return fmt.Sprintf("UPPER(%s)", lhsSQL), lhsParams, nil
+	case "trim":
+		return fmt.Sprintf("TRIM(%s)", lhsSQL), lhsParams, nil
+	case "length":
+		return fmt.Sprintf("LENGTH(%s)", lhsSQL), lhsParams, nil
 	case "date":
 		sqlStr, params, err = ops.DatetimeCastDateSQL(lhsSQL, lhsParams, t.TZName)
 	case "time":
