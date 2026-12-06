@@ -342,7 +342,7 @@ func (m *RelatedManager) AddWithOptions(ctx context.Context, objs []Model, bulk 
 		if obj == nil || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 			return dberr.NewFieldError(fmt.Sprintf("%q instance expected, got %T", m.rel.RelatedModel().ObjectName, obj), nil)
 		}
-		if err := CheckRelationAllowed(m.instance, obj); err != nil {
+		if err := CheckRelationAllowed(obj, m.instance); err != nil {
 			return err
 		}
 		if m.fo != nil {
@@ -1487,7 +1487,11 @@ func (m *ManyRelatedManager) GetOrCreate(ctx context.Context, params KV, opts ..
 			opt(&cfg)
 		}
 	}
-	qs := m.GetQuerySet()
+	writeDB, err := resolveRoutedDB(m.db, nil, m.usingAlias, m.instance.ModelMeta(), true, m.instance)
+	if err != nil {
+		return nil, false, err
+	}
+	qs := m.GetQuerySet().Using(dbAliasOrDefault(writeDB))
 	qs.forWrite = true
 	obj, created, err := qs.GetOrCreate(ctx, params, opts...)
 	if err != nil {
@@ -1509,7 +1513,11 @@ func (m *ManyRelatedManager) UpdateOrCreate(ctx context.Context, params KV, opts
 			opt(&cfg)
 		}
 	}
-	qs := m.GetQuerySet()
+	writeDB, err := resolveRoutedDB(m.db, nil, m.usingAlias, m.instance.ModelMeta(), true, m.instance)
+	if err != nil {
+		return nil, false, err
+	}
+	qs := m.GetQuerySet().Using(dbAliasOrDefault(writeDB))
 	qs.forWrite = true
 	obj, created, err := qs.UpdateOrCreate(ctx, params, opts...)
 	if err != nil {
@@ -1758,7 +1766,7 @@ func (m *GenericRelatedObjectManager) Add(ctx context.Context, args ...any) erro
 		if obj == nil || isNilModel(obj) || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 			return dberr.NewFieldError(fmt.Sprintf("'%s' instance expected, got %T", m.targetMeta.ObjectName, obj), nil)
 		}
-		if err := CheckRelationAllowed(m.instance, obj); err != nil {
+		if err := CheckRelationAllowed(obj, m.instance); err != nil {
 			return err
 		}
 		if err := obj.SetFieldValue(m.gr.ContentTypeFieldName, ct.ID); err != nil {

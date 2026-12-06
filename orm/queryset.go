@@ -1387,6 +1387,10 @@ func (qs *QuerySet[T]) Get(ctx context.Context, args ...any) (T, error) {
 	if err != nil {
 		return zero, err
 	}
+	if clone.usingAlias == "" {
+		clone.db = db
+		clone.usingAlias = dbAliasOrDefault(db)
+	}
 	var limit int64
 	if !clone.query.SelectForUpdate || (db.Features() != nil && db.Features().SupportsSelectForUpdateWithLimit()) {
 		limit = maxGetResults
@@ -2181,6 +2185,7 @@ func (qs *QuerySet[T]) toModelQS() *QuerySet[Model] {
 		db:                  qs.db,
 		conns:               qs.conns,
 		usingAlias:          qs.usingAlias,
+		hintInstance:        qs.hintInstance,
 		query:               qs.query.Clone(),
 		forWrite:            qs.forWrite,
 		err:                 qs.err,

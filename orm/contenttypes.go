@@ -110,6 +110,60 @@ func (ct *ContentType) GetObjectForThisType(ctx context.Context, db *conn.DB, re
 	return ct.GetAllObjectsForThisType(ctx, db, reg).Get(ctx, args...)
 }
 
+// GetObjectForThisTypeUsing fetches a single object on the specified database alias.
+func (ct *ContentType) GetObjectForThisTypeUsing(ctx context.Context, db *conn.DB, reg *Registry, using string, args ...any) (Model, error) {
+	qs := ct.GetAllObjectsForThisType(ctx, db, reg)
+	if using != "" {
+		qs = qs.Using(using)
+	}
+	return qs.Get(ctx, args...)
+}
+
+// SyncContentTypes creates missing ContentType entries for all models in reg on db
+// for which DefaultRouter().AllowMigrateModel permits migrating ContentType and the model.
+func SyncContentTypes(ctx context.Context, db *conn.DB, reg *Registry) error {
+	if db == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	alias := dbAliasOrDefault(db)
+	ctMeta := ContentTypeMeta
+	if m, ok := reg.GetModel("contenttypes", "contenttype"); ok && m != nil {
+		ctMeta = m
+	}
+	allowedCT, err := DefaultRouter().AllowMigrateModel(alias, ctMeta)
+	if err != nil {
+		return err
+	}
+	if !allowedCT {
+		return nil
+	}
+	for _, meta := range reg.AllModels() {
+		if meta == nil || !meta.Managed || meta.Abstract || meta.Proxy {
+			continue
+		}
+		allowed, err := DefaultRouter().AllowMigrateModel(alias, meta)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			continue
+		}
+		qs := NewQuerySet[*ContentType](db, ctMeta).Using(alias)
+		ct, _, err := qs.GetOrCreate(ctx, KV{
+			"app_label": meta.AppLabel,
+			"model":     meta.ModelName,
+		})
+		if err != nil {
+			return err
+		}
+		cacheContentType(ctx, db, ct)
+	}
+	return nil
+}
+
 func cacheContentType(ctx context.Context, db *conn.DB, ct *ContentType) {
 	if db == nil || ct == nil || ct.ID == 0 {
 		return

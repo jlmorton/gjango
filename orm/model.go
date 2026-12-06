@@ -593,6 +593,24 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 			state.UpdateFields = loaded
 			defer func() { state.UpdateFields = nil }()
 		}
+	} else if !cfg.raw && len(state.DeferredFields) > 0 && using != state.DB && state.DB != "" {
+		var toRefresh []string
+		for _, f := range originMeta.ConcreteFields {
+			if f.IsPrimaryKey() || f.IsGenerated() || f.IsManyToMany() {
+				continue
+			}
+			if !state.IsDeferred(f.Attname()) {
+				continue
+			}
+			if val, err := model.GetFieldValue(f.Attname()); err == nil && isDeferredFieldZero(val) {
+				toRefresh = append(toRefresh, f.Attname())
+			}
+		}
+		if len(toRefresh) > 0 {
+			if err := RefreshFromDB(ctx, db, model, WithRefreshFields(toRefresh...), WithFromDB(state.DB)); err != nil {
+				return err
+			}
+		}
 	}
 
 	if err := prepareRelatedFieldsForSave(ctx, db, model, concreteMeta, updateFieldsSet); err != nil {
@@ -601,6 +619,19 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 
 	if !originMeta.AutoCreated && originMeta.BeforeSave != nil {
 		if err := originMeta.BeforeSave(ctx, model, state.Adding); err != nil {
+			return err
+		}
+	}
+	if !originMeta.AutoCreated {
+		if err := sendPreSave(SaveSignalEvent{
+			Ctx:          ctx,
+			DB:           db,
+			Sender:       originMeta,
+			Instance:     model,
+			Created:      state.Adding,
+			Using:        using,
+			UpdateFields: state.UpdateFields,
+		}); err != nil {
 			return err
 		}
 	}
@@ -648,6 +679,19 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 
 	if !originMeta.AutoCreated && originMeta.AfterSave != nil {
 		if err := originMeta.AfterSave(ctx, model, !updated); err != nil {
+			return err
+		}
+	}
+	if !originMeta.AutoCreated {
+		if err := sendPostSave(SaveSignalEvent{
+			Ctx:          ctx,
+			DB:           db,
+			Sender:       originMeta,
+			Instance:     model,
+			Created:      !updated,
+			Using:        using,
+			UpdateFields: state.UpdateFields,
+		}); err != nil {
 			return err
 		}
 	}
@@ -1722,6 +1766,9 @@ func GetNextOrPreviousByField[T Model](ctx context.Context, db *conn.DB, instanc
 		KV{field.Name() + "__" + op: param},
 	)
 	qs := NewQuerySet[T](db, meta)
+	if dbAlias := instance.State().DB; dbAlias != "" {
+		qs = qs.Using(dbAlias)
+	}
 	if len(args) > 0 {
 		qs = qs.Filter(args...)
 	}

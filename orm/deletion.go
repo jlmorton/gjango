@@ -90,7 +90,7 @@ func hasRegisteredDeleteSignals(meta *ModelMeta) bool {
 			return true
 		}
 	}
-	return false
+	return hasRegisteredDeleteEventSignals(meta)
 }
 
 func matchingDeleteReceivers(list []deleteSignalEntry, meta *ModelMeta) []DeleteHook {
@@ -183,10 +183,7 @@ func NewCollector(db *conn.DB, opts ...DeleteOption) *Collector {
 			opt(&cfg)
 		}
 	}
-	using := ""
-	if db != nil {
-		using = db.Alias()
-	}
+	using := dbAliasOrDefault(db)
 	return &Collector{
 		DB:                db,
 		Using:             using,
@@ -1088,8 +1085,13 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 				continue
 			}
 			receivers := matchingDeleteReceivers(preDeleteReceivers, meta)
-			if c.PreDeleteHook == nil && len(receivers) == 0 {
+			eventReceivers := matchingDeleteEventReceivers(preDeleteEventReceivers, meta)
+			if c.PreDeleteHook == nil && len(receivers) == 0 && len(eventReceivers) == 0 {
 				continue
+			}
+			using := c.Using
+			if using == "" {
+				using = dbAliasOrDefault(c.DB)
 			}
 			for _, obj := range c.Data[meta] {
 				if c.PreDeleteHook != nil {
@@ -1100,6 +1102,14 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 				for _, fn := range receivers {
 					if err := fn(txCtx, meta, obj); err != nil {
 						return err
+					}
+				}
+				if len(eventReceivers) > 0 {
+					ev := DeleteSignalEvent{Ctx: txCtx, DB: c.DB, Sender: meta, Instance: obj, Using: using}
+					for _, fn := range eventReceivers {
+						if err := fn(ev); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -1195,7 +1205,12 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 			}
 			if !meta.AutoCreated {
 				receivers := matchingDeleteReceivers(postDeleteReceivers, meta)
-				if c.PostDeleteHook != nil || len(receivers) > 0 {
+				eventReceivers := matchingDeleteEventReceivers(postDeleteEventReceivers, meta)
+				if c.PostDeleteHook != nil || len(receivers) > 0 || len(eventReceivers) > 0 {
+					using := c.Using
+					if using == "" {
+						using = dbAliasOrDefault(c.DB)
+					}
 					for _, obj := range instances {
 						if c.PostDeleteHook != nil {
 							if err := c.PostDeleteHook(txCtx, meta, obj); err != nil {
@@ -1205,6 +1220,14 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 						for _, fn := range receivers {
 							if err := fn(txCtx, meta, obj); err != nil {
 								return err
+							}
+						}
+						if len(eventReceivers) > 0 {
+							ev := DeleteSignalEvent{Ctx: txCtx, DB: c.DB, Sender: meta, Instance: obj, Using: using}
+							for _, fn := range eventReceivers {
+								if err := fn(ev); err != nil {
+									return err
+								}
 							}
 						}
 					}
