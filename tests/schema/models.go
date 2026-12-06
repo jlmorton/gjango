@@ -265,8 +265,13 @@ func cleanupSchemaTables(t *testing.T, db *conn.DB) {
 
 func (e *schemaTestEnv) newEditor(t *testing.T, reg *orm.Registry, opts ...migrations.SchemaEditorOption) *migrations.DjangoSchemaEditor {
 	t.Helper()
+	return e.newEditorCtx(t, context.Background(), reg, opts...)
+}
+
+func (e *schemaTestEnv) newEditorCtx(t *testing.T, ctx context.Context, reg *orm.Registry, opts ...migrations.SchemaEditorOption) *migrations.DjangoSchemaEditor {
+	t.Helper()
 	allOpts := append([]migrations.SchemaEditorOption{migrations.WithRegistry(reg)}, opts...)
-	ed, err := migrations.NewDjangoSchemaEditor(context.Background(), e.db, allOpts...)
+	ed, err := migrations.NewDjangoSchemaEditor(ctx, e.db, allOpts...)
 	ormtest.AssertNoError(t, err)
 	return ed
 }
