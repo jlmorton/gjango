@@ -193,6 +193,25 @@ func (PostgresOperations) RegexLookupSQL(lookupType, lhsExpr, rhsExpr string) (s
 	}
 }
 
+// LookupCast returns PostgreSQL casts needed when string lookups target non-text columns,
+// matching Django 5.2's postgresql/operations.py lookup_cast().
+func (PostgresOperations) LookupCast(lookupType, internalType string) string {
+	switch lookupType {
+	case "iexact", "contains", "icontains", "startswith", "istartswith", "endswith", "iendswith", "regex", "iregex":
+		switch internalType {
+		case "GenericIPAddressField":
+			return "HOST(%s)"
+		case "AutoField", "BigAutoField", "SmallAutoField",
+			"IntegerField", "BigIntegerField", "SmallIntegerField",
+			"PositiveIntegerField", "PositiveBigIntegerField", "PositiveSmallIntegerField",
+			"FloatField", "DecimalField",
+			"DateField", "DateTimeField", "TimeField", "UUIDField":
+			return "%s::text"
+		}
+	}
+	return "%s"
+}
+
 // AdaptDurationValue adapts a Duration to a PostgreSQL interval string literal ("[-]HH:MM:SS[.ffffff]").
 func (PostgresOperations) AdaptDurationValue(v types.Duration) (any, error) {
 	return formatPGInterval(v), nil

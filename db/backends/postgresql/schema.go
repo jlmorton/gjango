@@ -365,7 +365,11 @@ func (s *PostgresSchemaEditor) constraintDefinitionSQL(c backend.ConstraintSpec)
 	}
 
 	if c.Name != "" {
-		return fmt.Sprintf("CONSTRAINT %s %s", s.ops.QuoteName(c.Name), body), nil
+		cName := c.Name
+		if maxLen := s.ops.MaxNameLength(); maxLen > 0 {
+			cName = s.ops.TruncateName(cName, maxLen)
+		}
+		return fmt.Sprintf("CONSTRAINT %s %s", s.ops.QuoteName(cName), body), nil
 	}
 	return body, nil
 }
@@ -664,7 +668,11 @@ func (s *PostgresSchemaEditor) CreateIndex(ctx context.Context, tableName string
 	if idx.Type != "" {
 		usingClause = " USING " + idx.Type
 	}
-	query := fmt.Sprintf("%s %s ON %s%s (%s)", kw, s.ops.QuoteName(idx.Name), s.ops.QuoteName(tableName), usingClause, strings.Join(terms, ", "))
+	idxName := idx.Name
+	if maxLen := s.ops.MaxNameLength(); maxLen > 0 {
+		idxName = s.ops.TruncateName(idxName, maxLen)
+	}
+	query := fmt.Sprintf("%s %s ON %s%s (%s)", kw, s.ops.QuoteName(idxName), s.ops.QuoteName(tableName), usingClause, strings.Join(terms, ", "))
 	if len(idx.Include) > 0 {
 		query += fmt.Sprintf(" INCLUDE (%s)", s.joinQuotedNames(idx.Include))
 	}

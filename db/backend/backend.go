@@ -88,6 +88,9 @@ type Operations interface {
 	CastSQL(sqlExpr, dbType string) string
 	// RegexLookupSQL builds a regex comparison expression for lookupType ("regex" or "iregex").
 	RegexLookupSQL(lookupType, lhsExpr, rhsExpr string) (string, error)
+	// LookupCast returns a printf-style format template (e.g. "%s::text", "HOST(%s)", or "%s")
+	// applied to the LHS expression when performing string-oriented lookups.
+	LookupCast(lookupType, internalType string) string
 	// AdaptDateValue adapts a civil Date to a driver parameter value.
 	AdaptDateValue(v types.Date) (any, error)
 	// AdaptDatetimeValue adapts a time.Time to a driver parameter value.
@@ -146,6 +149,11 @@ func (BaseOperations) SupportsReturning() bool {
 // CastSQL returns a standard SQL CAST expression.
 func (BaseOperations) CastSQL(sqlExpr, dbType string) string {
 	return fmt.Sprintf("CAST(%s AS %s)", sqlExpr, dbType)
+}
+
+// LookupCast returns "%s" by default (no LHS cast required).
+func (BaseOperations) LookupCast(string, string) string {
+	return "%s"
 }
 
 // LimitOffsetSQL builds a standard SQL LIMIT/OFFSET clause.
