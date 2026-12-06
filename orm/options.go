@@ -293,7 +293,7 @@ func (m *ModelMeta) DBReturningFields() []Field {
 	var out []Field
 	seen := make(map[string]struct{})
 	for _, f := range m.LocalConcreteFields {
-		if f.HasDBDefault() {
+		if f.HasDBDefault() || f.IsGenerated() {
 			out = append(out, f)
 			seen[f.Attname()] = struct{}{}
 		}

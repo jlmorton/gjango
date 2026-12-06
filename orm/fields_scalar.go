@@ -724,9 +724,21 @@ func (f *FloatField) GetPrepValue(val any) (any, error) {
 	case int64:
 		return float64(v), nil
 	case string:
-		return strconv.ParseFloat(strings.TrimSpace(v), 64)
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Field '%s' expected a number but got %q.", f.FieldName, v), "invalid", nil)
+		}
+		return parsed, nil
+	case []byte:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(string(v)), 64)
+		if err != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Field '%s' expected a number but got %q.", f.FieldName, string(v)), "invalid", nil)
+		}
+		return parsed, nil
+	case Model:
+		return nil, dberr.NewFieldError(fmt.Sprintf("Tried to update field %s with a model instance, %v. Use a value compatible with FloatField.", FieldStr(f), v), nil)
 	default:
-		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to float64", val), "invalid", nil)
+		return nil, dberr.NewFieldError(fmt.Sprintf("Field '%s' expected a number but got %v.", f.FieldName, val), nil)
 	}
 }
 func (f *FloatField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
@@ -1592,7 +1604,12 @@ func (f *GeneratedField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Col
 	spec.GeneratedPersisted = f.DBPersist
 	return spec, nil
 }
-func (f *GeneratedField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *GeneratedField) GetCol(alias string) *Col {
+	if f.OutputField != nil {
+		return NewCol(alias, f, f.OutputField)
+	}
+	return NewCol(alias, f, f)
+}
 func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
 func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
 func (f *GeneratedField) Clone() Field                                      { cp := *f; return &cp }

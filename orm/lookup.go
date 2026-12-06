@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"math/big"
 	"reflect"
 	"strings"
 
@@ -472,6 +473,15 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 			}
 			if isIntegerInternalType(outField.InternalType()) {
 				switch f := val.(type) {
+				case *big.Int:
+					if minLim, maxLim := IntegerFieldRange(b, outField.InternalType()); minLim != nil || maxLim != nil {
+						if err := checkIntegerRangeLookup(l.Name, f, minLim, maxLim); err != nil {
+							return nil, err
+						}
+					}
+					if f.IsInt64() {
+						val = f.Int64()
+					}
 				case float64:
 					if l.Name == "lt" || l.Name == "gte" {
 						val = int64(math.Ceil(f))
@@ -485,6 +495,13 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 						val = int64(math.Floor(float64(f)))
 					}
 				}
+				if bi, err := toBigInt(val); err == nil {
+					if minLim, maxLim := IntegerFieldRange(b, outField.InternalType()); minLim != nil || maxLim != nil {
+						if err := checkIntegerRangeLookup(l.Name, bi, minLim, maxLim); err != nil {
+							return nil, err
+						}
+					}
+				}
 			}
 			return outField.GetDBPrepValue(val, b, false)
 		}
@@ -495,10 +512,51 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 	return val, nil
 }
 
+func checkIntegerRangeLookup(lookupName string, n *big.Int, minLim, maxLim *int64) error {
+	if n == nil {
+		return nil
+	}
+	switch lookupName {
+	case "exact":
+		if (minLim != nil && n.Cmp(big.NewInt(*minLim)) < 0) || (maxLim != nil && n.Cmp(big.NewInt(*maxLim)) > 0) {
+			return dberr.ErrEmptyResultSet
+		}
+	case "gt":
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) >= 0 {
+			return dberr.ErrEmptyResultSet
+		}
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) < 0 {
+			return dberr.ErrFullResultSet
+		}
+	case "gte":
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) > 0 {
+			return dberr.ErrEmptyResultSet
+		}
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) <= 0 {
+			return dberr.ErrFullResultSet
+		}
+	case "lt":
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) <= 0 {
+			return dberr.ErrEmptyResultSet
+		}
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) > 0 {
+			return dberr.ErrFullResultSet
+		}
+	case "lte":
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) < 0 {
+			return dberr.ErrEmptyResultSet
+		}
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) >= 0 {
+			return dberr.ErrFullResultSet
+		}
+	}
+	return nil
+}
+
 func isIntegerInternalType(t string) bool {
 	switch t {
 	case "IntegerField", "BigIntegerField", "SmallIntegerField",
-		"PositiveIntegerField", "PositiveSmallIntegerField",
+		"PositiveIntegerField", "PositiveBigIntegerField", "PositiveSmallIntegerField",
 		"AutoField", "BigAutoField", "SmallAutoField":
 		return true
 	}

@@ -4,10 +4,13 @@ import (
 	"database/sql/driver"
 	"reflect"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/types"
 )
+
+var fieldCreationCounter atomic.Int64
 
 // LookupSep is Django's lookup path separator ("__").
 const LookupSep = "__"
@@ -83,6 +86,10 @@ type BaseField struct {
 	DBTablespace  string
 	Choices       []Choice
 	ChoicesFunc   func() []Choice
+	HasChoices    bool
+	VerboseName   string
+	Validators    []Validator
+	CreationCounter int64
 	MaxLength     int
 	MaxDigits     int
 	DecimalPlaces int
@@ -97,10 +104,11 @@ type BaseField struct {
 
 func newBaseField(name string, opts ...FieldOption) BaseField {
 	bf := BaseField{
-		FieldName:    name,
-		FieldAttname: name,
-		DBColumn:     name,
-		Editable:     true,
+		FieldName:       name,
+		FieldAttname:    name,
+		DBColumn:        name,
+		Editable:        true,
+		CreationCounter: fieldCreationCounter.Add(1),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -163,7 +171,10 @@ func WithDBTablespace(ts string) FieldOption {
 }
 
 func WithChoicesFunc(fn func() []Choice) FieldOption {
-	return func(f *BaseField) { f.ChoicesFunc = fn }
+	return func(f *BaseField) {
+		f.HasChoices = fn != nil
+		f.ChoicesFunc = fn
+	}
 }
 
 func WithEditable(editable bool) FieldOption {
@@ -248,7 +259,22 @@ func WithAutoNowAdd() FieldOption {
 }
 
 func WithChoices(choices ...Choice) FieldOption {
-	return func(f *BaseField) { f.Choices = append(f.Choices, choices...) }
+	return func(f *BaseField) {
+		f.HasChoices = true
+		f.Choices = append(f.Choices, choices...)
+	}
+}
+
+func WithHasChoices(enabled bool) FieldOption {
+	return func(f *BaseField) { f.HasChoices = enabled }
+}
+
+func WithVerboseName(name string) FieldOption {
+	return func(f *BaseField) { f.VerboseName = name }
+}
+
+func WithValidators(validators ...Validator) FieldOption {
+	return func(f *BaseField) { f.Validators = append(f.Validators, validators...) }
 }
 
 // SetAttributesFromName assigns FieldName, FieldAttname, and DBColumn from name.
@@ -263,6 +289,12 @@ func (f *BaseField) SetAttributesFromName(name string) {
 func (f *BaseField) Name() string          { return f.FieldName }
 func (f *BaseField) Attname() string       { return f.FieldAttname }
 func (f *BaseField) Column() string        { return f.DBColumn }
+func (f *BaseField) GetVerboseName() string {
+	if f.VerboseName != "" {
+		return f.VerboseName
+	}
+	return strings.ReplaceAll(f.FieldName, "_", " ")
+}
 func (f *BaseField) ModelMeta() *ModelMeta { return f.Meta }
 func (f *BaseField) SetModelMeta(m *ModelMeta) {
 	f.Meta = m
