@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
@@ -3755,12 +3756,23 @@ type RawQuerySet[T Model] struct {
 	usingAlias      string
 	rawSQL          string
 	params          []any
+	translations    map[string]string
 	prefetchLookups []*PrefetchSpec
+	executed        bool
+	resultCache     []T
 }
 
 func (r *RawQuerySet[T]) clone() *RawQuerySet[T] {
 	cp := *r
+	cp.executed = false
+	cp.resultCache = nil
 	cp.params = append([]any(nil), r.params...)
+	if len(r.translations) > 0 {
+		cp.translations = make(map[string]string, len(r.translations))
+		for k, v := range r.translations {
+			cp.translations[k] = v
+		}
+	}
 	if len(r.prefetchLookups) > 0 {
 		cp.prefetchLookups = make([]*PrefetchSpec, len(r.prefetchLookups))
 		for i, p := range r.prefetchLookups {
@@ -3768,6 +3780,42 @@ func (r *RawQuerySet[T]) clone() *RawQuerySet[T] {
 		}
 	}
 	return &cp
+}
+
+// Translations returns a cloned RawQuerySet with result column-to-field translations.
+func (r *RawQuerySet[T]) Translations(tr map[string]string) *RawQuerySet[T] {
+	cp := r.clone()
+	if len(tr) == 0 {
+		cp.translations = nil
+		return cp
+	}
+	cp.translations = make(map[string]string, len(tr))
+	for k, v := range tr {
+		cp.translations[k] = v
+	}
+	return cp
+}
+
+// IsExecuted reports whether Fetch or Iterator has executed the underlying query.
+func (r *RawQuerySet[T]) IsExecuted() bool {
+	return r.executed
+}
+
+// String returns Django's RawQuerySet repr format.
+func (r *RawQuerySet[T]) String() string {
+	sqlStr := r.rawSQL
+	if len(r.params) == 1 {
+		if m, ok := r.params[0].(map[string]any); ok {
+			for k, v := range m {
+				sqlStr = strings.ReplaceAll(sqlStr, "%("+k+")s", fmt.Sprint(v))
+			}
+			return fmt.Sprintf("<RawQuerySet: %s>", sqlStr)
+		}
+	}
+	for _, p := range r.params {
+		sqlStr = strings.Replace(sqlStr, "%s", fmt.Sprint(p), 1)
+	}
+	return fmt.Sprintf("<RawQuerySet: %s>", sqlStr)
 }
 
 func (r *RawQuerySet[T]) Using(alias string) *RawQuerySet[T] {
@@ -3815,7 +3863,76 @@ func (r *RawQuerySet[T]) PrefetchRelated(lookups ...any) *RawQuerySet[T] {
 	return cp
 }
 
+// Fetch executes the raw query (or returns cached results if already executed) and maps rows to T.
 func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
+	if r.executed {
+		out := make([]T, len(r.resultCache))
+		copy(out, r.resultCache)
+		return out, nil
+	}
+	res, err := r.Iterator(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.resultCache = res
+	out := make([]T, len(res))
+	copy(out, res)
+	return out, nil
+}
+
+// Len executes Fetch and returns the number of returned instances.
+func (r *RawQuerySet[T]) Len(ctx context.Context) (int, error) {
+	res, err := r.Fetch(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return len(res), nil
+}
+
+// Bool executes Fetch and returns true if at least one instance is returned.
+func (r *RawQuerySet[T]) Bool(ctx context.Context) (bool, error) {
+	res, err := r.Fetch(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(res) > 0, nil
+}
+
+// GetItem executes Fetch and returns the element at index.
+func (r *RawQuerySet[T]) GetItem(ctx context.Context, index int) (T, error) {
+	var zero T
+	res, err := r.Fetch(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if index < 0 || index >= len(res) {
+		return zero, dberr.NewFieldError(fmt.Sprintf("RawQuerySet index %d out of range [0:%d]", index, len(res)), nil)
+	}
+	return res[index], nil
+}
+
+// Slice executes Fetch and returns elements in [start:stop].
+func (r *RawQuerySet[T]) Slice(ctx context.Context, start, stop int) ([]T, error) {
+	res, err := r.Fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if start < 0 {
+		start = 0
+	}
+	if stop > len(res) {
+		stop = len(res)
+	}
+	if start >= stop {
+		return []T{}, nil
+	}
+	out := make([]T, stop-start)
+	copy(out, res[start:stop])
+	return out, nil
+}
+
+// Iterator executes the raw query fresh without reading or populating the result cache.
+func (r *RawQuerySet[T]) Iterator(ctx context.Context) ([]T, error) {
 	db := r.db
 	if db == nil && r.conns != nil && r.usingAlias != "" {
 		var err error
@@ -3827,11 +3944,20 @@ func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
-	rows, err := db.QueryContext(ctx, r.rawSQL, r.params...)
+	b := db.Backend()
+	sqlStr := r.rawSQL
+	params := r.params
+	if len(r.params) == 1 {
+		if m, ok := r.params[0].(map[string]any); ok {
+			sqlStr, params = expandNamedRawParams(sqlStr, m, b)
+		}
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, params...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	r.executed = true
 
 	cols, err := rows.Columns()
 	if err != nil {
@@ -3839,13 +3965,33 @@ func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 	}
 	colToField := make(map[string]Field)
 	if r.meta != nil {
+		byName := make(map[string]Field)
 		for _, f := range r.meta.ConcreteFields {
 			colToField[f.Column()] = f
+			byName[f.Column()] = f
+			byName[f.Attname()] = f
+			byName[f.Name()] = f
+		}
+		for origCol, targetName := range r.translations {
+			if f, ok := byName[targetName]; ok {
+				colToField[origCol] = f
+			}
+		}
+		if r.meta.PK != nil {
+			hasPK := false
+			for _, col := range cols {
+				if f, ok := colToField[col]; ok && f.Attname() == r.meta.PK.Attname() {
+					hasPK = true
+					break
+				}
+			}
+			if !hasPK {
+				return nil, dberr.NewFieldDoesNotExistError(r.meta.ObjectName, r.meta.PK.Name(), "Raw query must include the primary key", nil)
+			}
 		}
 	}
 
 	var models []Model
-	b := db.Backend()
 	for rows.Next() {
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -3903,6 +4049,34 @@ func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 		out[i] = typed
 	}
 	return out, nil
+}
+
+func expandNamedRawParams(rawSQL string, m map[string]any, b backend.Backend) (string, []any) {
+	var sb strings.Builder
+	var args []any
+	idx := 0
+	for i := 0; i < len(rawSQL); {
+		if i+1 < len(rawSQL) && rawSQL[i] == '%' && rawSQL[i+1] == '(' {
+			end := strings.Index(rawSQL[i+2:], ")s")
+			if end >= 0 {
+				key := rawSQL[i+2 : i+2+end]
+				if val, ok := m[key]; ok {
+					idx++
+					ph := "?"
+					if b != nil {
+						ph = b.Operations().Placeholder(idx)
+					}
+					sb.WriteString(ph)
+					args = append(args, val)
+					i += 2 + end + 2
+					continue
+				}
+			}
+		}
+		sb.WriteByte(rawSQL[i])
+		i++
+	}
+	return sb.String(), args
 }
 
 // --- Internal Helpers ---

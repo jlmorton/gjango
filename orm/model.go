@@ -1284,6 +1284,54 @@ func RefreshFromDB(ctx context.Context, db *conn.DB, model Model, opts ...Refres
 	if meta == nil {
 		return dberr.NewFieldError("model has nil ModelMeta", nil)
 	}
+	if meta.CustomRefreshFromDB != nil {
+		return meta.CustomRefreshFromDB(ctx, db, model, opts...)
+	}
+	return RefreshFromDBBase(ctx, db, model, opts...)
+}
+
+// ExtractRefreshFields returns the field names configured by opts and whether any were explicitly provided.
+func ExtractRefreshFields(opts ...RefreshOption) ([]string, bool) {
+	var cfg refreshConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return append([]string(nil), cfg.fields...), cfg.hasFields
+}
+
+// GetDeferredField loads fieldName from db via RefreshFromDB if it is currently deferred on model,
+// then returns its value.
+func GetDeferredField(ctx context.Context, db *conn.DB, model Model, fieldName string) (any, error) {
+	if model == nil {
+		return nil, dberr.NewFieldError("cannot load field on nil model", nil)
+	}
+	meta := model.ModelMeta()
+	if meta == nil {
+		return nil, dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
+	f, err := meta.GetField(fieldName)
+	if err != nil {
+		return nil, err
+	}
+	if model.State().IsDeferred(f.Attname()) {
+		if err := RefreshFromDB(ctx, db, model, WithRefreshFields(f.Attname())); err != nil {
+			return nil, err
+		}
+	}
+	return model.GetFieldValue(f.Attname())
+}
+
+// RefreshFromDBBase executes Django's default refresh_from_db logic (bypassing CustomRefreshFromDB).
+func RefreshFromDBBase(ctx context.Context, db *conn.DB, model Model, opts ...RefreshOption) error {
+	if model == nil {
+		return dberr.NewFieldError("cannot refresh nil model", nil)
+	}
+	meta := model.ModelMeta()
+	if meta == nil {
+		return dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
 	if !isModelPKSet(model, meta) {
 		return dberr.NewDoesNotExistError(meta.ObjectName, "cannot refresh unsaved model without primary key", nil)
 	}
