@@ -1981,6 +1981,42 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 
 	var withPK, withoutPK []Model
 	for _, obj := range objs {
+		for _, f := range concrete.ConcreteFields {
+			var fk *ForeignKey
+			switch rf := f.(type) {
+			case *ForeignKey:
+				fk = rf
+			case *OneToOneField:
+				fk = &rf.ForeignKey
+			}
+			if fk == nil {
+				continue
+			}
+			if cached, ok := obj.State().GetCachedField(fk.Name()); ok && cached != nil {
+				if relModel, ok := cached.(Model); ok && relModel != nil {
+					relMeta := relModel.ModelMeta()
+					if relMeta == nil || !isModelPKSet(relModel, relMeta) {
+						return nil, dberr.NewFieldError(
+							fmt.Sprintf("bulk_create() prohibited to prevent data loss due to unsaved related object '%s'.", fk.Name()),
+							nil,
+						)
+					}
+					targetField := fk.resolveTargetField()
+					if targetField == nil {
+						targetField = relMeta.PK
+					}
+					if targetField != nil {
+						relVal, err := relModel.GetFieldValue(targetField.Attname())
+						if err != nil {
+							return nil, err
+						}
+						if err := obj.SetFieldValue(fk.Attname(), relVal); err != nil {
+							return nil, err
+						}
+					}
+				}
+			}
+		}
 		if !isModelPKSet(obj, qs.meta) && qs.meta.PK != nil {
 			if genPK := qs.meta.PK.GetPKValueOnSave(obj); genPK != nil {
 				if err := obj.SetFieldValue(qs.meta.PK.Attname(), genPK); err != nil {
