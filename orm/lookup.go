@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/dberr"
@@ -86,13 +87,17 @@ func transformRegistryLookup(name string) (TransformConstructor, bool) {
 
 type BuiltinLookup struct {
 	BaseExpression
-	Name             string
-	Lhs              Expression
-	Rhs              any
-	RhsIsExpr        bool
-	BilateralApplied bool
-	TypeTag          string
+	Name                string
+	Lhs                 Expression
+	Rhs                 any
+	RhsIsExpr           bool
+	BilateralApplied    bool
+	CanUseNoneAsRHSFlag bool
+	TypeTag             string
+	CustomSQL           func(l *BuiltinLookup, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
 }
+
+func (l *BuiltinLookup) CanUseNoneAsRHS() bool { return l.CanUseNoneAsRHSFlag }
 
 func newBuiltinLookup(name string, lhs Expression, rhs any) *BuiltinLookup {
 	_, isExpr := rhs.(Expression)
@@ -410,13 +415,18 @@ func (l *BuiltinLookup) Clone() Expression {
 	return &cp
 }
 
-func (l *BuiltinLookup) processLHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-	lhsSQL, params, err := compiler.Compile(l.Lhs)
+// ProcessLHS compiles the lookup's LHS (or overrideLHS if provided) and applies backend LookupCast.
+func (l *BuiltinLookup) ProcessLHS(compiler *SQLCompiler, b backend.Backend, overrideLHS ...Expression) (string, []any, error) {
+	targetLHS := l.Lhs
+	if len(overrideLHS) > 0 && overrideLHS[0] != nil {
+		targetLHS = overrideLHS[0]
+	}
+	lhsSQL, params, err := compiler.Compile(targetLHS)
 	if err != nil {
 		return "", nil, err
 	}
-	if b != nil && l.Lhs != nil {
-		if outField, ferr := l.Lhs.GetOutputField(); ferr == nil && outField != nil {
+	if b != nil && targetLHS != nil {
+		if outField, ferr := targetLHS.GetOutputField(); ferr == nil && outField != nil {
 			internalType := outField.InternalType()
 			if fk, ok := asFK(outField); ok {
 				if tf := fk.resolveTargetField(); tf != nil {
@@ -428,10 +438,14 @@ func (l *BuiltinLookup) processLHS(compiler *SQLCompiler, b backend.Backend) (st
 			}
 		}
 	}
-	if l.Lhs != nil && l.Lhs.Conditional() && isBinaryComparisonLookup(l.Name) {
+	if targetLHS != nil && targetLHS.Conditional() && isBinaryComparisonLookup(l.Name) {
 		lhsSQL = "(" + lhsSQL + ")"
 	}
 	return lhsSQL, params, nil
+}
+
+func (l *BuiltinLookup) processLHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	return l.ProcessLHS(compiler, b)
 }
 
 func isBinaryComparisonLookup(name string) bool {
@@ -493,7 +507,68 @@ func isIntegerInternalType(t string) bool {
 	return false
 }
 
+func bilateralTransformsFor(lhs Expression) []TransformConstructor {
+	if lhs == nil {
+		return nil
+	}
+	if bt, ok := lhs.(interface{ GetBilateralTransforms() []TransformConstructor }); ok {
+		return bt.GetBilateralTransforms()
+	}
+	return nil
+}
+
+func applyBilateralTransformsToValue(transforms []TransformConstructor, lhs Expression, val any) Expression {
+	var cur Expression
+	if expr, ok := val.(Expression); ok {
+		cur = expr
+	} else {
+		var outF Field
+		if inferOutputField(val) == nil && lhs != nil {
+			outF, _ = lhs.GetOutputField()
+		}
+		if outF != nil {
+			cur = NewValue(val, outF)
+		} else {
+			cur = NewValue(val)
+		}
+	}
+	for _, tr := range transforms {
+		cur = tr(cur)
+	}
+	return cur
+}
+
+// ProcessRHS compiles or prepares the lookup's RHS value/expression (applying bilateral transforms if any).
+func (l *BuiltinLookup) ProcessRHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	return l.processRHS(compiler, b)
+}
+
 func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	bilateral := bilateralTransformsFor(l.Lhs)
+	if len(bilateral) > 0 {
+		if q, ok := l.Rhs.(*Query); ok {
+			_ = q
+			return "", nil, dberr.NewNotSupportedError("Bilateral transformations on nested querysets are not implemented.", nil)
+		}
+		if _, ok := l.Rhs.(AnyQuerySet); ok {
+			return "", nil, dberr.NewNotSupportedError("Bilateral transformations on nested querysets are not implemented.", nil)
+		}
+		if _, ok := l.Rhs.(*ValuesQuerySet); ok {
+			return "", nil, dberr.NewNotSupportedError("Bilateral transformations on nested querysets are not implemented.", nil)
+		}
+		if _, ok := l.Rhs.(*Subquery); ok {
+			return "", nil, dberr.NewNotSupportedError("Bilateral transformations on nested querysets are not implemented.", nil)
+		}
+		transformed := applyBilateralTransformsToValue(bilateral, l.Lhs, l.Rhs)
+		rhsSQL, params, err := compiler.Compile(transformed)
+		if err != nil {
+			return "", nil, err
+		}
+		if transformed.Conditional() && isBinaryComparisonLookup(l.Name) {
+			rhsSQL = "(" + rhsSQL + ")"
+		}
+		return rhsSQL, params, nil
+	}
 	if expr, ok := l.Rhs.(Expression); ok {
 		rhsSQL, params, err := compiler.Compile(expr)
 		if err != nil {
@@ -510,12 +585,6 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 	}
 	val := l.Rhs
 	switch l.Name {
-	case "exact", "gt", "gte", "lt", "lte":
-		prep, err := l.prepRHSValue(b, val)
-		if err != nil {
-			return "", nil, err
-		}
-		val = prep
 	case "iexact":
 		s := fmt.Sprint(val)
 		if b.Features().HasCaseInsensitiveLike() {
@@ -529,6 +598,12 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		val = b.Operations().FormatForLike(fmt.Sprint(val)) + "%"
 	case "endswith", "iendswith":
 		val = "%" + b.Operations().FormatForLike(fmt.Sprint(val))
+	default:
+		prep, err := l.prepRHSValue(b, val)
+		if err != nil {
+			return "", nil, err
+		}
+		val = prep
 	}
 	if val == nil {
 		return "NULL", nil, nil
@@ -548,6 +623,9 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 }
 
 func (l *BuiltinLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if l.CustomSQL != nil {
+		return l.CustomSQL(l, compiler, b)
+	}
 	if (l.Name == "exact" || l.Name == "iexact") && l.Rhs == nil {
 		lhsSQL, params, err := l.processLHS(compiler, b)
 		if err != nil {
@@ -561,15 +639,14 @@ func (l *BuiltinLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string,
 		return "", nil, err
 	}
 
-	if l.RhsIsExpr {
-		if _, ok := l.Rhs.(Expression); ok {
-			rhsSQL, rhsParams, err := l.processRHS(compiler, b)
-			if err != nil {
-				return "", nil, err
-			}
-			params = append(params, rhsParams...)
-			return l.formatOpSQL(b, lhsSQL, rhsSQL, true), params, nil
+	bilateral := bilateralTransformsFor(l.Lhs)
+	if (l.RhsIsExpr && isExpression(l.Rhs)) || len(bilateral) > 0 {
+		rhsSQL, rhsParams, err := l.processRHS(compiler, b)
+		if err != nil {
+			return "", nil, err
 		}
+		params = append(params, rhsParams...)
+		return l.formatOpSQL(b, lhsSQL, rhsSQL, true), params, nil
 	}
 
 	rhsSQL, rhsParams, err := l.processRHS(compiler, b)
@@ -739,6 +816,7 @@ func (l *InLookup) Not() *WhereNode {
 }
 
 func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	bilateral := bilateralTransformsFor(l.Lhs)
 	rhs := l.Rhs
 	switch v := rhs.(type) {
 	case AnyQuerySet:
@@ -749,6 +827,9 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		}
 	}
 	if q, ok := rhs.(*Query); ok {
+		if len(bilateral) > 0 {
+			return "", nil, dberr.NewNotSupportedError("Bilateral transformations on nested querysets are not implemented.", nil)
+		}
 		lhsSQL, params, err := l.processLHS(compiler, b)
 		if err != nil {
 			return "", nil, err
@@ -778,6 +859,9 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		return fmt.Sprintf("%s IN %s", lhsSQL, subSQL), params, nil
 	}
 	if sq, ok := rhs.(*Subquery); ok {
+		if len(bilateral) > 0 {
+			return "", nil, dberr.NewNotSupportedError("Bilateral transformations on nested querysets are not implemented.", nil)
+		}
 		lhsSQL, params, err := l.processLHS(compiler, b)
 		if err != nil {
 			return "", nil, err
@@ -798,11 +882,26 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		return "", nil, dberr.ErrEmptyResultSet
 	}
 
+	lhsSQL, params, err := l.processLHS(compiler, b)
+	if err != nil {
+		return "", nil, err
+	}
+
 	var exprPlaceholders []string
 	var exprParams []any
 	var scalarItems []any
 	for _, item := range items {
 		if item == nil {
+			continue
+		}
+		if len(bilateral) > 0 {
+			trExpr := applyBilateralTransformsToValue(bilateral, l.Lhs, item)
+			esql, ep, err := compiler.Compile(trExpr)
+			if err != nil {
+				return "", nil, err
+			}
+			exprPlaceholders = append(exprPlaceholders, esql)
+			exprParams = append(exprParams, ep...)
 			continue
 		}
 		if expr, ok := item.(Expression); ok {
@@ -827,10 +926,6 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		return "", nil, dberr.ErrEmptyResultSet
 	}
 
-	lhsSQL, params, err := l.processLHS(compiler, b)
-	if err != nil {
-		return "", nil, err
-	}
 	placeholders := make([]string, 0, len(exprPlaceholders)+len(scalarItems))
 	placeholders = append(placeholders, exprPlaceholders...)
 	params = append(params, exprParams...)
@@ -896,9 +991,18 @@ func (l *RangeLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, [
 	if err != nil {
 		return "", nil, err
 	}
+	bilateral := bilateralTransformsFor(l.Lhs)
 	var boundSQLs [2]string
 	for i, bound := range bounds {
-		if expr, ok := bound.(Expression); ok {
+		if len(bilateral) > 0 {
+			trExpr := applyBilateralTransformsToValue(bilateral, l.Lhs, bound)
+			s, p, err := compiler.Compile(trExpr)
+			if err != nil {
+				return "", nil, err
+			}
+			boundSQLs[i] = s
+			params = append(params, p...)
+		} else if expr, ok := bound.(Expression); ok {
 			s, p, err := compiler.Compile(expr)
 			if err != nil {
 				return "", nil, err
@@ -1036,15 +1140,164 @@ func (l *RegexLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, [
 
 // --- Date/Time Transforms ---
 
+var (
+	transformClassRegMu      sync.RWMutex
+	transformClassLookups    = map[string]map[string]LookupConstructor{}
+	transformClassTransforms = map[string]map[string]TransformConstructor{}
+)
+
+// RegisterTransformClassLookup registers a lookup constructor for a Transform ClassName.
+func RegisterTransformClassLookup(className, lookupName string, ctor LookupConstructor) {
+	transformClassRegMu.Lock()
+	defer transformClassRegMu.Unlock()
+	if transformClassLookups[className] == nil {
+		transformClassLookups[className] = make(map[string]LookupConstructor)
+	}
+	transformClassLookups[className][lookupName] = ctor
+}
+
+// UnregisterTransformClassLookup removes a lookup constructor from a Transform ClassName.
+func UnregisterTransformClassLookup(className, lookupName string) {
+	transformClassRegMu.Lock()
+	defer transformClassRegMu.Unlock()
+	if m := transformClassLookups[className]; m != nil {
+		delete(m, lookupName)
+	}
+}
+
+// RegisterTransformClassTransform registers a transform constructor for a Transform ClassName.
+func RegisterTransformClassTransform(className, lookupName string, ctor TransformConstructor) {
+	transformClassRegMu.Lock()
+	defer transformClassRegMu.Unlock()
+	if transformClassTransforms[className] == nil {
+		transformClassTransforms[className] = make(map[string]TransformConstructor)
+	}
+	transformClassTransforms[className][lookupName] = ctor
+}
+
+// UnregisterTransformClassTransform removes a transform constructor from a Transform ClassName.
+func UnregisterTransformClassTransform(className, lookupName string) {
+	transformClassRegMu.Lock()
+	defer transformClassRegMu.Unlock()
+	if m := transformClassTransforms[className]; m != nil {
+		delete(m, lookupName)
+	}
+}
+
+// GetTransformClassLookups returns the lookup map registered directly on a Transform ClassName.
+func GetTransformClassLookups(className string) map[string]LookupConstructor {
+	transformClassRegMu.RLock()
+	defer transformClassRegMu.RUnlock()
+	src := transformClassLookups[className]
+	out := make(map[string]LookupConstructor, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
 // Transform wraps an LHS expression for lookup/extract transforms (e.g. year, month, date, time).
 type Transform struct {
 	BaseExpression
 	LookupName         string
+	ClassName          string
 	Lhs                Expression
 	TZName             string
 	Template           string
 	IsJSONKeyTransform bool
+	Bilateral          bool
+	CustomLookups      map[string]LookupConstructor
+	CustomTransforms   map[string]TransformConstructor
+	GetLookupHook      func(t *Transform, name string) (LookupConstructor, bool)
+	GetTransformHook   func(t *Transform, name string) (TransformConstructor, bool)
 	CustomSQL          func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+}
+
+// DefaultGetLookup looks up name on the Transform instance, its ClassName registry, and then OutputField.
+func (t *Transform) DefaultGetLookup(name string) (LookupConstructor, bool) {
+	if t.CustomLookups != nil {
+		if c, ok := t.CustomLookups[name]; ok {
+			return c, true
+		}
+	}
+	if t.ClassName != "" {
+		transformClassRegMu.RLock()
+		m := transformClassLookups[t.ClassName]
+		var c LookupConstructor
+		var ok bool
+		if m != nil {
+			c, ok = m[name]
+		}
+		transformClassRegMu.RUnlock()
+		if ok {
+			return c, true
+		}
+	}
+	if outF, err := t.GetOutputField(); err == nil && outF != nil {
+		return outF.GetLookup(name)
+	}
+	return lookupRegistryLookup(name)
+}
+
+// DefaultGetTransform looks up transform name on the Transform instance, its ClassName registry, and then OutputField.
+func (t *Transform) DefaultGetTransform(name string) (TransformConstructor, bool) {
+	if t.CustomTransforms != nil {
+		if c, ok := t.CustomTransforms[name]; ok {
+			return c, true
+		}
+	}
+	if t.ClassName != "" {
+		transformClassRegMu.RLock()
+		m := transformClassTransforms[t.ClassName]
+		var c TransformConstructor
+		var ok bool
+		if m != nil {
+			c, ok = m[name]
+		}
+		transformClassRegMu.RUnlock()
+		if ok {
+			return c, true
+		}
+	}
+	if outF, err := t.GetOutputField(); err == nil && outF != nil {
+		return outF.GetTransform(name)
+	}
+	return transformRegistryLookup(name)
+}
+
+// GetLookup resolves a lookup constructor on this Transform (invoking GetLookupHook if set).
+func (t *Transform) GetLookup(name string) (LookupConstructor, bool) {
+	if t.GetLookupHook != nil {
+		return t.GetLookupHook(t, name)
+	}
+	return t.DefaultGetLookup(name)
+}
+
+// GetTransform resolves a transform constructor on this Transform (invoking GetTransformHook if set).
+func (t *Transform) GetTransform(name string) (TransformConstructor, bool) {
+	if t.GetTransformHook != nil {
+		return t.GetTransformHook(t, name)
+	}
+	return t.DefaultGetTransform(name)
+}
+
+// GetBilateralTransforms returns the ordered chain of bilateral transforms ending at t.
+func (t *Transform) GetBilateralTransforms() []TransformConstructor {
+	var list []TransformConstructor
+	if t.Lhs != nil {
+		if bt, ok := t.Lhs.(interface{ GetBilateralTransforms() []TransformConstructor }); ok {
+			list = bt.GetBilateralTransforms()
+		}
+	}
+	if t.Bilateral {
+		tmpl := t
+		list = append(list, func(lhs Expression) *Transform {
+			cp := *tmpl
+			cp.Lhs = lhs
+			return &cp
+		})
+	}
+	return list
 }
 
 // NewJSONKeyTransform constructs a JSON key/index extraction transform on lhs.

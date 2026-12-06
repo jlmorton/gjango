@@ -3,6 +3,7 @@ package orm
 import (
 	"database/sql/driver"
 	"reflect"
+	"sync"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/types"
@@ -339,22 +340,192 @@ func (f *BaseField) UnregisterTransform(name string) {
 	delete(f.CustomTransforms, name)
 }
 
-func (f *BaseField) defaultLookup(name string) (LookupConstructor, bool) {
+var (
+	fieldClassRegMu      sync.RWMutex
+	fieldClassLookups    = map[string]map[string]LookupConstructor{}
+	fieldClassTransforms = map[string]map[string]TransformConstructor{}
+)
+
+// RegisterFieldClassLookup registers a lookup constructor for a field class (e.g. "DateField", "IntegerField", "ForeignObject", "Field").
+func RegisterFieldClassLookup(fieldClass, name string, ctor LookupConstructor) {
+	fieldClassRegMu.Lock()
+	defer fieldClassRegMu.Unlock()
+	if fieldClassLookups[fieldClass] == nil {
+		fieldClassLookups[fieldClass] = make(map[string]LookupConstructor)
+	}
+	fieldClassLookups[fieldClass][name] = ctor
+}
+
+// UnregisterFieldClassLookup removes a lookup constructor from a field class.
+func UnregisterFieldClassLookup(fieldClass, name string) {
+	fieldClassRegMu.Lock()
+	defer fieldClassRegMu.Unlock()
+	if m := fieldClassLookups[fieldClass]; m != nil {
+		delete(m, name)
+	}
+}
+
+// RegisterFieldClassTransform registers a transform constructor for a field class.
+func RegisterFieldClassTransform(fieldClass, name string, ctor TransformConstructor) {
+	fieldClassRegMu.Lock()
+	defer fieldClassRegMu.Unlock()
+	if fieldClassTransforms[fieldClass] == nil {
+		fieldClassTransforms[fieldClass] = make(map[string]TransformConstructor)
+	}
+	fieldClassTransforms[fieldClass][name] = ctor
+}
+
+// UnregisterFieldClassTransform removes a transform constructor from a field class.
+func UnregisterFieldClassTransform(fieldClass, name string) {
+	fieldClassRegMu.Lock()
+	defer fieldClassRegMu.Unlock()
+	if m := fieldClassTransforms[fieldClass]; m != nil {
+		delete(m, name)
+	}
+}
+
+func isRelationInternalType(internalType string) bool {
+	switch internalType {
+	case "ForeignObject", "ForeignKey", "OneToOneField", "ManyToManyField":
+		return true
+	}
+	return false
+}
+
+func isRelationBuiltinLookupName(name string) bool {
+	switch name {
+	case "exact", "in", "isnull", "gt", "gte", "lt", "lte":
+		return true
+	}
+	return false
+}
+
+func fieldClassParents(internalType string) []string {
+	switch internalType {
+	case "":
+		return []string{"Field"}
+	case "Field":
+		return []string{"Field"}
+	case "ForeignObject":
+		return []string{"ForeignObject"}
+	case "ForeignKey":
+		return []string{"ForeignKey", "ForeignObject"}
+	case "OneToOneField":
+		return []string{"OneToOneField", "ForeignKey", "ForeignObject"}
+	case "ManyToManyField":
+		return []string{"ManyToManyField", "ForeignObject"}
+	case "PositiveIntegerField", "PositiveSmallIntegerField", "PositiveBigIntegerField",
+		"SmallIntegerField", "BigIntegerField", "AutoField", "BigAutoField", "SmallAutoField":
+		return []string{internalType, "IntegerField", "Field"}
+	case "DateTimeField":
+		return []string{"DateTimeField", "DateField", "Field"}
+	case "SlugField", "EmailField", "URLField", "FilePathField":
+		return []string{internalType, "CharField", "Field"}
+	default:
+		return []string{internalType, "Field"}
+	}
+}
+
+func fieldClassLookupLookup(internalType, name string) (LookupConstructor, bool) {
+	fieldClassRegMu.RLock()
+	defer fieldClassRegMu.RUnlock()
+	for _, cls := range fieldClassParents(internalType) {
+		if m := fieldClassLookups[cls]; m != nil {
+			if c, ok := m[name]; ok {
+				return c, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func fieldClassTransformLookup(internalType, name string) (TransformConstructor, bool) {
+	fieldClassRegMu.RLock()
+	defer fieldClassRegMu.RUnlock()
+	for _, cls := range fieldClassParents(internalType) {
+		if m := fieldClassTransforms[cls]; m != nil {
+			if c, ok := m[name]; ok {
+				return c, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (f *BaseField) defaultLookupFor(internalType, name string) (LookupConstructor, bool) {
 	if f.CustomLookups != nil {
 		if c, ok := f.CustomLookups[name]; ok {
 			return c, true
 		}
 	}
+	if c, ok := fieldClassLookupLookup(internalType, name); ok {
+		return c, true
+	}
+	if isRelationInternalType(internalType) {
+		if !isRelationBuiltinLookupName(name) {
+			return nil, false
+		}
+	}
 	return lookupRegistryLookup(name)
 }
 
-func (f *BaseField) defaultTransform(name string) (TransformConstructor, bool) {
+func (f *BaseField) defaultTransformFor(internalType, name string) (TransformConstructor, bool) {
 	if f.CustomTransforms != nil {
 		if c, ok := f.CustomTransforms[name]; ok {
 			return c, true
 		}
 	}
+	if c, ok := fieldClassTransformLookup(internalType, name); ok {
+		return c, true
+	}
+	if isRelationInternalType(internalType) {
+		return nil, false
+	}
 	return transformRegistryLookup(name)
+}
+
+func (f *BaseField) defaultLookup(name string) (LookupConstructor, bool) {
+	return f.defaultLookupFor("Field", name)
+}
+
+func (f *BaseField) defaultTransform(name string) (TransformConstructor, bool) {
+	return f.defaultTransformFor("Field", name)
+}
+
+// FieldGetLookups returns all registered lookups for a Field (builtin + class + instance).
+func FieldGetLookups(f Field) map[string]LookupConstructor {
+	out := make(map[string]LookupConstructor)
+	if f == nil {
+		return out
+	}
+	internalType := f.InternalType()
+	if isRelationInternalType(internalType) {
+		for _, k := range []string{"exact", "in", "isnull", "gt", "gte", "lt", "lte"} {
+			if c, ok := lookupRegistryLookup(k); ok {
+				out[k] = c
+			}
+		}
+	} else {
+		for k, c := range builtinLookups {
+			out[k] = c
+		}
+	}
+	parents := fieldClassParents(internalType)
+	fieldClassRegMu.RLock()
+	for i := len(parents) - 1; i >= 0; i-- {
+		if m := fieldClassLookups[parents[i]]; m != nil {
+			for k, c := range m {
+				out[k] = c
+			}
+		}
+	}
+	fieldClassRegMu.RUnlock()
+	if bf := extractBaseField(f); bf != nil {
+		for k, c := range bf.CustomLookups {
+			out[k] = c
+		}
+	}
+	return out
 }
 
 // UnwrapValue extracts the underlying Go value from types.Null[T], pointers, or driver.Valuer.
