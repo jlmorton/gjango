@@ -292,6 +292,9 @@ func prefetchForwardFK(
 			inst.State().SetCachedField(cacheName, match)
 		} else {
 			inst.State().SetCachedField(fk.Name(), match)
+			if match != nil && fk.RemoteRel != nil && fk.RemoteRel.IsOneToOne() && !fk.RemoteRel.IsHidden() {
+				match.State().SetCachedField(fk.RemoteRel.AccessorName(), inst)
+			}
 		}
 	}
 

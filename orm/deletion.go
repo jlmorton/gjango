@@ -1351,11 +1351,60 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 		if err != nil {
 			return nil, err
 		}
-		if childKI.RemoteName != "" {
+		if childKI.Reverse {
+			acc := childKI.RemoteName
+			if acc == "" && childKI.ReverseRel != nil {
+				acc = childKI.ReverseRel.AccessorName()
+			}
+			if acc != "" {
+				if childObj == nil {
+					state.SetCachedField(acc, nil)
+				} else {
+					state.SetCachedField(acc, childObj)
+				}
+			}
+			if childObj != nil {
+				if fk, ok := asFK(childKI.Field); ok {
+					childObj.State().SetCachedField(fk.Name(), inst)
+					if fkVal, gErr := childObj.GetFieldValue(fk.Attname()); gErr == nil {
+						childObj.State().SetCachedFKVal(fk.Name(), fkVal)
+					}
+					if fk.ParentLink {
+						childState := childObj.State()
+						for _, pf := range meta.ConcreteFields {
+							if state.IsDeferred(pf.Attname()) || !childState.IsDeferred(pf.Attname()) {
+								continue
+							}
+							if pv, pErr := inst.GetFieldValue(pf.Attname()); pErr == nil {
+								if sErr := childObj.SetFieldValue(pf.Attname(), pv); sErr == nil {
+									childState.ClearDeferred(pf.Attname(), pf.Name())
+								}
+							}
+						}
+						for _, pf := range meta.ConcreteFields {
+							if !pf.IsRelation() {
+								continue
+							}
+							if _, already := childState.GetCachedField(pf.Name()); already {
+								continue
+							}
+							if cv, ok := state.GetCachedField(pf.Name()); ok {
+								childState.SetCachedField(pf.Name(), cv)
+							}
+						}
+					}
+				}
+			}
+		} else if childKI.RemoteName != "" {
 			if childObj == nil {
 				state.SetCachedField(childKI.RemoteName, nil)
 			} else {
 				state.SetCachedField(childKI.RemoteName, childObj)
+				if childKI.JoinLen <= 2 {
+					if o2o, ok := childKI.Field.(*OneToOneField); ok && o2o.RemoteRel != nil && !o2o.RemoteRel.IsHidden() {
+						childObj.State().SetCachedField(o2o.RemoteRel.AccessorName(), inst)
+					}
+				}
 			}
 		} else if childKI.Field != nil {
 			if childObj == nil {

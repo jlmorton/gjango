@@ -538,6 +538,10 @@ func (qs *QuerySet[T]) SelectRelated(fields ...string) *QuerySet[T] {
 		cp.err = err
 		return cp
 	}
+	if cp.query != nil && cp.query.ValuesMode {
+		cp.err = dberr.NewFieldError("Cannot call select_related() after .values() or .values_list()", nil)
+		return cp
+	}
 	if len(fields) == 1 && fields[0] == "" {
 		cp.query.ClearSelectRelated()
 		return cp
@@ -905,6 +909,23 @@ func (qs *QuerySet[T]) combineBoolean(connType types.Connector, other *QuerySet[
 	cp := left.clone()
 	if err := cp.query.Combine(right.query, connType); err != nil {
 		cp.err = err
+	}
+	if len(right.knownRelatedObjects) > 0 {
+		if cp.knownRelatedObjects == nil {
+			cp.knownRelatedObjects = make(map[Field]map[any]Model, len(right.knownRelatedObjects))
+		}
+		for relField, objMap := range right.knownRelatedObjects {
+			dst, ok := cp.knownRelatedObjects[relField]
+			if !ok {
+				dst = make(map[any]Model, len(objMap))
+				cp.knownRelatedObjects[relField] = dst
+			}
+			for k, v := range objMap {
+				if _, exists := dst[k]; !exists {
+					dst[k] = v
+				}
+			}
+		}
 	}
 	return cp
 }
@@ -2871,6 +2892,13 @@ func (v *ValuesQuerySet) Reverse() *ValuesQuerySet {
 func (v *ValuesQuerySet) Distinct(fields ...string) *ValuesQuerySet {
 	cp := v.clone()
 	cp.base = cp.base.Distinct(fields...)
+	return cp
+}
+func (v *ValuesQuerySet) SelectRelated(_ ...string) *ValuesQuerySet {
+	cp := v.clone()
+	if cp.base.err == nil {
+		cp.base.err = dberr.NewFieldError("Cannot call select_related() after .values() or .values_list()", nil)
+	}
 	return cp
 }
 func (v *ValuesQuerySet) Slice(start, stop int64) *ValuesQuerySet {

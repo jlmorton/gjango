@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
@@ -34,6 +35,9 @@ type KlassInfo struct {
 	Model          *ModelMeta
 	Field          Field
 	RemoteName     string
+	Reverse        bool
+	ReverseRel     ReverseRelation
+	JoinLen        int
 	SelectFields   []int
 	RelatedKlasses []*KlassInfo
 }
@@ -173,7 +177,9 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 			if withColAliases {
 				relSeen = seenColNames
 			}
-			c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, "", &items, klassInfo, relSeen)
+			if err := c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, "", &items, klassInfo, relSeen); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 	} else {
 		for i, expr := range q.Select {
@@ -315,59 +321,46 @@ func (c *SQLCompiler) appendSelectRelated(
 	items *[]SelectItem,
 	parentKlass *KlassInfo,
 	seenColNames map[string]struct{},
-) {
+) error {
 	maxDepth := c.Query.MaxDepth
 	if maxDepth <= 0 {
 		maxDepth = 5
 	}
-	if depth >= maxDepth {
-		return
+	if selectAll && depth >= maxDepth {
+		return nil
 	}
 
-	for _, f := range meta.ConcreteFields {
-		var fk *ForeignKey
-		switch v := f.(type) {
-		case *ForeignKey:
-			fk = v
-		case *OneToOneField:
-			fk = &v.ForeignKey
-		default:
-			continue
-		}
-		if fk.TargetMeta == nil {
-			continue
-		}
-		var subMap map[string]any
-		var include bool
-		if selectAll {
-			include = true
-		} else if relMap != nil {
-			if rawSub, ok := relMap[fk.Name()]; ok {
-				include = true
-				subMap, _ = rawSub.(map[string]any)
+	restricted := !selectAll && relMap != nil
+
+	getFieldChoices := func() string {
+		var choices []string
+		for _, f := range meta.ConcreteFields {
+			if f.IsRelation() {
+				choices = append(choices, f.Name())
 			}
 		}
-		if !include {
-			continue
+		for _, rel := range meta.RelatedObjects {
+			if rel.IsOneToOne() && !rel.IsMultiple() && !rel.IsHidden() {
+				choices = append(choices, rel.QueryName())
+			}
 		}
-		joinType := types.INNER
-		if fk.IsNull() {
-			joinType = types.LOUTER
+		if depth == 0 && len(c.Query.FilteredRelations) > 0 {
+			frKeys := make([]string, 0, len(c.Query.FilteredRelations))
+			for k := range c.Query.FilteredRelations {
+				frKeys = append(frKeys, k)
+			}
+			sort.Strings(frKeys)
+			choices = append(choices, frKeys...)
 		}
-		join := &Join{
-			TableName:   fk.TargetMeta.GetConcreteModel().DBTable,
-			ParentAlias: parentAlias,
-			JoinType:    joinType,
-			JoinField:   fk,
-			JoinFields:  fk.GetJoiningFields(false),
-			Direct:      true,
-			Nullable:    fk.IsNull(),
+		if len(choices) == 0 {
+			return "(none)"
 		}
-		targetAlias := c.Query.Join(join, nil)
+		return strings.Join(choices, ", ")
+	}
+
+	appendCols := func(targetMeta *ModelMeta, targetAlias string, nextPrefix string) ([]*Col, *KlassInfo) {
 		startIdx := len(*items)
-		nextPrefix := prefix + fk.Name() + LookupSep
-		cols, childKI := c.getDefaultCols(fk.TargetMeta, targetAlias, nextPrefix)
-		childKI.Field = f
+		cols, childKI := c.getDefaultCols(targetMeta, targetAlias, nextPrefix)
 		childKI.SelectFields = make([]int, len(cols))
 		for i, col := range cols {
 			childKI.SelectFields[i] = startIdx + i
@@ -386,80 +379,180 @@ func (c *SQLCompiler) appendSelectRelated(
 				ColAlias: colAlias,
 			})
 		}
+		return cols, childKI
+	}
+
+	fieldsFound := make(map[string]bool, len(meta.ConcreteFields)+len(meta.RelatedObjects))
+
+	for _, f := range meta.ConcreteFields {
+		fieldsFound[f.Name()] = true
+		if restricted {
+			if !f.IsRelation() {
+				if _, inReq := relMap[f.Name()]; inReq {
+					return dberr.NewFieldError(
+						fmt.Sprintf("Non-relational field given in select_related: '%s'. Choices are: %s", f.Name(), getFieldChoices()),
+						nil,
+					)
+				}
+				continue
+			}
+		}
+
+		var fk *ForeignKey
+		switch v := f.(type) {
+		case *ForeignKey:
+			fk = v
+		case *OneToOneField:
+			fk = &v.ForeignKey
+		default:
+			continue
+		}
+		if fk.TargetMeta == nil || fk.ParentLink {
+			continue
+		}
+
+		var subMap map[string]any
+		var include bool
+		if selectAll {
+			if !fk.IsNull() {
+				include = true
+			}
+		} else if relMap != nil {
+			if rawSub, ok := relMap[fk.Name()]; ok {
+				include = true
+				subMap, _ = rawSub.(map[string]any)
+			}
+		}
+		if !include {
+			continue
+		}
+
+		joinInfo, err := c.Query.SetupJoins([]string{fk.Name()}, meta, parentAlias, nil, true)
+		if err != nil || len(joinInfo.Joins) == 0 {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
+		nextPrefix := prefix + fk.Name() + LookupSep
+		_, childKI := appendCols(fk.TargetMeta, targetAlias, nextPrefix)
+		childKI.Field = f
 		parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
 		if selectAll || len(subMap) > 0 {
-			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, nextPrefix, items, childKI, seenColNames)
+			if err := c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, nextPrefix, items, childKI, seenColNames); err != nil {
+				return err
+			}
 		}
 	}
 
-	// Support FilteredRelations at the topmost level of select_related.
-	if depth == 0 && !selectAll && relMap != nil && len(c.Query.FilteredRelations) > 0 {
-		frNames := make([]string, 0, len(relMap))
-		for name := range relMap {
-			if _, ok := c.Query.FilteredRelations[name]; ok {
-				frNames = append(frNames, name)
-			}
-		}
-		for i := 0; i < len(frNames); i++ {
-			for j := i + 1; j < len(frNames); j++ {
-				if frNames[j] < frNames[i] {
-					frNames[i], frNames[j] = frNames[j], frNames[i]
-				}
-			}
-		}
-		for _, name := range frNames {
-			rawSub := relMap[name]
-			joinInfo, err := c.Query.SetupJoins([]string{name}, meta, parentAlias, nil, true)
-			if err != nil || len(joinInfo.Joins) == 0 || joinInfo.Opts == nil {
+	if restricted {
+		for _, rel := range meta.RelatedObjects {
+			if !rel.IsOneToOne() || rel.IsMultiple() || rel.IsHidden() {
 				continue
 			}
-			isMulti := false
-			for _, step := range joinInfo.Path {
-				if step.M2M {
-					isMulti = true
-					break
-				}
-				if !step.Direct {
-					if _, isO2O := step.JoinField.(*OneToOneField); !isO2O {
-						isMulti = true
-						break
-					}
-				}
+			relQueryName := rel.QueryName()
+			if relQueryName == "" {
+				relQueryName = rel.AccessorName()
 			}
-			if isMulti {
+			if relQueryName == "" {
+				continue
+			}
+			fieldsFound[relQueryName] = true
+			rawSub, ok := relMap[relQueryName]
+			if !ok {
+				continue
+			}
+			subMap, _ := rawSub.(map[string]any)
+			joinInfo, err := c.Query.SetupJoins([]string{relQueryName}, meta, parentAlias, nil, true)
+			if err != nil {
+				return err
+			}
+			if len(joinInfo.Joins) == 0 || joinInfo.Opts == nil {
 				continue
 			}
 			targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
-			startIdx := len(*items)
-			nextPrefix := prefix + name + LookupSep
-			cols, childKI := c.getDefaultCols(joinInfo.Opts, targetAlias, nextPrefix)
-			childKI.Field = joinInfo.FinalField
-			childKI.RemoteName = name
-			childKI.SelectFields = make([]int, len(cols))
-			for i, col := range cols {
-				childKI.SelectFields[i] = startIdx + i
-				var colAlias string
-				if seenColNames != nil && col.Target != nil {
-					cn := col.Target.Column()
-					if _, dup := seenColNames[cn]; dup {
-						colAlias = fmt.Sprintf("col%d", len(*items)+1)
-					} else {
-						seenColNames[cn] = struct{}{}
-					}
-				}
-				*items = append(*items, SelectItem{
-					Expr:     col,
-					Target:   col.Target,
-					ColAlias: colAlias,
-				})
-			}
+			nextPrefix := prefix + relQueryName + LookupSep
+			_, childKI := appendCols(rel.RelatedModel(), targetAlias, nextPrefix)
+			childKI.Field = rel.Field()
+			childKI.Reverse = true
+			childKI.ReverseRel = rel
+			childKI.RemoteName = rel.AccessorName()
 			parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
-			subMap, _ := rawSub.(map[string]any)
 			if len(subMap) > 0 {
-				c.appendSelectRelated(joinInfo.Opts, targetAlias, subMap, false, depth+1, nextPrefix, items, childKI, seenColNames)
+				if err := c.appendSelectRelated(rel.RelatedModel(), targetAlias, subMap, false, depth+1, nextPrefix, items, childKI, seenColNames); err != nil {
+					return err
+				}
 			}
 		}
+
+		// Support FilteredRelations at the topmost level of select_related.
+		if depth == 0 && len(c.Query.FilteredRelations) > 0 {
+			frNames := make([]string, 0, len(relMap))
+			for name := range relMap {
+				if _, ok := c.Query.FilteredRelations[name]; ok {
+					frNames = append(frNames, name)
+				}
+			}
+			sort.Strings(frNames)
+			for _, name := range frNames {
+				fieldsFound[name] = true
+				rawSub := relMap[name]
+				joinInfo, err := c.Query.SetupJoins([]string{name}, meta, parentAlias, nil, true)
+				if err != nil || len(joinInfo.Joins) == 0 || joinInfo.Opts == nil {
+					continue
+				}
+				isMulti := false
+				for _, step := range joinInfo.Path {
+					if step.M2M {
+						isMulti = true
+						break
+					}
+					if !step.Direct {
+						if _, isO2O := step.JoinField.(*OneToOneField); !isO2O {
+							isMulti = true
+							break
+						}
+					}
+				}
+				if isMulti {
+					continue
+				}
+				targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
+				nextPrefix := prefix + name + LookupSep
+				_, childKI := appendCols(joinInfo.Opts, targetAlias, nextPrefix)
+				childKI.Field = joinInfo.FinalField
+				childKI.RemoteName = name
+				childKI.JoinLen = len(joinInfo.Joins)
+				parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
+				subMap, _ := rawSub.(map[string]any)
+				if len(subMap) > 0 {
+					if err := c.appendSelectRelated(joinInfo.Opts, targetAlias, subMap, false, depth+1, nextPrefix, items, childKI, seenColNames); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		var notFound []string
+		for name := range relMap {
+			if !fieldsFound[name] {
+				notFound = append(notFound, name)
+			}
+		}
+		if len(notFound) > 0 {
+			sort.Strings(notFound)
+			quoted := make([]string, len(notFound))
+			for i, name := range notFound {
+				quoted[i] = fmt.Sprintf("'%s'", name)
+			}
+			return dberr.NewFieldError(
+				fmt.Sprintf("Invalid field name(s) given in select_related: %s. Choices are: %s", strings.Join(quoted, ", "), getFieldChoices()),
+				nil,
+			)
+		}
 	}
+	return nil
 }
 
 // GetOrderBy compiles the ORDER BY expressions from Query.OrderBy, ExtraOrderBy, or ModelMeta.Ordering.

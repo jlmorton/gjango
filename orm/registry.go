@@ -251,6 +251,24 @@ func (r *Registry) Finalize() error {
 				m.RelatedObjects = concrete.RelatedObjects
 				m.ReverseManyToMany = concrete.ReverseManyToMany
 			}
+		} else if len(m.Parents) > 0 {
+			for _, parent := range m.GetParentList() {
+				for _, rel := range parent.RelatedObjects {
+					m.RelatedObjects = appendRelUnique(m.RelatedObjects, rel)
+				}
+				for _, m2m := range parent.ReverseManyToMany {
+					already := false
+					for _, ex := range m.ReverseManyToMany {
+						if ex == m2m || (ex.FieldRel == m2m.FieldRel && ex.RelatedModelMeta == m2m.RelatedModelMeta) {
+							already = true
+							break
+						}
+					}
+					if !already {
+						m.ReverseManyToMany = append(m.ReverseManyToMany, m2m)
+					}
+				}
+			}
 		}
 		m.rebuildFieldCollections()
 		m.finalized = true
