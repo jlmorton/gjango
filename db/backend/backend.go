@@ -356,6 +356,9 @@ type Features interface {
 	SupportsDeferrableUniqueConstraints() bool
 	SupportsJSONField() bool
 	HasNativeJSONField() bool
+	SupportsJSONFieldContains() bool
+	HasJSONOperators() bool
+	JSONKeyContainsListMatchingRequiresList() bool
 	HasNativeUUIDField() bool
 	HasNativeDurationField() bool
 	SupportsReturningOnUpdate() bool
@@ -443,6 +446,9 @@ type BaseFeatures struct {
 	HasSupportsDeferrableUniqueConstraints     bool
 	HasSupportsJSONField                       bool
 	HasNativeJSON                              bool
+	HasSupportsJSONFieldContains               bool
+	HasHasJSONOperators                        bool
+	HasJSONKeyContainsListMatchingRequiresList bool
 	HasNativeUUID                              bool
 	HasNativeDuration                          bool
 	HasSupportsReturningOnUpdate               bool
@@ -523,6 +529,7 @@ func DefaultBaseFeatures() BaseFeatures {
 		HasSupportsPartialIndexes:                true,
 		HasSupportsExpressionIndexes:             true,
 		HasSupportsJSONField:                     true,
+		HasSupportsJSONFieldContains:             true,
 		HasSupportsSelectForUpdateWithLimit:      true,
 		HasSupportsNullsOrder:                    true,
 		BulkInsert:                               true,
@@ -567,8 +574,11 @@ func (f BaseFeatures) SupportsNullsDistinctUniqueConstraints() bool {
 func (f BaseFeatures) SupportsPartialIndexes() bool              { return f.HasSupportsPartialIndexes }
 func (f BaseFeatures) SupportsExpressionIndexes() bool           { return f.HasSupportsExpressionIndexes }
 func (f BaseFeatures) SupportsDeferrableUniqueConstraints() bool { return f.HasSupportsDeferrableUniqueConstraints }
-func (f BaseFeatures) SupportsJSONField() bool                   { return f.HasSupportsJSONField }
-func (f BaseFeatures) HasNativeJSONField() bool                  { return f.HasNativeJSON }
+func (f BaseFeatures) SupportsJSONField() bool                           { return f.HasSupportsJSONField }
+func (f BaseFeatures) HasNativeJSONField() bool                          { return f.HasNativeJSON }
+func (f BaseFeatures) SupportsJSONFieldContains() bool                   { return f.HasSupportsJSONFieldContains }
+func (f BaseFeatures) HasJSONOperators() bool                            { return f.HasHasJSONOperators }
+func (f BaseFeatures) JSONKeyContainsListMatchingRequiresList() bool     { return f.HasJSONKeyContainsListMatchingRequiresList }
 func (f BaseFeatures) HasNativeUUIDField() bool                  { return f.HasNativeUUID }
 func (f BaseFeatures) HasNativeDurationField() bool              { return f.HasNativeDuration }
 func (f BaseFeatures) SupportsReturningOnUpdate() bool           { return f.HasSupportsReturningOnUpdate }

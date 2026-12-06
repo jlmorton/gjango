@@ -290,7 +290,18 @@ func (f *UUIDField) Deconstruct() (string, string, []any, map[string]any) {
 	return deconstructBaseField(&f.BaseField, "django.db.models.UUIDField", true, nil)
 }
 func (f *JSONField) Deconstruct() (string, string, []any, map[string]any) {
-	return deconstructBaseField(&f.BaseField, "django.db.models.JSONField", true, nil)
+	name, path, args, kwargs := deconstructBaseField(&f.BaseField, "django.db.models.JSONField", true, nil)
+	if f.EncoderName != "" {
+		kwargs["encoder"] = f.EncoderName
+	} else if f.Encoder != nil {
+		kwargs["encoder"] = f.Encoder
+	}
+	if f.DecoderName != "" {
+		kwargs["decoder"] = f.DecoderName
+	} else if f.Decoder != nil {
+		kwargs["decoder"] = f.Decoder
+	}
+	return name, path, args, kwargs
 }
 func (f *GeneratedField) Deconstruct() (string, string, []any, map[string]any) {
 	name, path, args, kwargs := deconstructBaseField(&f.BaseField, "django.db.models.GeneratedField", true, nil)

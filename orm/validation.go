@@ -685,6 +685,11 @@ func toPythonField(f Field, val any) (any, error) {
 		return fld.GetPrepValue(u)
 	case *UUIDField:
 		return uuidToPython(u)
+	case *JSONField:
+		if err := fld.ValidateJSONValue(u); err != nil {
+			return nil, dberr.NewValidationError("Value must be valid JSON.", "invalid", nil)
+		}
+		return u, nil
 	default:
 		prepped, err := f.GetPrepValue(u)
 		if err != nil {

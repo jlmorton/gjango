@@ -68,6 +68,9 @@ func NewFeatures() PostgresFeatures {
 	f.HasSupportsGeneratedColumns = true
 	f.HasSupportsStoredGeneratedColumns = true
 	f.HasSupportsVirtualGeneratedColumns = false
+	f.HasSupportsJSONFieldContains = true
+	f.HasHasJSONOperators = true
+	f.HasJSONKeyContainsListMatchingRequiresList = true
 	f.HasSupportsUpdateConflicts = true
 	f.HasSupportsUpdateConflictsWithTarget = true
 

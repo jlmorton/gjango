@@ -245,7 +245,7 @@ func (v *Value) ResolveExpression(q *Query, allowJoins bool, reuse map[string]st
 
 func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	val := v.Val
-	if val == nil {
+	if val == nil && (v.OutputField == nil || v.OutputField.InternalType() != "JSONField") {
 		return "NULL", nil, nil
 	}
 	outField := v.OutputField
@@ -268,7 +268,11 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 		}
 	}
 	if val == nil {
-		return "NULL", nil, nil
+		if outField != nil && outField.InternalType() == "JSONField" {
+			val = "null"
+		} else {
+			return "NULL", nil, nil
+		}
 	}
 	var castSuffix string
 	if b != nil && b.Vendor() == "postgresql" {
@@ -316,6 +320,8 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 					castSuffix = "::uuid"
 				case "GenericIPAddressField", "IPAddressField":
 					castSuffix = "::inet"
+				case "JSONField":
+					castSuffix = "::jsonb"
 				}
 			}
 		}
@@ -1658,8 +1664,12 @@ func (r *RawSQL) Conditional() bool {
 }
 func (r *RawSQL) AllowedDefault() bool { return true }
 
-func (r *RawSQL) AsSQL(_ *SQLCompiler, _ backend.Backend) (string, []any, error) {
-	return fmt.Sprintf("(%s)", r.SQL), append([]any(nil), r.Params...), nil
+func (r *RawSQL) AsSQL(compiler *SQLCompiler, _ backend.Backend) (string, []any, error) {
+	sqlStr := fmt.Sprintf("(%s)", r.SQL)
+	if compiler != nil && len(r.Params) > 0 {
+		sqlStr = compiler.RewriteOperationPlaceholders(sqlStr, len(r.Params))
+	}
+	return sqlStr, append([]any(nil), r.Params...), nil
 }
 
 func (r *RawSQL) RelabeledClone(map[string]string) Expression { return r.Clone() }

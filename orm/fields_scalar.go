@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -1433,12 +1434,144 @@ func (f *UUIDField) GetTransform(name string) (TransformConstructor, bool) { ret
 func (f *UUIDField) Clone() Field                                      { cp := *f; return &cp }
 
 // JSONField represents Django's JSONField.
-type JSONField struct{ BaseField }
+type JSONField struct {
+	BaseField
+	Encoder     func(any) ([]byte, error)
+	Decoder     func([]byte) (any, error)
+	EncoderName string
+	DecoderName string
+}
+
+// WithJSONEncoder configures a custom JSON encoding function on JSONField.
+func WithJSONEncoder(name string, fn func(any) ([]byte, error)) FieldOption {
+	return func(bf *BaseField) {
+		if bf.Extra == nil {
+			bf.Extra = make(map[string]any)
+		}
+		bf.Extra["encoder"] = fn
+		bf.Extra["encoder_name"] = name
+	}
+}
+
+// WithJSONDecoder configures a custom JSON decoding function on JSONField.
+func WithJSONDecoder(name string, fn func([]byte) (any, error)) FieldOption {
+	return func(bf *BaseField) {
+		if bf.Extra == nil {
+			bf.Extra = make(map[string]any)
+		}
+		bf.Extra["decoder"] = fn
+		bf.Extra["decoder_name"] = name
+	}
+}
 
 func NewJSONField(name string, opts ...FieldOption) *JSONField {
-	return &JSONField{BaseField: newBaseField(name, opts...)}
+	bf := newBaseField(name, opts...)
+	jf := &JSONField{BaseField: bf}
+	if bf.Extra != nil {
+		if fn, ok := bf.Extra["encoder"].(func(any) ([]byte, error)); ok {
+			jf.Encoder = fn
+		}
+		if s, ok := bf.Extra["encoder_name"].(string); ok {
+			jf.EncoderName = s
+		}
+		if fn, ok := bf.Extra["decoder"].(func([]byte) (any, error)); ok {
+			jf.Decoder = fn
+		}
+		if s, ok := bf.Extra["decoder_name"].(string); ok {
+			jf.DecoderName = s
+		}
+	}
+	return jf
 }
 func (f *JSONField) InternalType() string { return "JSONField" }
+
+func checkJSONSerializable(v any) error {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case types.UUID:
+		return fmt.Errorf("Object of type UUID is not JSON serializable")
+	case *types.UUID:
+		if x != nil {
+			return fmt.Errorf("Object of type UUID is not JSON serializable")
+		}
+		return nil
+	case json.RawMessage:
+		if !json.Valid(x) {
+			return fmt.Errorf("Value must be valid JSON.")
+		}
+		return nil
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return fmt.Errorf("Out of range float values are not JSON compliant")
+		}
+		return nil
+	case float32:
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return fmt.Errorf("Out of range float values are not JSON compliant")
+		}
+		return nil
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, json.Number:
+		return nil
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface:
+		if rv.IsNil() {
+			return nil
+		}
+		return checkJSONSerializable(rv.Elem().Interface())
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < rv.Len(); i++ {
+			if err := checkJSONSerializable(rv.Index(i).Interface()); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		iter := rv.MapRange()
+		for iter.Next() {
+			if err := checkJSONSerializable(iter.Value().Interface()); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Func, reflect.Chan, reflect.Complex64, reflect.Complex128, reflect.UnsafePointer:
+		return fmt.Errorf("Object of type %T is not JSON serializable", v)
+	}
+	return nil
+}
+
+func (f *JSONField) encodeJSON(v any) ([]byte, error) {
+	if f.Encoder != nil {
+		return f.Encoder(v)
+	}
+	if err := checkJSONSerializable(v); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// ValidateJSONValue verifies val can be serialized by f's configured encoder.
+func (f *JSONField) ValidateJSONValue(val any) error {
+	u, isNil, err := unwrapValue(val)
+	if err != nil {
+		return err
+	}
+	if isNil {
+		return nil
+	}
+	_, err = f.encodeJSON(u)
+	return err
+}
+
 func (f *JSONField) GetPrepValue(val any) (any, error) {
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
@@ -1447,9 +1580,15 @@ func (f *JSONField) GetPrepValue(val any) (any, error) {
 	return u, nil
 }
 func (f *JSONField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
-	u, isNil, err := unwrapValue(val)
-	if err != nil || isNil {
+	if prepared {
+		return val, nil
+	}
+	u, err := f.GetPrepValue(val)
+	if err != nil {
 		return nil, err
+	}
+	if u == nil {
+		return nil, nil
 	}
 	if _, ok := u.(Expression); ok {
 		return u, nil
@@ -1457,21 +1596,31 @@ func (f *JSONField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (a
 	if raw, ok := u.(json.RawMessage); ok {
 		return string(raw), nil
 	}
-	b, err := json.Marshal(u)
+	b, err := f.encodeJSON(u)
 	if err != nil {
 		return nil, err
 	}
 	return string(b), nil
 }
 func (f *JSONField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
 	if _, ok := val.(Expression); ok {
 		return val, nil
 	}
 	return f.GetDBPrepValue(val, b, false)
 }
-func (f *JSONField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+func (f *JSONField) FromDBValue(val any, expr Expression, _ backend.Backend) (any, error) {
 	if val == nil {
 		return nil, nil
+	}
+	if _, isTr := isJSONKeyTransform(expr); isTr {
+		if _, isStr := val.(string); !isStr {
+			if _, isBytes := val.([]byte); !isBytes {
+				return val, nil
+			}
+		}
 	}
 	var data []byte
 	switch v := val.(type) {
@@ -1482,8 +1631,21 @@ func (f *JSONField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, 
 	default:
 		return v, nil
 	}
+	if f.Decoder != nil {
+		out, err := f.Decoder(data)
+		if err != nil {
+			if _, isTr := isJSONKeyTransform(expr); isTr {
+				return val, nil
+			}
+			return nil, err
+		}
+		return out, nil
+	}
 	var out any
 	if err := json.Unmarshal(data, &out); err != nil {
+		if _, isTr := isJSONKeyTransform(expr); isTr {
+			return val, nil
+		}
 		return nil, err
 	}
 	return out, nil
@@ -1493,19 +1655,38 @@ func (f *JSONField) DBType(b backend.Backend) string            { return dbTypeF
 func (f *JSONField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
 	return f.buildColumnSpec(f, b), nil
 }
-func (f *JSONField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *JSONField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *JSONField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *JSONField) GetLookup(name string) (LookupConstructor, bool) {
+	if f.BaseField.CustomLookups != nil {
+		if c, ok := f.BaseField.CustomLookups[name]; ok {
+			return c, true
+		}
+	}
+	switch name {
+	case "exact":
+		return newJSONExactLookup, true
+	case "has_key", "has_keys", "has_any_keys":
+		return func(lhs Expression, rhs any) Lookup {
+			return newJSONHasKeyLookup(name, lhs, rhs)
+		}, true
+	case "contains", "contained_by":
+		return func(lhs Expression, rhs any) Lookup {
+			return newJSONContainsLookup(name, lhs, rhs)
+		}, true
+	}
+	return f.defaultLookup(name)
+}
 func (f *JSONField) GetTransform(name string) (TransformConstructor, bool) {
-	if tr, ok := f.defaultTransform(name); ok {
-		return tr, true
+	if f.BaseField.CustomTransforms != nil {
+		if c, ok := f.BaseField.CustomTransforms[name]; ok {
+			return c, true
+		}
 	}
 	return func(lhs Expression) *Transform {
-		tr := KeyTransform(name, lhs)
-		tr.IsJSONKeyTransform = true
-		return tr
+		return KeyTransform(name, lhs)
 	}, true
 }
-func (f *JSONField) Clone() Field                                      { cp := *f; return &cp }
+func (f *JSONField) Clone() Field { cp := *f; return &cp }
 
 // GenericIPAddressField represents Django's GenericIPAddressField.
 type GenericIPAddressField struct {

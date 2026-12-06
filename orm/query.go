@@ -730,17 +730,17 @@ func (q *Query) SolveLookupType(arg string, summarize bool) (lookups []string, p
 			}
 			rem := split[i:]
 			for _, trName := range rem[:len(rem)-1] {
-				tr, ok := transformRegistryLookup(trName)
+				tr, ok := resolveFieldTransform(reffedExpr, nil, trName)
 				if !ok {
 					return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q on annotation %q", trName, cand), nil)
 				}
 				reffedExpr = tr(reffedExpr)
 			}
 			last := rem[len(rem)-1]
-			if _, ok := lookupRegistryLookup(last); ok {
+			if _, ok := resolveFieldLookup(reffedExpr, nil, last); ok {
 				return []string{last}, nil, reffedExpr, nil
 			}
-			if tr, ok := transformRegistryLookup(last); ok {
+			if tr, ok := resolveFieldTransform(reffedExpr, nil, last); ok {
 				reffedExpr = tr(reffedExpr)
 				return []string{"exact"}, nil, reffedExpr, nil
 			}
@@ -1094,7 +1094,7 @@ func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct
 		}
 		expr := ann.Clone()
 		for _, trName := range parts[i:] {
-			trCtor, ok := transformRegistryLookup(trName)
+			trCtor, ok := resolveFieldTransform(expr, nil, trName)
 			if !ok {
 				return nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q", trName), nil)
 			}
@@ -1195,17 +1195,19 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 		}
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
-			if lookupName == "exact" || lookupName == "iexact" {
-				return newIsNullLookup(curLHS, true), nil
-			}
 			if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); ok && canNone.CanUseNoneAsRHS() {
 				return l, nil
+			}
+			if lookupName == "exact" || lookupName == "iexact" {
+				return newIsNullLookup(curLHS, true), nil
 			}
 			return nil, dberr.NewFieldError("Cannot use None as a query value", nil)
 		}
 		if (lookupName == "exact" || lookupName == "iexact") && outField != nil && !isRHSQueryOrExpr(rhs) {
 			if prep, err := outField.GetPrepValue(rhs); err == nil && prep == nil {
-				return newIsNullLookup(curLHS, true), nil
+				if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); !ok || !canNone.CanUseNoneAsRHS() {
+					return newIsNullLookup(curLHS, true), nil
+				}
 			}
 		}
 		return l, nil
@@ -1213,11 +1215,15 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 	// If the trailing token is itself a transform, treat it as transform + exact.
 	if trCtor, ok := resolveFieldTransform(curLHS, nil, lookupName); ok {
 		curLHS = trCtor(curLHS)
+		ctor, _ := resolveFieldLookup(curLHS, nil, "exact")
+		l := ctor(curLHS, rhs)
 		if rhs == nil {
+			if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); ok && canNone.CanUseNoneAsRHS() {
+				return l, nil
+			}
 			return newIsNullLookup(curLHS, true), nil
 		}
-		ctor, _ := resolveFieldLookup(curLHS, nil, "exact")
-		return ctor(curLHS, rhs), nil
+		return l, nil
 	}
 	return nil, unsupportedLookupError(curLHS, nil, []string{lookupName}, lookupName, false)
 }
