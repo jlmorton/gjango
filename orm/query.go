@@ -2446,6 +2446,11 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 			if len(outerFields) == 0 && q.Model != nil && q.Model.PK != nil {
 				outerFields = []Field{q.Model.PK}
 			}
+			inner.BumpPrefix(q)
+			if inner.ExternalAliases == nil {
+				inner.ExternalAliases = make(map[string]bool)
+			}
+			inner.ExternalAliases[outerAlias] = true
 			for idx, selExpr := range inner.Select {
 				innerCol, ok := selExpr.(*Col)
 				if !ok {
