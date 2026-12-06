@@ -1191,7 +1191,7 @@ func TestUpdateOrCreateTransactionTests(t *testing.T) {
 			t.Skip("Database doesn't support feature(s): supports_transactions")
 		}
 
-		lockedForUpdate := make(chan struct{}, 1)
+		lockedForUpdate := make(chan struct{}, 2)
 		saveAllowed := make(chan struct{})
 
 		birthdayYield := func() any {
@@ -1211,12 +1211,13 @@ func TestUpdateOrCreateTransactionTests(t *testing.T) {
 			)
 		}()
 
+		// Phase 1: goroutine tried SELECT FOR UPDATE (not found) and is about to insert.
 		select {
 		case <-lockedForUpdate:
 		case <-time.After(5 * time.Second):
 			close(saveAllowed)
 			wg.Wait()
-			t.Fatal("Database took too long to lock row")
+			t.Fatal("Database took too long to lock row (phase 1)")
 		}
 
 		_, err := PersonObjects(db).Create(ctx, orm.KV{
@@ -1226,9 +1227,21 @@ func TestUpdateOrCreateTransactionTests(t *testing.T) {
 		})
 		ormtest.AssertNoError(t, err)
 
+		// Let phase 1 insert fail with IntegrityError, triggering SELECT FOR UPDATE retry.
+		saveAllowed <- struct{}{}
+
+		// Phase 2: goroutine now holds the Postgres FOR UPDATE row lock inside UpdateOrCreate.
+		select {
+		case <-lockedForUpdate:
+		case <-time.After(5 * time.Second):
+			close(saveAllowed)
+			wg.Wait()
+			t.Fatal("Database took too long to lock row (phase 2)")
+		}
+
 		beforeStart := time.Now()
 		time.AfterFunc(500*time.Millisecond, func() {
-			close(saveAllowed)
+			saveAllowed <- struct{}{}
 		})
 		_, err = PersonObjects(db).Filter(orm.KV{"first_name": "John"}).Update(ctx, orm.KV{"last_name": "NotLennon"})
 		ormtest.AssertNoError(t, err)
