@@ -1808,7 +1808,7 @@ func buildFieldOptions(f *ir.FieldIR, isRelation bool, allByLabel map[string]*re
 	if f.HasDefault && f.DefaultIsCallable {
 		if builtinExpr, ok := resolveBuiltinCallableDefault(f.DefaultCallableName); ok {
 			if strings.Contains(builtinExpr, "types.") {
-				imps["github.com/jmorton/go-django-orm/db/types"] = importSpec{Path: "github.com/jmorton/go-django-orm/db/types"}
+				imps["github.com/jlmorton/gjango/db/types"] = importSpec{Path: "github.com/jlmorton/gjango/db/types"}
 			}
 			if strings.Contains(builtinExpr, "time.") {
 				imps["time"] = importSpec{Path: "time"}
