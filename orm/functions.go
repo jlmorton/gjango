@@ -1,0 +1,158 @@
+package orm
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+)
+
+func argToExpr(a any) Expression {
+	if s, ok := a.(string); ok {
+		return F(s)
+	}
+	return asExpression(a)
+}
+
+func argsToExprs(args ...any) []Expression {
+	out := make([]Expression, len(args))
+	for i, a := range args {
+		out[i] = argToExpr(a)
+	}
+	return out
+}
+
+// Lower returns a SQL LOWER(expr) function expression.
+func Lower(expr any) *Func {
+	f := NewFunc("LOWER", expr)
+	f.OutputField = NewTextField("")
+	return f
+}
+
+// Upper returns a SQL UPPER(expr) function expression.
+func Upper(expr any) *Func {
+	f := NewFunc("UPPER", expr)
+	f.OutputField = NewTextField("")
+	return f
+}
+
+// Length returns a SQL LENGTH(expr) function expression.
+func Length(expr any) *Func {
+	f := NewFunc("LENGTH", expr)
+	f.OutputField = NewIntegerField("")
+	return f
+}
+
+// Coalesce returns a SQL COALESCE(expr1, expr2, ...) function expression.
+func Coalesce(exprs ...any) *Func {
+	return NewFunc("COALESCE", exprs...)
+}
+
+// Concat returns a string concatenation expression (COALESCE(x, '') || ... on SQLite, CONCAT(...) elsewhere).
+func Concat(exprs ...any) *Func {
+	f := &Func{
+		Function:    "CONCAT",
+		Expressions: argsToExprs(exprs...),
+	}
+	f.OutputField = NewTextField("")
+	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+		if len(fn.Expressions) < 2 {
+			return "", nil, dberr.NewFieldError("Concat requires at least 2 expressions", nil)
+		}
+		var parts []string
+		var params []any
+		for _, e := range fn.Expressions {
+			s, p, err := compiler.Compile(e)
+			if err != nil {
+				return "", nil, err
+			}
+			params = append(params, p...)
+			if b != nil && (b.Vendor() == "sqlite" || b.Vendor() == "postgresql") {
+				parts = append(parts, fmt.Sprintf("COALESCE(%s, '')", s))
+			} else {
+				parts = append(parts, s)
+			}
+		}
+		if b != nil && (b.Vendor() == "sqlite" || b.Vendor() == "postgresql") {
+			return "(" + strings.Join(parts, " || ") + ")", params, nil
+		}
+		return fmt.Sprintf("CONCAT(%s)", strings.Join(parts, ", ")), params, nil
+	}
+	return f
+}
+
+// Substr returns a SQL SUBSTR(expr, pos[, length]) function expression (1-based pos, matching Django).
+func Substr(expr any, pos any, length ...any) *Func {
+	args := []any{expr, pos}
+	if len(length) > 0 && length[0] != nil {
+		args = append(args, length[0])
+	}
+	f := NewFunc("SUBSTR", args...)
+	f.OutputField = NewTextField("")
+	return f
+}
+
+// Trim returns a SQL TRIM(expr) function expression.
+func Trim(expr any) *Func {
+	f := NewFunc("TRIM", expr)
+	f.OutputField = NewTextField("")
+	return f
+}
+
+// LTrim returns a SQL LTRIM(expr) function expression.
+func LTrim(expr any) *Func {
+	f := NewFunc("LTRIM", expr)
+	f.OutputField = NewTextField("")
+	return f
+}
+
+// RTrim returns a SQL RTRIM(expr) function expression.
+func RTrim(expr any) *Func {
+	f := NewFunc("RTRIM", expr)
+	f.OutputField = NewTextField("")
+	return f
+}
+
+// Mod returns a SQL MOD(lhs, rhs) function expression.
+func Mod(lhs, rhs any) *Func {
+	f := NewFunc("MOD", lhs, rhs)
+	f.OutputField = NewIntegerField("")
+	return f
+}
+
+// Cast returns a SQL CAST(expr AS dbType) function expression.
+func Cast(expr any, outputField Field) *Func {
+	f := &Func{
+		BaseExpression: BaseExpression{OutputField: outputField},
+		Function:       "CAST",
+		Expressions:    []Expression{argToExpr(expr)},
+	}
+	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+		if outputField == nil {
+			return "", nil, dberr.NewFieldError("Cast requires an outputField", nil)
+		}
+		innerSQL, params, err := compiler.Compile(fn.Expressions[0])
+		if err != nil {
+			return "", nil, err
+		}
+		dbType := outputField.DBType(b)
+		return b.Operations().CastSQL(innerSQL, dbType), params, nil
+	}
+	return f
+}
+
+// Now returns the database current timestamp expression (CURRENT_TIMESTAMP on SQLite).
+func Now() *Func {
+	f := &Func{
+		BaseExpression: BaseExpression{OutputField: NewDateTimeField("")},
+		Function:       "CURRENT_TIMESTAMP",
+	}
+	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+		if b != nil && b.Vendor() == "postgresql" {
+			return "STATEMENT_TIMESTAMP()", nil, nil
+		}
+		return "CURRENT_TIMESTAMP", nil, nil
+	}
+	return f
+}
