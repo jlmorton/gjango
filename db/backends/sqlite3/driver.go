@@ -164,8 +164,18 @@ type welfordAgg struct {
 	m2   float64
 }
 
-func (a *welfordAgg) Step(v any) error {
+func isSQLNull(v any) bool {
 	if v == nil {
+		return true
+	}
+	if b, ok := v.([]byte); ok && b == nil {
+		return true
+	}
+	return false
+}
+
+func (a *welfordAgg) Step(v any) error {
+	if isSQLNull(v) {
 		return nil
 	}
 	x, ok, err := toFloat64(v)
@@ -213,7 +223,7 @@ func (a *welfordAgg) Done() (any, error) {
 // --- Value conversion helpers ---
 
 func toFloat64(v any) (float64, bool, error) {
-	if v == nil {
+	if isSQLNull(v) {
 		return 0, false, nil
 	}
 	switch x := v.(type) {
@@ -248,7 +258,7 @@ func toFloat64(v any) (float64, bool, error) {
 }
 
 func toInt64(v any) (int64, bool, error) {
-	if v == nil {
+	if isSQLNull(v) {
 		return 0, false, nil
 	}
 	switch x := v.(type) {
@@ -281,7 +291,7 @@ func toInt64(v any) (int64, bool, error) {
 }
 
 func toString(v any) (string, bool) {
-	if v == nil {
+	if isSQLNull(v) {
 		return "", false
 	}
 	switch x := v.(type) {
@@ -558,7 +568,7 @@ func loadLocation(name string) (*time.Location, error) {
 }
 
 func sqliteDatetimeParse(dtArg, tznameArg, connTznameArg any) (time.Time, bool, error) {
-	if dtArg == nil {
+	if isSQLNull(dtArg) {
 		return time.Time{}, false, nil
 	}
 	dt, _, ok := typecastTimestamp(dtArg)
@@ -753,7 +763,7 @@ func sqliteDatetimeTrunc(lookupArg, dtArg, tznameArg, connTznameArg any) (any, e
 
 func sqliteTimeTrunc(lookupArg, dtArg, tznameArg, connTznameArg any) (any, error) {
 	lookupType, ok := toString(lookupArg)
-	if !ok || dtArg == nil {
+	if !ok || isSQLNull(dtArg) {
 		return nil, nil
 	}
 	var tm types.Time
@@ -799,7 +809,7 @@ func sqliteDatetimeCastTime(dtArg, tznameArg, connTznameArg any) (any, error) {
 }
 
 func sqliteTimeDiff(lhsArg, rhsArg any) (any, error) {
-	if lhsArg == nil || rhsArg == nil {
+	if isSQLNull(lhsArg) || isSQLNull(rhsArg) {
 		return nil, nil
 	}
 	left, ok1 := typecastTime(lhsArg)
@@ -812,7 +822,7 @@ func sqliteTimeDiff(lhsArg, rhsArg any) (any, error) {
 }
 
 func sqliteTimestampDiff(lhsArg, rhsArg any) (any, error) {
-	if lhsArg == nil || rhsArg == nil {
+	if isSQLNull(lhsArg) || isSQLNull(rhsArg) {
 		return nil, nil
 	}
 	left, _, ok1 := typecastTimestamp(lhsArg)
@@ -878,7 +888,7 @@ func formatTimedeltaParts(sign string, days, remUs int64) string {
 }
 
 func sqliteFormatDtDelta(connectorArg, lhsArg, rhsArg any) (any, error) {
-	if connectorArg == nil || lhsArg == nil || rhsArg == nil {
+	if isSQLNull(connectorArg) || isSQLNull(lhsArg) || isSQLNull(rhsArg) {
 		return nil, nil
 	}
 	connector, ok := toString(connectorArg)
