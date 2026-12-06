@@ -249,56 +249,77 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 	if val == nil {
 		return "NULL", nil, nil
 	}
-	ph := compiler.NextPlaceholder()
+	var castSuffix string
 	if b != nil && b.Vendor() == "postgresql" {
 		switch n := val.(type) {
 		case bool:
-			ph += "::boolean"
+			castSuffix = "::boolean"
 		case int8, int16, int32, uint8, uint16:
-			ph += "::integer"
+			castSuffix = "::integer"
 		case int:
 			if n >= math.MinInt32 && n <= math.MaxInt32 {
-				ph += "::integer"
+				castSuffix = "::integer"
 			} else {
-				ph += "::bigint"
+				castSuffix = "::bigint"
 			}
 		case int64:
 			if n >= math.MinInt32 && n <= math.MaxInt32 {
-				ph += "::integer"
+				castSuffix = "::integer"
 			} else {
-				ph += "::bigint"
+				castSuffix = "::bigint"
 			}
 		case uint, uint32, uint64:
-			ph += "::bigint"
+			castSuffix = "::bigint"
 		case float32, float64:
-			ph += "::double precision"
+			castSuffix = "::double precision"
 		case []byte:
-			ph += "::bytea"
+			castSuffix = "::bytea"
 		case time.Time:
-			ph += "::timestamptz"
+			castSuffix = "::timestamptz"
 		default:
 			if outField != nil {
 				switch outField.InternalType() {
 				case "BinaryField":
-					ph += "::bytea"
+					castSuffix = "::bytea"
 				case "DateField":
-					ph += "::date"
+					castSuffix = "::date"
 				case "DateTimeField":
-					ph += "::timestamptz"
+					castSuffix = "::timestamptz"
 				case "TimeField":
-					ph += "::time"
+					castSuffix = "::time"
 				case "DurationField":
-					ph += "::interval"
+					castSuffix = "::interval"
 				case "DecimalField":
-					ph += "::numeric"
+					castSuffix = "::numeric"
 				case "UUIDField":
-					ph += "::uuid"
+					castSuffix = "::uuid"
 				case "GenericIPAddressField", "IPAddressField":
-					ph += "::inet"
+					castSuffix = "::inet"
 				}
 			}
 		}
 	}
+	if castSuffix != "" && compiler != nil {
+		if _, isBytes := val.([]byte); !isBytes {
+			cacheKey := castSuffix + "|" + fmt.Sprintf("%T:%v", val, val)
+			if compiler.reuseSelectParams && compiler.selectParamMap != nil {
+				if existingPH, ok := compiler.selectParamMap[cacheKey]; ok {
+					return existingPH, nil, nil
+				}
+			}
+			ph := compiler.NextPlaceholder() + castSuffix
+			if compiler.recordSelectParams {
+				if compiler.selectParamMap == nil {
+					compiler.selectParamMap = make(map[string]string)
+				}
+				if _, exists := compiler.selectParamMap[cacheKey]; !exists {
+					compiler.selectParamMap[cacheKey] = ph
+				}
+			}
+			return ph, []any{val}, nil
+		}
+	}
+	ph := compiler.NextPlaceholder() + castSuffix
 	if !v.ForSave && b != nil && b.Vendor() == "sqlite" && outField != nil && outField.InternalType() == "DecimalField" {
 		ph = fmt.Sprintf("(CAST(%s AS NUMERIC))", ph)
 	}

@@ -44,20 +44,23 @@ type KlassInfo struct {
 
 // SQLCompiler compiles a Query into parameterized SQL and executes SELECT queries.
 type SQLCompiler struct {
-	Query        *Query
-	Backend      backend.Backend
-	ParamCount   int
-	ParamOffset  int
-	ColCount     int
-	Select       []SelectItem
-	OrderBy      []OrderByItem
-	GroupBy      []SelectItem
-	KlassInfo    *KlassInfo
-	Annotations  map[string]int
-	ElideEmpty   bool
-	WhereNode    *WhereNode
-	HavingNode   *WhereNode
-	QualifyNode  *WhereNode
+	Query              *Query
+	Backend            backend.Backend
+	ParamCount         int
+	ParamOffset        int
+	ColCount           int
+	Select             []SelectItem
+	OrderBy            []OrderByItem
+	GroupBy            []SelectItem
+	KlassInfo          *KlassInfo
+	Annotations        map[string]int
+	ElideEmpty         bool
+	WhereNode          *WhereNode
+	HavingNode         *WhereNode
+	QualifyNode        *WhereNode
+	selectParamMap     map[string]string
+	recordSelectParams bool
+	reuseSelectParams  bool
 }
 
 // NewSQLCompiler constructs a SQLCompiler for query and backend b.
@@ -735,12 +738,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				if !ok {
 					continue
 				}
-				_, inSelectAnn := c.Annotations[cand]
-				inSelect := inSelectAnn || (q.ValuesMode && containsString(q.ValuesSelect, cand))
 				var baseExpr Expression = ann
-				if inSelect && (ann.ContainsAggregate() || ann.ContainsOverClause()) {
-					baseExpr = NewRef(cand, ann)
-				}
 				allTrOK := true
 				curExpr := baseExpr
 				for _, trName := range parts[pivot:] {
@@ -1203,15 +1201,24 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 	}
 
 	var exprs []Expression
+	groupByRefs := make(map[string]struct{})
 	if len(q.GroupBy) > 0 {
 		for _, g := range q.GroupBy {
+			if r, ok := g.(*Ref); ok && r != nil && r.Refs != "" {
+				groupByRefs[r.Refs] = struct{}{}
+			}
 			exprs = append(exprs, collectGroupByExprs(g, q, true)...)
 		}
-		// Promote any non-aggregate column references inside selected aggregate expressions (e.g. Sum("age") + F("friends__age")).
 		for _, item := range selectItems {
-			if item.Expr != nil && item.Expr.ContainsAggregate() {
-				exprs = append(exprs, collectGroupByExprs(item.Expr, q, false)...)
+			if item.Expr == nil {
+				continue
 			}
+			if item.ColAlias != "" {
+				if _, already := groupByRefs[item.ColAlias]; already {
+					continue
+				}
+			}
+			exprs = append(exprs, collectGroupByExprs(item.Expr, q, false)...)
 		}
 	} else {
 		for _, item := range selectItems {
@@ -1223,7 +1230,14 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 	}
 
 	for _, ob := range orderBy {
-		if ob.Expr == nil || containsAggregateOrAggRef(ob.Expr) {
+		if ob.Expr == nil {
+			continue
+		}
+		if obWrap, ok := ob.Expr.(*OrderBy); ok {
+			if _, isRef := obWrap.Expr.(*Ref); isRef {
+				continue
+			}
+		} else if _, isRef := ob.Expr.(*Ref); isRef {
 			continue
 		}
 		exprs = append(exprs, collectGroupByExprs(ob.Expr, q, false)...)
@@ -1231,6 +1245,54 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 
 	if len(exprs) == 0 {
 		return nil, nil
+	}
+
+	// Functional dependency reduction on PostgreSQL: when a table's primary key is in GROUP BY,
+	// non-PK columns from that same table alias (outside HAVING) are functionally dependent.
+	if c.Backend != nil && c.Backend.Vendor() == "postgresql" {
+		_, havingNode, _, _ := q.Where.SplitHavingQualify(false, true)
+		havingCols := make(map[string]struct{})
+		if havingNode != nil {
+			for _, hc := range havingNode.GetGroupByCols() {
+				if hc != nil && hc.Target != nil {
+					havingCols[hc.Alias+"."+hc.Target.Column()] = struct{}{}
+				}
+			}
+		}
+		pkSet := make(map[*Col]struct{})
+		pkAliases := make(map[string]struct{})
+		for _, expr := range exprs {
+			if col, ok := expr.(*Col); ok && col != nil && col.Target != nil && col.Target.IsPrimaryKey() {
+				if col.Target.ModelMeta() == nil || col.Target.ModelMeta().Managed {
+					pkSet[col] = struct{}{}
+					pkAliases[col.Alias] = struct{}{}
+				}
+			}
+		}
+		if len(pkAliases) > 0 {
+			collapsed := make([]Expression, 0, len(exprs))
+			for _, expr := range exprs {
+				col, isCol := expr.(*Col)
+				if !isCol || col == nil {
+					collapsed = append(collapsed, expr)
+					continue
+				}
+				if _, isPK := pkSet[col]; isPK {
+					collapsed = append(collapsed, expr)
+					continue
+				}
+				if col.Target != nil {
+					if _, inHaving := havingCols[col.Alias+"."+col.Target.Column()]; inHaving {
+						collapsed = append(collapsed, expr)
+						continue
+					}
+				}
+				if _, hasPK := pkAliases[col.Alias]; !hasPK {
+					collapsed = append(collapsed, expr)
+				}
+			}
+			exprs = collapsed
+		}
 	}
 
 	probe := NewSQLCompiler(c.Query, c.Backend)
@@ -1264,6 +1326,41 @@ func (c *SQLCompiler) compileGroupByExpr(expr Expression) (string, []any, error)
 		return "", nil, nil
 	}
 	return sqlStr, params, err
+}
+
+func (c *SQLCompiler) getDistinct() ([]string, []any, error) {
+	q := c.Query
+	opts := q.GetMeta()
+	var result []string
+	var params []any
+	for _, name := range q.DistinctFields {
+		if _, inAnnSelect := c.Annotations[name]; inAnnSelect || (q.ValuesMode && containsString(q.ValuesSelect, name)) {
+			result = append(result, c.Backend.Operations().QuoteName(name))
+			continue
+		}
+		if opts == nil {
+			return nil, nil, dberr.NewFieldError(fmt.Sprintf("Cannot resolve keyword %q into field.", name), nil)
+		}
+		parts := strings.Split(name, LookupSep)
+		joinInfo, err := q.SetupJoins(parts, opts, q.GetInitialAlias(), nil, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		targets, alias, _ := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+		for _, target := range targets {
+			expr, err := joinInfo.TransformFunc(target, alias)
+			if err != nil {
+				return nil, nil, err
+			}
+			sqlStr, p, err := c.Compile(expr)
+			if err != nil {
+				return nil, nil, err
+			}
+			result = append(result, sqlStr)
+			params = append(params, p...)
+		}
+	}
+	return result, params, nil
 }
 
 // GetFromClause builds the FROM and JOIN clauses for active aliases (refcount > 0).
@@ -1313,17 +1410,59 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	c.HavingNode = havingNode
 	c.QualifyNode = qualifyNode
 
+	if c.Backend != nil && c.Backend.Vendor() == "postgresql" {
+		for _, item := range selItems {
+			if strings.Contains(item.ColAlias, "$") {
+				return "", nil, dberr.NewFieldError("Dollar signs are not permitted in column aliases on PostgreSQL.", nil)
+			}
+		}
+		for frAlias := range q.FilteredRelations {
+			if strings.Contains(frAlias, "$") {
+				return "", nil, dberr.NewFieldError("Dollar signs are not permitted in column aliases on PostgreSQL.", nil)
+			}
+		}
+		for _, alias := range q.AliasOrder {
+			if q.AliasRefcount[alias] > 0 && strings.Contains(alias, "$") {
+				return "", nil, dberr.NewFieldError("Dollar signs are not permitted in column aliases on PostgreSQL.", nil)
+			}
+		}
+	}
+
 	if qualifyNode != nil && len(qualifyNode.Children) > 0 && (c.Backend == nil || !c.Backend.Features().SupportsWindowQualify()) {
 		return c.compileQualifySQL(withLimits, withColAliases, selItems, orderBy, whereNode, havingNode, qualifyNode)
 	}
 
+	var params []any
+	var distinctSQLs []string
+	var distinctParams []any
+	if q.Distinct && len(q.DistinctFields) > 0 && c.Backend != nil && c.Backend.Features().CanDistinctOnFields() {
+		var err error
+		distinctSQLs, distinctParams, err = c.getDistinct()
+		if err != nil {
+			return "", nil, err
+		}
+	}
+
 	// Compile SELECT expressions
 	var selectSQLs []string
-	var params []any
-	for _, item := range selItems {
+	isPG := c.Backend != nil && c.Backend.Vendor() == "postgresql"
+	selectedExprPos := make(map[string]int, len(selItems))
+	if isPG {
+		c.recordSelectParams = true
+		c.selectParamMap = make(map[string]string)
+	}
+	for i, item := range selItems {
 		if item.Expr != nil {
 			if _, err := item.Expr.GetOutputField(); err != nil {
+				c.recordSelectParams = false
 				return "", nil, err
+			}
+			if item.ColAlias != "" {
+				if fp, ok := c.exprFingerprint(item.Expr); ok {
+					if _, exists := selectedExprPos[fp]; !exists {
+						selectedExprPos[fp] = i + 1
+					}
+				}
 			}
 		}
 		exprSQL, exprParams, err := c.Compile(item.Expr)
@@ -1337,6 +1476,7 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 			exprSQL, exprParams, err = c.Compile(NewValue(true))
 		}
 		if err != nil {
+			c.recordSelectParams = false
 			return "", nil, err
 		}
 		if item.Expr != nil {
@@ -1348,16 +1488,16 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		selectSQLs = append(selectSQLs, exprSQL)
 		params = append(params, exprParams...)
 	}
+	c.recordSelectParams = false
 
 	var result []string
 	result = append(result, "SELECT")
 	if q.Distinct {
-		if len(q.DistinctFields) > 0 && c.Backend != nil && c.Backend.Features().CanDistinctOnFields() {
-			quoted := make([]string, len(q.DistinctFields))
-			for i, df := range q.DistinctFields {
-				quoted[i] = c.Backend.Operations().QuoteName(df)
+		if len(distinctSQLs) > 0 {
+			result = append(result, fmt.Sprintf("DISTINCT ON (%s)", strings.Join(distinctSQLs, ", ")))
+			if len(distinctParams) > 0 {
+				params = append(append([]any(nil), distinctParams...), params...)
 			}
-			result = append(result, fmt.Sprintf("DISTINCT ON (%s)", strings.Join(quoted, ", ")))
 		} else {
 			result = append(result, "DISTINCT")
 		}
@@ -1389,24 +1529,47 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		}
 	}
 
+	if isPG {
+		c.reuseSelectParams = true
+		defer func() { c.reuseSelectParams = false }()
+	}
+
 	// GROUP BY
 	if len(groupBy) > 0 {
 		gbSQLs := make([]string, 0, len(groupBy))
+		seenGB := make(map[string]struct{}, len(groupBy))
 		for _, gb := range groupBy {
+			var s string
+			var p []any
+			usedOrdinal := false
 			if gb.Expr != nil {
-				s, p, err := c.compileGroupByExpr(gb.Expr)
-				if err != nil {
-					return "", nil, err
+				if fp, ok := c.exprFingerprint(gb.Expr); ok {
+					if pos, found := selectedExprPos[fp]; found {
+						s = fmt.Sprintf("%d", pos)
+						usedOrdinal = true
+					}
 				}
-				if s == "" {
-					continue
+				if !usedOrdinal {
+					var err error
+					s, p, err = c.compileGroupByExpr(gb.Expr)
+					if err != nil {
+						return "", nil, err
+					}
+					if s == "" {
+						continue
+					}
 				}
-				gbSQLs = append(gbSQLs, s)
-				params = append(params, p...)
 			} else {
-				gbSQLs = append(gbSQLs, gb.SQL)
-				params = append(params, gb.Params...)
+				s = gb.SQL
+				p = gb.Params
 			}
+			key := s + "|" + fmt.Sprintf("%#v", p)
+			if _, dup := seenGB[key]; dup {
+				continue
+			}
+			seenGB[key] = struct{}{}
+			gbSQLs = append(gbSQLs, s)
+			params = append(params, p...)
 		}
 		if len(gbSQLs) > 0 {
 			result = append(result, "GROUP BY", strings.Join(gbSQLs, ", "))
