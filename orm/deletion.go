@@ -1370,28 +1370,7 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 						childObj.State().SetCachedFKVal(fk.Name(), fkVal)
 					}
 					if fk.ParentLink {
-						childState := childObj.State()
-						for _, pf := range meta.ConcreteFields {
-							if state.IsDeferred(pf.Attname()) || !childState.IsDeferred(pf.Attname()) {
-								continue
-							}
-							if pv, pErr := inst.GetFieldValue(pf.Attname()); pErr == nil {
-								if sErr := childObj.SetFieldValue(pf.Attname(), pv); sErr == nil {
-									childState.ClearDeferred(pf.Attname(), pf.Name())
-								}
-							}
-						}
-						for _, pf := range meta.ConcreteFields {
-							if !pf.IsRelation() {
-								continue
-							}
-							if _, already := childState.GetCachedField(pf.Name()); already {
-								continue
-							}
-							if cv, ok := state.GetCachedField(pf.Name()); ok {
-								childState.SetCachedField(pf.Name(), cv)
-							}
-						}
+						propagateParentLinkFields(inst, meta, state, childObj, childKI)
 					}
 				}
 			}
@@ -1418,6 +1397,55 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 		}
 	}
 	return inst, nil
+}
+
+func propagateParentLinkFields(parent Model, parentMeta *ModelMeta, parentState *ModelState, child Model, childKI *KlassInfo) {
+	if parent == nil || child == nil || parentMeta == nil || childKI == nil {
+		return
+	}
+	childState := child.State()
+	for _, pf := range parentMeta.ConcreteFields {
+		if parentState.IsDeferred(pf.Attname()) || !childState.IsDeferred(pf.Attname()) {
+			continue
+		}
+		if pv, pErr := parent.GetFieldValue(pf.Attname()); pErr == nil {
+			if sErr := child.SetFieldValue(pf.Attname(), pv); sErr == nil {
+				childState.ClearDeferred(pf.Attname(), pf.Name())
+			}
+		}
+	}
+	for _, pf := range parentMeta.ConcreteFields {
+		if !pf.IsRelation() {
+			continue
+		}
+		if _, already := childState.GetCachedField(pf.Name()); already {
+			continue
+		}
+		if cv, ok := parentState.GetCachedField(pf.Name()); ok {
+			childState.SetCachedField(pf.Name(), cv)
+		}
+	}
+	for _, grandKI := range childKI.RelatedKlasses {
+		if !grandKI.Reverse {
+			continue
+		}
+		grandFK, ok := asFK(grandKI.Field)
+		if !ok || !grandFK.ParentLink {
+			continue
+		}
+		acc := grandKI.RemoteName
+		if acc == "" && grandKI.ReverseRel != nil {
+			acc = grandKI.ReverseRel.AccessorName()
+		}
+		if acc == "" {
+			continue
+		}
+		if cached, ok := childState.GetCachedField(acc); ok {
+			if grandObj, ok := cached.(Model); ok && grandObj != nil {
+				propagateParentLinkFields(child, childKI.Model, childState, grandObj, grandKI)
+			}
+		}
+	}
 }
 
 func newModelForMeta(meta *ModelMeta) Model {
