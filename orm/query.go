@@ -2,6 +2,7 @@ package orm
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -589,8 +590,9 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 		item, lookupErr := curOpts.GetAnyField(name)
 		if lookupErr != nil {
 			if failOnMissing {
+				choices := q.availableFieldChoices(curOpts)
 				return nil, nil, nil, nil, dberr.NewFieldError(
-					fmt.Sprintf("Cannot resolve keyword %q into field on %s", name, curOpts.ObjectName),
+					fmt.Sprintf("Cannot resolve keyword '%s' into field. Choices are: %s", name, strings.Join(choices, ", ")),
 					lookupErr,
 				)
 			}
@@ -645,6 +647,43 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 		}
 	}
 	return path, finalField, targets, nil, nil
+}
+
+func (q *Query) availableFieldChoices(opts *ModelMeta) []string {
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		seen[name] = struct{}{}
+	}
+	if opts != nil {
+		for _, f := range opts.Fields {
+			add(f.Name())
+			if f.IsConcrete() && f.Attname() != "" && f.Attname() != f.Name() {
+				add(f.Attname())
+			}
+		}
+		for _, rel := range opts.RelatedObjects {
+			if !rel.IsHidden() {
+				add(rel.QueryName())
+			}
+		}
+	}
+	if q != nil && (opts == nil || opts == q.Model) {
+		for k := range q.Annotations {
+			add(k)
+		}
+		for k := range q.FilteredRelations {
+			add(k)
+		}
+	}
+	choices := make([]string, 0, len(seen))
+	for k := range seen {
+		choices = append(choices, k)
+	}
+	sort.Strings(choices)
+	return choices
 }
 
 // SetupJoins resolves field/relation names and trailing transforms into Joins and JoinInfo.

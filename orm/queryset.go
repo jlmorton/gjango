@@ -95,6 +95,7 @@ type GetOrCreateOption func(*getOrCreateConfig)
 
 type getOrCreateConfig struct {
 	defaults          KV
+	defaultsFn        func() KV
 	createDefaults    KV
 	hasCreateDefaults bool
 	throughDefaults   KV
@@ -104,6 +105,13 @@ type getOrCreateConfig struct {
 func WithDefaults(defaults KV) GetOrCreateOption {
 	return func(c *getOrCreateConfig) {
 		c.defaults = defaults
+	}
+}
+
+// WithLazyDefaults specifies a lazy factory for defaults evaluated only when needed.
+func WithLazyDefaults(fn func() KV) GetOrCreateOption {
+	return func(c *getOrCreateConfig) {
+		c.defaultsFn = fn
 	}
 }
 
@@ -1471,6 +1479,12 @@ func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
 		}
 		f, err := meta.GetField(k)
 		if err != nil {
+			if handled, propErr := meta.SetProperty(inst, k, val); handled {
+				if propErr != nil {
+					return propErr
+				}
+				continue
+			}
 			return err
 		}
 		if f.IsManyToMany() {
@@ -1530,7 +1544,7 @@ func (qs *QuerySet[T]) extractModelParams(params KV, defaults KV) (KV, error) {
 		if k == "pk" && qs.meta != nil && qs.meta.PK != nil {
 			continue
 		}
-		if _, err := qs.meta.GetField(k); err != nil {
+		if _, err := qs.meta.GetField(k); err != nil && !qs.meta.HasPropertySetter(k) {
 			invalid = append(invalid, k)
 		}
 	}
@@ -1573,11 +1587,6 @@ func (qs *QuerySet[T]) GetOrCreate(ctx context.Context, params KV, opts ...GetOr
 			opt(&cfg)
 		}
 	}
-	defaults := cfg.defaults
-	if cfg.hasCreateDefaults {
-		defaults = cfg.createDefaults
-	}
-
 	writeQS := qs.clone()
 	writeQS.forWrite = true
 
@@ -1587,6 +1596,14 @@ func (qs *QuerySet[T]) GetOrCreate(ctx context.Context, params KV, opts ...GetOr
 	}
 	if !errors.Is(err, dberr.ErrObjectDoesNotExist) {
 		return zero, false, err
+	}
+
+	defaults := cfg.defaults
+	if !cfg.hasCreateDefaults && defaults == nil && cfg.defaultsFn != nil {
+		defaults = cfg.defaultsFn()
+	}
+	if cfg.hasCreateDefaults {
+		defaults = cfg.createDefaults
 	}
 
 	createParams, err := writeQS.extractModelParams(params, defaults)
@@ -1649,7 +1666,11 @@ func (qs *QuerySet[T]) UpdateOrCreate(ctx context.Context, params KV, opts ...Ge
 	var resultObj T
 	var created bool
 	txErr := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
-		obj, wasCreated, err := writeQS.SelectForUpdate().GetOrCreate(txCtx, params, WithDefaults(createDefaults))
+		gocOpts := []GetOrCreateOption{WithDefaults(createDefaults)}
+		if !cfg.hasCreateDefaults && cfg.defaultsFn != nil {
+			gocOpts = append(gocOpts, WithLazyDefaults(cfg.defaultsFn))
+		}
+		obj, wasCreated, err := writeQS.SelectForUpdate().GetOrCreate(txCtx, params, gocOpts...)
 		if err != nil {
 			return err
 		}
@@ -1659,6 +1680,9 @@ func (qs *QuerySet[T]) UpdateOrCreate(ctx context.Context, params KV, opts ...Ge
 			return nil
 		}
 
+		if updateDefaults == nil && cfg.defaultsFn != nil {
+			updateDefaults = cfg.defaultsFn()
+		}
 		resolvedUpdates := resolveCallablesKV(updateDefaults)
 		if err := applyModelAttrs(obj, writeQS.meta, resolvedUpdates); err != nil {
 			return err
@@ -1677,7 +1701,7 @@ func (qs *QuerySet[T]) UpdateOrCreate(ctx context.Context, params KV, opts ...Ge
 
 		var saveOpts []SaveOption
 		saveOpts = append(saveOpts, WithUsing(db.Alias()))
-		if allConcrete && len(resolvedUpdates) > 0 {
+		if allConcrete {
 			// Include fields with AutoNow so they update on Save(WithUpdateFields(...)), matching Django.
 			pkSet := make(map[string]struct{})
 			for _, pkf := range writeQS.meta.PKFields() {
