@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -351,9 +352,15 @@ func getCandidateRelationsToDelete(meta *ModelMeta, keepParents bool) []ReverseR
 	if meta == nil {
 		return nil
 	}
+	selfAndAncestors := map[*ModelMeta]bool{meta.GetConcreteModel(): true}
+	for _, p := range meta.GetParentList() {
+		if p != nil {
+			selfAndAncestors[p.GetConcreteModel()] = true
+		}
+	}
 	var out []ReverseRelation
 	seen := make(map[ReverseRelation]struct{})
-	addRels := func(m *ModelMeta) {
+	addRels := func(m *ModelMeta, isParent bool) {
 		if m == nil {
 			return
 		}
@@ -365,16 +372,24 @@ func getCandidateRelationsToDelete(meta *ModelMeta, keepParents bool) []ReverseR
 			if rel == nil || rel.IsManyToMany() {
 				continue
 			}
+			if isParent {
+				if fk, ok := asFK(rel.Field()); ok && fk.ParentLink {
+					relModel := rel.RelatedModel()
+					if relModel != nil && selfAndAncestors[relModel.GetConcreteModel()] {
+						continue
+					}
+				}
+			}
 			if _, ok := seen[rel]; !ok {
 				seen[rel] = struct{}{}
 				out = append(out, rel)
 			}
 		}
 	}
-	addRels(meta)
+	addRels(meta, false)
 	if !keepParents {
 		for _, p := range meta.GetParentList() {
-			addRels(p)
+			addRels(p, true)
 		}
 	}
 	return out
@@ -597,13 +612,26 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 			if len(parentPKs) == 0 {
 				continue
 			}
-			pq := NewQuery(parent)
-			if err := pq.AddFilter("pk__in", parentPKs); err != nil {
-				return err
-			}
-			parentObjs, _, err := materializeQueryModels(ctx, c.DB, pq)
-			if err != nil {
-				return err
+			var parentObjs []Model
+			if len(parent.Parents) == 0 && !c.hasSignalListeners(parent) && parent.New != nil {
+				parentObjs = make([]Model, 0, len(parentPKs))
+				for _, pkVal := range parentPKs {
+					pObj := parent.New()
+					if err := pObj.SetPK(pkVal); err == nil {
+						pObj.State().Adding = false
+						parentObjs = append(parentObjs, pObj)
+					}
+				}
+			} else {
+				pq := NewQuery(parent)
+				if err := pq.AddFilter("pk__in", parentPKs); err != nil {
+					return err
+				}
+				var err error
+				parentObjs, _, err = materializeQueryModels(ctx, c.DB, pq)
+				if err != nil {
+					return err
+				}
 			}
 			if len(parentObjs) > 0 {
 				if err := c.collect(ctx, parentObjs, collectOptions{
@@ -625,6 +653,7 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 	modelFastDeletes := make(map[*ModelMeta][]*ForeignKey)
 	var modelFastDeleteOrder []*ModelMeta
 	protectedByKey := make(map[string][]Model)
+	protectedDescsByKey := make(map[string][]string)
 	var protectedKeys []string
 
 	for _, rel := range getCandidateRelationsToDelete(meta, opts.keepParents) {
@@ -695,6 +724,17 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 					collectRelated:   true,
 					failOnRestricted: false,
 				}); err != nil {
+					var pe *dberr.ProtectedError
+					if errors.As(err, &pe) {
+						key := fmt.Sprintf("'%s.%s'", relMeta.ObjectName, fk.Name())
+						if _, exists := protectedDescsByKey[key]; !exists {
+							if _, existsM := protectedByKey[key]; !existsM {
+								protectedKeys = append(protectedKeys, key)
+							}
+						}
+						protectedDescsByKey[key] = append(protectedDescsByKey[key], pe.Descriptions...)
+						continue
+					}
 					return err
 				}
 				if fk.IsNull() && (c.DB == nil || c.DB.Features() == nil || !c.DB.Features().CanDeferConstraintChecks()) {
@@ -721,18 +761,27 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 		}
 	}
 
-	if len(protectedByKey) > 0 {
+	if len(protectedKeys) > 0 {
 		var descriptions []string
-		totalCount := 0
+		seenDesc := make(map[string]struct{})
 		for _, k := range protectedKeys {
 			for _, obj := range protectedByKey[k] {
-				totalCount++
-				descriptions = append(descriptions, fmt.Sprintf("%s(%v)", obj.ModelMeta().ObjectName, obj.PK()))
+				desc := fmt.Sprintf("%s(%v)", obj.ModelMeta().ObjectName, obj.PK())
+				if _, ok := seenDesc[desc]; !ok {
+					seenDesc[desc] = struct{}{}
+					descriptions = append(descriptions, desc)
+				}
+			}
+			for _, desc := range protectedDescsByKey[k] {
+				if _, ok := seenDesc[desc]; !ok {
+					seenDesc[desc] = struct{}{}
+					descriptions = append(descriptions, desc)
+				}
 			}
 		}
 		return dberr.NewProtectedError(
 			fmt.Sprintf("Cannot delete some instances of model %q because they are referenced through protected foreign keys: %s.", meta.ObjectName, strings.Join(protectedKeys, ", ")),
-			totalCount,
+			len(descriptions),
 			descriptions...,
 		)
 	}

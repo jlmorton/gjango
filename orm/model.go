@@ -477,7 +477,7 @@ func saveParents(
 			if err != nil {
 				return false, err
 			}
-			updated, err := saveTable(ctx, db, model, parent, false, parentInserted || forceInsert, false, parent.SelectOnSave, updateFields)
+			updated, err := saveTable(ctx, db, model, parent, false, parentInserted, false, parent.SelectOnSave, updateFields)
 			if err != nil {
 				return false, err
 			}

@@ -528,15 +528,15 @@ func (q *Query) SolveLookupType(arg string, summarize bool) (lookups []string, p
 
 	if ann, ok := q.Annotations[split[0]]; ok {
 		reffedExpr = ann
+		if len(split) == 1 {
+			return []string{"exact"}, nil, reffedExpr, nil
+		}
 		for _, trName := range split[1 : len(split)-1] {
 			tr, ok := transformRegistryLookup(trName)
 			if !ok {
 				return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q on annotation %q", trName, split[0]), nil)
 			}
 			reffedExpr = tr(reffedExpr)
-		}
-		if len(split) == 1 {
-			return []string{"exact"}, nil, reffedExpr, nil
 		}
 		last := split[len(split)-1]
 		if _, ok := lookupRegistryLookup(last); ok {
