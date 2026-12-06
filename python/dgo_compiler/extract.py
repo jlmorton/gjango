@@ -620,6 +620,8 @@ def _extract_model(model: type, ctx: _CompilerContext) -> dict[str, Any]:
         out["parents"] = parents
     if meta.default_related_name:
         out["default_related_name"] = meta.default_related_name
+    if meta.select_on_save:
+        out["select_on_save"] = True
     if meta.required_db_vendor:
         out["required_db_vendor"] = meta.required_db_vendor
     if indexes:

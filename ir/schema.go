@@ -45,6 +45,7 @@ type ModelIR struct {
 	IndexTogether      [][]string        `json:"index_together,omitempty"`
 	Parents            map[string]string `json:"parents,omitempty"`
 	DefaultRelatedName string            `json:"default_related_name,omitempty"`
+	SelectOnSave       bool              `json:"select_on_save,omitempty"`
 	RequiredDBVendor   string            `json:"required_db_vendor,omitempty"`
 	Fields             []FieldIR         `json:"fields"`
 	Indexes            []IndexIR         `json:"indexes,omitempty"`

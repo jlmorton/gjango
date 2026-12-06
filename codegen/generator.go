@@ -123,6 +123,7 @@ type modelData struct {
 	OrderWithRespectTo   string
 	UniqueTogether       [][]string
 	DefaultRelatedName   string
+	SelectOnSave         bool
 	StructFields         []*structFieldData
 	LocalFieldExprs      []fieldExprData
 	M2MFieldExprs        []fieldExprData
@@ -692,6 +693,7 @@ func buildModelData(
 		OrderWithRespectTo: m.OrderWithRespectTo,
 		UniqueTogether:     m.UniqueTogether,
 		DefaultRelatedName: m.DefaultRelatedName,
+		SelectOnSave:       m.SelectOnSave,
 		IsCompositePK:      len(m.CompositePKFields) > 1,
 	}
 
