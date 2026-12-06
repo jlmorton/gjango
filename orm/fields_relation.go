@@ -1,11 +1,13 @@
 package orm
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/conn"
 	"github.com/go-django-orm/go-django-orm/db/dberr"
 	"github.com/go-django-orm/go-django-orm/db/types"
 )
@@ -741,6 +743,52 @@ func (f *ManyToManyField) ForeignRelatedFields() []Field {
 }
 
 func (f *ManyToManyField) RelatedFields() [][2]Field { return nil }
+
+// GetChoices returns form/selection choices for this ManyToManyField, matching
+// Django's Field.get_choices(include_blank=...).
+func (f *ManyToManyField) GetChoices(ctx context.Context, db *conn.DB, includeBlank bool) ([]Choice, error) {
+	if len(f.Choices) > 0 {
+		out := make([]Choice, 0, len(f.Choices)+1)
+		if includeBlank {
+			out = append(out, Choice{Value: "", Label: "---------"})
+		}
+		out = append(out, f.Choices...)
+		return out, nil
+	}
+	if f.TargetMeta == nil {
+		return nil, dberr.NewFieldError(fmt.Sprintf("ManyToManyField %q has no TargetMeta", f.FieldName), nil)
+	}
+	_, toFK := f.throughLinkFields()
+	var targetField Field
+	if toFK != nil {
+		targetField = toFK.resolveTargetField()
+	}
+	if targetField == nil {
+		targetField = f.TargetMeta.PK
+	}
+	objs, err := NewManager[Model](db, f.TargetMeta).All().Fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Choice, 0, len(objs)+1)
+	if includeBlank {
+		out = append(out, Choice{Value: "", Label: "---------"})
+	}
+	for _, obj := range objs {
+		val := obj.PK()
+		if targetField != nil {
+			if fv, ferr := obj.GetFieldValue(targetField.Attname()); ferr == nil {
+				if u, isNil, uerr := unwrapValue(fv); uerr == nil && !isNil {
+					val = u
+				} else {
+					val = fv
+				}
+			}
+		}
+		out = append(out, Choice{Value: val, Label: fmt.Sprint(obj)})
+	}
+	return out, nil
+}
 
 func (f *ManyToManyField) throughLinkFields() (fromFK, toFK *ForeignKey) {
 	if f.Through == nil {

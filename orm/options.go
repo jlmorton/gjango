@@ -204,6 +204,16 @@ func (m *ModelMeta) GetAnyField(name string) (any, error) {
 			return rel, nil
 		}
 	}
+	for _, p := range m.GetParentList() {
+		if p == nil {
+			continue
+		}
+		for _, rel := range p.RelatedObjects {
+			if name != "" && (rel.QueryName() == name || rel.AccessorName() == name) {
+				return rel, nil
+			}
+		}
+	}
 	return nil, dberr.NewFieldDoesNotExistError(m.ObjectName, name, "", nil)
 }
 

@@ -787,6 +787,26 @@ func (m *ManyRelatedManager) addItems(ctx context.Context, srcFK, tgtFK *Foreign
 	}
 
 	if len(toInsert) > 0 {
+		if !m.through.AutoCreated {
+			for _, f := range m.through.LocalConcreteFields {
+				if f == srcFK || f == tgtFK || f.IsPrimaryKey() || f.IsAutoCreated() || f.IsNull() || f.HasDefault() || f.HasDBDefault() {
+					continue
+				}
+				if _, ok := GetRegisteredDefault(m.through.Label(), f.Name()); ok {
+					continue
+				}
+				if _, ok := GetRegisteredDefault(m.through.LabelLower(), f.Name()); ok {
+					continue
+				}
+				if _, ok := resolvedDefaults[f.Name()]; ok {
+					continue
+				}
+				if _, ok := resolvedDefaults[f.Attname()]; ok {
+					continue
+				}
+				return dberr.NewIntegrityError(fmt.Sprintf("NOT NULL constraint failed: %s.%s", m.through.DBTable, f.Column()), nil)
+			}
+		}
 		rows := make([]Model, 0, len(toInsert))
 		for _, tid := range toInsert {
 			row := newModelForMeta(m.through)
