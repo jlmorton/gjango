@@ -139,6 +139,7 @@ type ModelMeta struct {
 	LocalFields        []Field
 	LocalConcreteFields []Field
 	ManyToMany         []*ManyToManyField
+	LocalManyToMany    []*ManyToManyField
 	RelatedObjects          []ReverseRelation
 	ReverseManyToMany       []*ManyToManyRel
 	GenericRelations        []*GenericRelation
@@ -175,6 +176,7 @@ type ModelMeta struct {
 	PropertySetters        map[string]func(model Model, val any) error
 	DefaultManagerFilter   func(*QuerySet[Model]) *QuerySet[Model]
 	BaseManagerUsesDefault bool
+	GetByNaturalKeyFunc    func(ctx context.Context, db *conn.DB, args ...any) (Model, error)
 
 	ConcreteModel *ModelMeta
 	ProxyForModel *ModelMeta
@@ -952,6 +954,7 @@ func (m *ModelMeta) rebuildFieldCollections() {
 	var concrete []Field
 	var localConcrete []Field
 	var m2mList []*ManyToManyField
+	var m2mLocal []*ManyToManyField
 
 	seenGR := make(map[string]struct{})
 	var allGRs []*GenericRelation
@@ -1025,6 +1028,9 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		if f.IsManyToMany() {
 			if mf, ok := f.(*ManyToManyField); ok {
 				m2mList = append(m2mList, mf)
+				if isLocal {
+					m2mLocal = append(m2mLocal, mf)
+				}
 			}
 		} else if f.IsConcrete() {
 			concrete = append(concrete, f)
@@ -1117,6 +1123,7 @@ func (m *ModelMeta) rebuildFieldCollections() {
 	m.ConcreteFields = concrete
 	m.LocalConcreteFields = localConcrete
 	m.ManyToMany = m2mList
+	m.LocalManyToMany = m2mLocal
 
 	// Determine PK and AutoField; proxy models always match their concrete base's PK/AutoField.
 	if m.Proxy && m.ConcreteModel != nil && m.ConcreteModel != m {

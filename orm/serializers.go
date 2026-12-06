@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
@@ -18,9 +22,143 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// ErrDTDForbidden is returned when XML input contains a DOCTYPE declaration.
+var ErrDTDForbidden = errors.New("DTDForbidden: XML DTDs are not permitted")
+
 // NaturalKeyModel can be implemented by models supporting Django's natural_key() method.
 type NaturalKeyModel interface {
 	NaturalKey() ([]any, error)
+}
+
+// SerializerImpl defines an abstract serializer/deserializer implementation registered by format name.
+type SerializerImpl interface {
+	Format() string
+	IsPublic() bool
+	SerializeToWriter(w io.Writer, objs []Model, cfg SerializerConfig) error
+	DeserializeFromReader(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error)
+}
+
+type funcSerializer struct {
+	format string
+	public bool
+	ser    func(w io.Writer, objs []Model, cfg SerializerConfig) error
+	deser  func(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error)
+}
+
+func (f *funcSerializer) Format() string { return f.format }
+func (f *funcSerializer) IsPublic() bool { return f.public }
+func (f *funcSerializer) SerializeToWriter(w io.Writer, objs []Model, cfg SerializerConfig) error {
+	if f.ser == nil {
+		return dberr.NewSerializerDoesNotExistError(f.format, nil)
+	}
+	return f.ser(w, objs, cfg)
+}
+func (f *funcSerializer) DeserializeFromReader(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error) {
+	if f.deser == nil {
+		return nil, dberr.NewSerializerDoesNotExistError(f.format, nil)
+	}
+	return f.deser(r, cfg)
+}
+
+// NewFuncSerializer wraps serialize/deserialize functions as a SerializerImpl.
+func NewFuncSerializer(
+	format string,
+	public bool,
+	ser func(w io.Writer, objs []Model, cfg SerializerConfig) error,
+	deser func(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error),
+) SerializerImpl {
+	return &funcSerializer{
+		format: format,
+		public: public,
+		ser:    ser,
+		deser:  deser,
+	}
+}
+
+var (
+	serializerMu       sync.RWMutex
+	serializerRegistry = map[string]SerializerImpl{}
+)
+
+func init() {
+	registerBuiltinSerializers()
+}
+
+func registerBuiltinSerializers() {
+	serializerRegistry["json"] = NewFuncSerializer("json", true, serializeJSON, deserializeJSON)
+	serializerRegistry["jsonl"] = NewFuncSerializer("jsonl", true, serializeJSONL, deserializeJSONL)
+	serializerRegistry["xml"] = NewFuncSerializer("xml", true, serializeXML, deserializeXML)
+	serializerRegistry["python"] = NewFuncSerializer("python", false, nil, nil)
+}
+
+// RegisterSerializer registers a SerializerImpl for format.
+func RegisterSerializer(format string, impl SerializerImpl) {
+	serializerMu.Lock()
+	defer serializerMu.Unlock()
+	serializerRegistry[strings.ToLower(strings.TrimSpace(format))] = impl
+}
+
+// UnregisterSerializer removes a registered serializer format, returning SerializerDoesNotExistError if absent.
+func UnregisterSerializer(format string) error {
+	key := strings.ToLower(strings.TrimSpace(format))
+	serializerMu.Lock()
+	defer serializerMu.Unlock()
+	if _, ok := serializerRegistry[key]; !ok {
+		return dberr.NewSerializerDoesNotExistError(format, nil)
+	}
+	delete(serializerRegistry, key)
+	return nil
+}
+
+// GetSerializer returns the registered SerializerImpl for format or SerializerDoesNotExistError.
+func GetSerializer(format string) (SerializerImpl, error) {
+	key := strings.ToLower(strings.TrimSpace(format))
+	serializerMu.RLock()
+	defer serializerMu.RUnlock()
+	impl, ok := serializerRegistry[key]
+	if !ok || impl == nil {
+		return nil, dberr.NewSerializerDoesNotExistError(format, nil)
+	}
+	return impl, nil
+}
+
+// GetDeserializer returns the registered deserializer for format or SerializerDoesNotExistError.
+func GetDeserializer(format string) (SerializerImpl, error) {
+	return GetSerializer(format)
+}
+
+// GetSerializerFormats returns all registered serializer format names (including internal ones).
+func GetSerializerFormats() []string {
+	serializerMu.RLock()
+	defer serializerMu.RUnlock()
+	out := make([]string, 0, len(serializerRegistry))
+	for k := range serializerRegistry {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// GetPublicSerializerFormats returns public serializer format names.
+func GetPublicSerializerFormats() []string {
+	serializerMu.RLock()
+	defer serializerMu.RUnlock()
+	out := make([]string, 0, len(serializerRegistry))
+	for k, impl := range serializerRegistry {
+		if impl != nil && impl.IsPublic() {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ResetBuiltinSerializers restores the default built-in serializer registry (for test cleanup).
+func ResetBuiltinSerializers() {
+	serializerMu.Lock()
+	defer serializerMu.Unlock()
+	serializerRegistry = map[string]SerializerImpl{}
+	registerBuiltinSerializers()
 }
 
 // DeserializedObject mirrors django.core.serializers.base.DeserializedObject.
@@ -28,10 +166,20 @@ type DeserializedObject struct {
 	Object         Model
 	M2MData        map[string][]any
 	DeferredFields map[string]any
+	RawFields      map[string]any
+	Registry       *Registry
+}
+
+// String implements fmt.Stringer matching Django's "<DeserializedObject: app.Model(pk=...)>".
+func (d *DeserializedObject) String() string {
+	if d == nil || d.Object == nil || d.Object.ModelMeta() == nil {
+		return "<DeserializedObject: nil>"
+	}
+	return fmt.Sprintf("<DeserializedObject: %s(pk=%v)>", d.Object.ModelMeta().Label(), d.Object.PK())
 }
 
 // Save persists the deserialized object (using raw=true to bypass auto_now/auto_now_add/signals side effects
-// where appropriate) and applies any deferred fields and M2M relationships.
+// where appropriate) and applies any non-deferred M2M relationships.
 func (d *DeserializedObject) Save(ctx context.Context, db *conn.DB, opts ...SaveOption) error {
 	if d == nil || d.Object == nil {
 		return nil
@@ -65,13 +213,63 @@ func (d *DeserializedObject) SaveDeferredFields(ctx context.Context, db *conn.DB
 	if d == nil || d.Object == nil || len(d.DeferredFields) == 0 {
 		return nil
 	}
-	for k, v := range d.DeferredFields {
-		if err := d.Object.SetFieldValue(k, v); err != nil {
+	meta := d.Object.ModelMeta()
+	cfg := SerializerConfig{Registry: d.Registry, DB: db, Context: ctx}
+	saveScalar := false
+	for k, rawVal := range d.DeferredFields {
+		if m2m := findM2MField(meta, k); m2m != nil {
+			arr, ok := rawVal.([]any)
+			if !ok {
+				continue
+			}
+			pks := make([]any, 0, len(arr))
+			for _, elem := range arr {
+				resolved, rErr := resolveDeserializedRelTarget(m2m.TargetMeta, elem, cfg)
+				if rErr != nil {
+					return rErr
+				}
+				if m2m.TargetMeta != nil && m2m.TargetMeta.PK != nil {
+					conv, cErr := convertDeserializedScalar(m2m.TargetMeta.PK, resolved)
+					if cErr != nil {
+						return cErr
+					}
+					resolved = conv
+				}
+				pks = append(pks, resolved)
+			}
+			mgr, err := NewManyRelatedManager(db, d.Object, m2m)
+			if err != nil {
+				return err
+			}
+			if err := mgr.Set(ctx, pks); err != nil {
+				return err
+			}
+			continue
+		}
+		if f, fErr := meta.GetField(k); fErr == nil && f != nil {
+			if fk, isFK := asFK(f); isFK {
+				resolved, rErr := resolveDeserializedRelTarget(fk.TargetMeta, rawVal, cfg)
+				if rErr != nil {
+					return rErr
+				}
+				convFK, cErr := convertDeserializedScalar(f, resolved)
+				if cErr != nil {
+					return cErr
+				}
+				if err := d.Object.SetFieldValue(f.Attname(), convFK); err != nil {
+					return err
+				}
+				saveScalar = true
+				continue
+			}
+		}
+		if err := d.Object.SetFieldValue(k, rawVal); err != nil {
 			return err
 		}
+		saveScalar = true
 	}
 	d.DeferredFields = nil
-	if saveModel {
+	if saveModel && saveScalar {
 		return Save(ctx, db, d.Object, WithRaw())
 	}
 	return nil
@@ -79,15 +277,18 @@ func (d *DeserializedObject) SaveDeferredFields(ctx context.Context, db *conn.DB
 
 // SerializerConfig holds serialization/deserialization options.
 type SerializerConfig struct {
-	Fields                []string
-	HasFieldsFilter       bool
-	Indent                int
-	UseNaturalForeignKeys bool
-	UseNaturalPrimaryKeys bool
-	IgnoreNonexistent     bool
-	Registry              *Registry
-	DB                    *conn.DB
-	Context               context.Context
+	Fields                  []string
+	HasFieldsFilter         bool
+	Indent                  int
+	UseNaturalForeignKeys   bool
+	UseNaturalPrimaryKeys   bool
+	IgnoreNonexistent       bool
+	HandleForwardReferences bool
+	ProgressOutput          io.Writer
+	ObjectCount             int
+	Registry                *Registry
+	DB                      *conn.DB
+	Context                 context.Context
 }
 
 // SerializerOption configures Serialize / Deserialize.
@@ -101,7 +302,7 @@ func WithSerializerFields(fields ...string) SerializerOption {
 	}
 }
 
-// WithSerializerIndent configures JSON indentation.
+// WithSerializerIndent configures JSON/XML indentation.
 func WithSerializerIndent(indent int) SerializerOption {
 	return func(c *SerializerConfig) {
 		c.Indent = indent
@@ -126,6 +327,21 @@ func WithUseNaturalPrimaryKeys(enabled bool) SerializerOption {
 func WithIgnoreNonexistentFields(enabled bool) SerializerOption {
 	return func(c *SerializerConfig) {
 		c.IgnoreNonexistent = enabled
+	}
+}
+
+// WithHandleForwardReferences defers unresolved FK/M2M natural keys during deserialization.
+func WithHandleForwardReferences(enabled bool) SerializerOption {
+	return func(c *SerializerConfig) {
+		c.HandleForwardReferences = enabled
+	}
+}
+
+// WithSerializerProgressOutput configures progress bar output during serialization.
+func WithSerializerProgressOutput(w io.Writer, objectCount int) SerializerOption {
+	return func(c *SerializerConfig) {
+		c.ProgressOutput = w
+		c.ObjectCount = objectCount
 	}
 }
 
@@ -163,7 +379,52 @@ func buildSerializerConfig(opts []SerializerOption) SerializerConfig {
 	return cfg
 }
 
-// Serialize encodes objs into the requested Django serializer format ("json", "jsonl", "xml").
+// ProgressBar writes Django-compatible 50-dot serialization progress output.
+type ProgressBar struct {
+	output     io.Writer
+	totalCount int
+	prevDone   int
+}
+
+const progressBarWidth = 50
+
+func newProgressBar(output io.Writer, totalCount int) *ProgressBar {
+	return &ProgressBar{output: output, totalCount: totalCount}
+}
+
+func (p *ProgressBar) Update(count int) {
+	if p == nil || p.output == nil {
+		return
+	}
+	if count == 0 && p.totalCount > 0 {
+		return
+	}
+	perc := 0
+	if p.totalCount > 0 {
+		perc = count * 100 / p.totalCount
+		if perc > 100 {
+			perc = 100
+		}
+	} else {
+		perc = 100
+	}
+	done := perc * progressBarWidth / 100
+	if p.prevDone == 0 && count <= 1 {
+		_, _ = io.WriteString(p.output, "\n    [")
+	}
+	if done > p.prevDone {
+		_, _ = io.WriteString(p.output, strings.Repeat(".", done-p.prevDone))
+		p.prevDone = done
+	}
+	if count >= p.totalCount {
+		if p.prevDone < progressBarWidth {
+			_, _ = io.WriteString(p.output, strings.Repeat(".", progressBarWidth-p.prevDone))
+		}
+		_, _ = io.WriteString(p.output, "]\n")
+	}
+}
+
+// Serialize encodes objs into the requested Django serializer format ("json", "jsonl", "xml", or custom).
 func Serialize(format string, objs []Model, opts ...SerializerOption) (string, error) {
 	var buf bytes.Buffer
 	if err := SerializeToWriter(&buf, format, objs, opts...); err != nil {
@@ -174,17 +435,12 @@ func Serialize(format string, objs []Model, opts ...SerializerOption) (string, e
 
 // SerializeToWriter writes serialized objs to w in the requested format.
 func SerializeToWriter(w io.Writer, format string, objs []Model, opts ...SerializerOption) error {
-	cfg := buildSerializerConfig(opts)
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "json":
-		return serializeJSON(w, objs, cfg)
-	case "jsonl":
-		return serializeJSONL(w, objs, cfg)
-	case "xml":
-		return serializeXML(w, objs, cfg)
-	default:
-		return dberr.NewSerializerDoesNotExistError(format, nil)
+	impl, err := GetSerializer(format)
+	if err != nil {
+		return err
 	}
+	cfg := buildSerializerConfig(opts)
+	return impl.SerializeToWriter(w, objs, cfg)
 }
 
 // Deserialize decodes serialized bytes in the given format into DeserializedObjects.
@@ -194,17 +450,12 @@ func Deserialize(format string, data []byte, opts ...SerializerOption) ([]*Deser
 
 // DeserializeFromReader decodes serialized data from r in the given format.
 func DeserializeFromReader(r io.Reader, format string, opts ...SerializerOption) ([]*DeserializedObject, error) {
-	cfg := buildSerializerConfig(opts)
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "json":
-		return deserializeJSON(r, cfg)
-	case "jsonl":
-		return deserializeJSONL(r, cfg)
-	case "xml":
-		return deserializeXML(r, cfg)
-	default:
-		return nil, dberr.NewSerializerDoesNotExistError(format, nil)
+	impl, err := GetDeserializer(format)
+	if err != nil {
+		return nil, err
 	}
+	cfg := buildSerializerConfig(opts)
+	return impl.DeserializeFromReader(r, cfg)
 }
 
 type orderedKV struct {
@@ -224,7 +475,7 @@ func shouldSerializeField(fieldName string, cfg SerializerConfig) bool {
 	return false
 }
 
-func serializeFieldVal(f Field, raw any, cfg SerializerConfig, isXML bool) (any, bool, error) {
+func serializeFieldVal(obj Model, f Field, raw any, cfg SerializerConfig, isXML bool) (any, bool, error) {
 	u, isNil, err := unwrapValue(raw)
 	if err != nil {
 		return nil, false, err
@@ -236,13 +487,23 @@ func serializeFieldVal(f Field, raw any, cfg SerializerConfig, isXML bool) (any,
 		if isGoZeroValue(u) && f.IsNull() {
 			return nil, true, nil
 		}
-		if cfg.UseNaturalForeignKeys && fk.TargetMeta != nil && cfg.DB != nil {
-			// Check if target implements NaturalKeyModel
-			if target, qErr := NewQuerySet[Model](cfg.DB, fk.TargetMeta).Filter(KV{"pk": u}).First(cfg.Context); qErr == nil && target != nil {
-				if nk, okNK := target.(NaturalKeyModel); okNK {
-					keyVals, nkErr := nk.NaturalKey()
-					if nkErr == nil {
-						return keyVals, false, nil
+		if cfg.UseNaturalForeignKeys && targetMetaHasNaturalKey(fk.TargetMeta) {
+			// Check cached object on state first (avoids superfluous queries).
+			if cached, okCached := obj.State().GetCachedField(f.Name()); okCached {
+				if targetObj, isModel := cached.(Model); isModel && !isNilModel(targetObj) {
+					if nk, okNK := targetObj.(NaturalKeyModel); okNK {
+						if keyVals, nkErr := nk.NaturalKey(); nkErr == nil {
+							return keyVals, false, nil
+						}
+					}
+				}
+			}
+			if cfg.DB != nil {
+				if target, qErr := NewQuerySet[Model](cfg.DB, fk.TargetMeta).Filter(KV{"pk": u}).First(cfg.Context); qErr == nil && target != nil {
+					if nk, okNK := target.(NaturalKeyModel); okNK {
+						if keyVals, nkErr := nk.NaturalKey(); nkErr == nil {
+							return keyVals, false, nil
+						}
 					}
 				}
 			}
@@ -310,31 +571,52 @@ func serializeFieldVal(f Field, raw any, cfg SerializerConfig, isXML bool) (any,
 	return u, false, nil
 }
 
+func targetMetaHasNaturalKey(meta *ModelMeta) bool {
+	if meta == nil || meta.New == nil {
+		return false
+	}
+	_, ok := meta.New().(NaturalKeyModel)
+	return ok
+}
+
 func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string, any, bool, []orderedKV, []orderedKV, error) {
 	if obj == nil || obj.ModelMeta() == nil {
 		return "", nil, false, nil, nil, dberr.NewInterfaceError("cannot serialize nil model", nil)
 	}
 	meta := obj.ModelMeta()
 	modelLabel := meta.LabelLower()
+	concrete := meta.GetConcreteModel()
+	if concrete == nil {
+		concrete = meta
+	}
 
 	hasPK := true
 	var pkVal any
-	if meta.PK != nil {
-		val, err := obj.GetFieldValue(meta.PK.Attname())
+	pkField := concrete.PK
+	if pkField == nil {
+		pkField = meta.PK
+	}
+	if pkField != nil {
+		val, err := obj.GetFieldValue(pkField.Attname())
 		if err != nil {
 			return "", nil, false, nil, nil, err
 		}
 		u, isNil, _ := unwrapValue(val)
-		if isNil || (meta.PK.IsAutoCreated() && isGoZeroValue(u)) {
-			hasPK = false
+		if isNil || (pkField.IsAutoCreated() && isGoZeroValue(u)) {
 			pkVal = nil
 		} else {
 			pkVal = u
 		}
 		if cfg.UseNaturalPrimaryKeys {
-			if _, okNK := obj.(NaturalKeyModel); okNK {
-				hasPK = false
-				pkVal = nil
+			hasParentLink := false
+			if fk, isFK := asFK(pkField); isFK && fk.ParentLink {
+				hasParentLink = true
+			}
+			if !hasParentLink {
+				if _, okNK := obj.(NaturalKeyModel); okNK {
+					hasPK = false
+					pkVal = nil
+				}
 			}
 		}
 	} else {
@@ -342,7 +624,7 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 	}
 
 	var scalarFields []orderedKV
-	for _, f := range meta.ConcreteFields {
+	for _, f := range concrete.LocalConcreteFields {
 		if f.IsPrimaryKey() {
 			continue
 		}
@@ -352,11 +634,14 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 		if !shouldSerializeField(f.Name(), cfg) {
 			continue
 		}
+		if obj.State().IsDeferred(f.Attname()) {
+			continue
+		}
 		raw, err := obj.GetFieldValue(f.Attname())
 		if err != nil {
 			continue
 		}
-		val, isNull, err := serializeFieldVal(f, raw, cfg, isXML)
+		val, isNull, err := serializeFieldVal(obj, f, raw, cfg, isXML)
 		if err != nil {
 			return "", nil, false, nil, nil, err
 		}
@@ -368,16 +653,40 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 	}
 
 	var m2mFields []orderedKV
-	if cfg.DB != nil && hasPK {
-		for _, m2m := range meta.ManyToMany {
-			if m2m.NoSerialize || !shouldSerializeField(m2m.Name(), cfg) {
-				continue
+	hasSavedPK := pkVal != nil
+	for _, m2m := range concrete.LocalManyToMany {
+		if m2m == nil {
+			continue
+		}
+		if m2m.NoSerialize || !shouldSerializeField(m2m.Name(), cfg) {
+			continue
+		}
+		if prefetched, okPref := obj.State().Prefetched(m2m.Name()); okPref {
+			items := make([]any, 0, len(prefetched))
+			for _, relObj := range prefetched {
+				if cfg.UseNaturalForeignKeys {
+					if nk, okNK := relObj.(NaturalKeyModel); okNK {
+						if keyVals, nkErr := nk.NaturalKey(); nkErr == nil {
+							items = append(items, keyVals)
+							continue
+						}
+					}
+				}
+				items = append(items, relObj.PK())
 			}
+			m2mFields = append(m2mFields, orderedKV{Key: m2m.Name(), Value: items})
+			continue
+		}
+		if cfg.DB != nil && hasSavedPK {
 			mgr, err := NewManyRelatedManager(cfg.DB, obj, m2m)
 			if err != nil {
 				return "", nil, false, nil, nil, err
 			}
-			related, err := mgr.All().Fetch(cfg.Context)
+			qs := mgr.All()
+			if !cfg.UseNaturalForeignKeys || !targetMetaHasNaturalKey(m2m.TargetMeta) {
+				qs = qs.Only("pk")
+			}
+			related, err := qs.Fetch(cfg.Context)
 			if err != nil {
 				return "", nil, false, nil, nil, err
 			}
@@ -405,7 +714,7 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 // UTC represented with "Z", naive without offset.
 func formatDateTimeJSON(t time.Time) string {
 	us := t.Nanosecond() / 1000
-	base := t.Format("2006-01-02T15:04:05")
+	base := fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d", t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	if us != 0 {
 		ms := us / 1000
 		base += fmt.Sprintf(".%03d", ms)
@@ -414,9 +723,6 @@ func formatDateTimeJSON(t time.Time) string {
 		return base
 	}
 	_, offset := t.Zone()
-	if offset == 0 && t.Location() == time.UTC {
-		return base + "Z"
-	}
 	if offset == 0 {
 		return base + "Z"
 	}
@@ -434,7 +740,7 @@ func formatDateTimeJSON(t time.Time) string {
 // Full microsecond precision (.uuuuuu) if non-zero, "+00:00" for UTC, no offset for naive.
 func formatDateTimeXML(t time.Time) string {
 	us := t.Nanosecond() / 1000
-	base := t.Format("2006-01-02T15:04:05")
+	base := fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d", t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	if us != 0 {
 		base += fmt.Sprintf(".%06d", us)
 	}
@@ -459,7 +765,6 @@ func parseSerializedDateTime(s string) (time.Time, error) {
 	}
 	hasTZ := strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "z")
 	if !hasTZ {
-		// Check for +HH:MM or -HH:MM after time part ('T' or ' ')
 		if idx := strings.IndexAny(s, "Tt "); idx >= 0 {
 			tail := s[idx+1:]
 			if strings.ContainsAny(tail, "+-") {
@@ -536,6 +841,45 @@ func formatDurationISO(d types.Duration) string {
 	return sb.String()
 }
 
+func marshalJSONNoEscape(v any, indentPrefix string, indent int) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if indent > 0 {
+		if arr, ok := v.([]any); ok {
+			if len(arr) == 0 {
+				return []byte("[]"), nil
+			}
+			var ab bytes.Buffer
+			ab.WriteString("[\n")
+			elemPad := indentPrefix + strings.Repeat(" ", indent)
+			for i, elem := range arr {
+				if i > 0 {
+					ab.WriteString(",\n")
+				}
+				ab.WriteString(elemPad)
+				eb, err := marshalJSONNoEscape(elem, elemPad, indent)
+				if err != nil {
+					return nil, err
+				}
+				ab.Write(eb)
+			}
+			ab.WriteByte('\n')
+			ab.WriteString(indentPrefix)
+			ab.WriteByte(']')
+			return ab.Bytes(), nil
+		}
+	}
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	b := buf.Bytes()
+	if len(b) > 0 && b[len(b)-1] == '\n' {
+		b = b[:len(b)-1]
+	}
+	return b, nil
+}
+
 func marshalOrderedDumpObject(modelLabel string, pkVal any, hasPK bool, fields []orderedKV, indent int) ([]byte, error) {
 	var buf bytes.Buffer
 	sepColon := ": "
@@ -550,14 +894,14 @@ func marshalOrderedDumpObject(modelLabel string, pkVal any, hasPK bool, fields [
 	}
 	buf.WriteString(`"model"`)
 	buf.WriteString(sepColon)
-	mb, _ := json.Marshal(modelLabel)
+	mb, _ := marshalJSONNoEscape(modelLabel, "", 0)
 	buf.Write(mb)
 
 	if hasPK {
 		buf.WriteString(sepComma)
 		buf.WriteString(`"pk"`)
 		buf.WriteString(sepColon)
-		pb, err := json.Marshal(pkVal)
+		pb, err := marshalJSONNoEscape(pkVal, "", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -568,23 +912,23 @@ func marshalOrderedDumpObject(modelLabel string, pkVal any, hasPK bool, fields [
 	buf.WriteString(`"fields"`)
 	buf.WriteString(sepColon)
 	buf.WriteByte('{')
+	fieldPad := strings.Repeat(" ", indent*2)
 	for i, kv := range fields {
 		if i > 0 {
-			buf.WriteString(", ")
+			if indent > 0 {
+				buf.WriteString(",\n")
+				buf.WriteString(fieldPad)
+			} else {
+				buf.WriteString(", ")
+			}
 		} else if indent > 0 {
 			buf.WriteByte('\n')
-			buf.WriteString(strings.Repeat(" ", indent*2))
+			buf.WriteString(fieldPad)
 		}
-		if i > 0 && indent > 0 {
-			// Replace ", " with ",\n" + indent*2
-			buf.Truncate(buf.Len() - 2)
-			buf.WriteString(",\n")
-			buf.WriteString(strings.Repeat(" ", indent*2))
-		}
-		kb, _ := json.Marshal(kv.Key)
+		kb, _ := marshalJSONNoEscape(kv.Key, "", 0)
 		buf.Write(kb)
 		buf.WriteString(sepColon)
-		vb, err := json.Marshal(kv.Value)
+		vb, err := marshalJSONNoEscape(kv.Value, fieldPad, indent)
 		if err != nil {
 			return nil, err
 		}
@@ -603,6 +947,14 @@ func marshalOrderedDumpObject(modelLabel string, pkVal any, hasPK bool, fields [
 }
 
 func serializeJSON(w io.Writer, objs []Model, cfg SerializerConfig) error {
+	var pb *ProgressBar
+	if cfg.ProgressOutput != nil {
+		total := cfg.ObjectCount
+		if total == 0 {
+			total = len(objs)
+		}
+		pb = newProgressBar(cfg.ProgressOutput, total)
+	}
 	if _, err := io.WriteString(w, "["); err != nil {
 		return err
 	}
@@ -634,6 +986,12 @@ func serializeJSON(w io.Writer, objs []Model, cfg SerializerConfig) error {
 		if _, err := w.Write(objBytes); err != nil {
 			return err
 		}
+		if pb != nil {
+			pb.Update(i + 1)
+		}
+	}
+	if pb != nil && len(objs) == 0 {
+		pb.Update(0)
 	}
 	if cfg.Indent > 0 {
 		if _, err := io.WriteString(w, "\n]\n"); err != nil {
@@ -648,7 +1006,15 @@ func serializeJSON(w io.Writer, objs []Model, cfg SerializerConfig) error {
 }
 
 func serializeJSONL(w io.Writer, objs []Model, cfg SerializerConfig) error {
-	for _, obj := range objs {
+	var pb *ProgressBar
+	if cfg.ProgressOutput != nil {
+		total := cfg.ObjectCount
+		if total == 0 {
+			total = len(objs)
+		}
+		pb = newProgressBar(cfg.ProgressOutput, total)
+	}
+	for i, obj := range objs {
 		modelLabel, pkVal, hasPK, scalarFields, m2mFields, err := extractModelDumpFields(obj, cfg, false)
 		if err != nil {
 			return err
@@ -664,15 +1030,14 @@ func serializeJSONL(w io.Writer, objs []Model, cfg SerializerConfig) error {
 		if _, err := io.WriteString(w, "\n"); err != nil {
 			return err
 		}
+		if pb != nil {
+			pb.Update(i + 1)
+		}
+	}
+	if pb != nil && len(objs) == 0 {
+		pb.Update(0)
 	}
 	return nil
-}
-
-type rawSerializedRecord struct {
-	Model  string         `json:"model"`
-	PK     any            `json:"pk"`
-	HasPK  bool           `json:"-"`
-	Fields map[string]any `json:"fields"`
 }
 
 func deserializeJSON(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error) {
@@ -711,6 +1076,27 @@ func deserializeJSONL(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject,
 	return buildDeserializedObjects(items, cfg)
 }
 
+func formatDeserValueRepr(val any) string {
+	switch v := val.(type) {
+	case []any:
+		parts := make([]string, len(v))
+		for i, item := range v {
+			parts[i] = fmt.Sprintf("'%v'", item)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	default:
+		return fmt.Sprintf("%v", val)
+	}
+}
+
+func withDeserData(modelLabel string, pk any, fieldVal any, cause error) error {
+	msg := fmt.Sprintf("(%s:pk=%v)", modelLabel, pk)
+	if fieldVal != nil {
+		msg = fmt.Sprintf("(%s:pk=%v) field_value was '%s'", modelLabel, pk, formatDeserValueRepr(fieldVal))
+	}
+	return dberr.NewDeserializationError(msg, cause)
+}
+
 func buildDeserializedObjects(items []map[string]any, cfg SerializerConfig) ([]*DeserializedObject, error) {
 	out := make([]*DeserializedObject, 0, len(items))
 	for _, item := range items {
@@ -737,10 +1123,10 @@ func buildDeserializedObjects(items []map[string]any, cfg SerializerConfig) ([]*
 		if hasPK && meta.PK != nil && pkVal != nil {
 			convPK, cErr := convertDeserializedScalar(meta.PK, pkVal)
 			if cErr != nil {
-				return nil, dberr.NewDeserializationError("invalid primary key", cErr)
+				return nil, withDeserData(modelLabel, pkVal, nil, cErr)
 			}
 			if err := inst.SetFieldValue(meta.PK.Attname(), convPK); err != nil {
-				return nil, dberr.NewDeserializationError("failed setting pk", err)
+				return nil, withDeserData(modelLabel, pkVal, nil, err)
 			}
 		}
 
@@ -749,21 +1135,38 @@ func buildDeserializedObjects(items []map[string]any, cfg SerializerConfig) ([]*
 			return nil, dberr.NewDeserializationError("missing or invalid 'fields' object", nil)
 		}
 		m2mData := make(map[string][]any)
+		deferredFields := make(map[string]any)
 		for fieldName, val := range fieldsRaw {
 			if m2m := findM2MField(meta, fieldName); m2m != nil {
 				arr, ok := val.([]any)
 				if !ok {
-					return nil, dberr.NewDeserializationError(fmt.Sprintf("invalid M2M value for %s", fieldName), nil)
+					return nil, withDeserData(modelLabel, pkVal, val, fmt.Errorf("M2M value for %s is not iterable", fieldName))
 				}
 				pks := make([]any, 0, len(arr))
+				deferred := false
 				for _, elem := range arr {
 					resolved, rErr := resolveDeserializedRelTarget(m2m.TargetMeta, elem, cfg)
 					if rErr != nil {
-						return nil, rErr
+						if cfg.HandleForwardReferences {
+							deferred = true
+							break
+						}
+						return nil, withDeserData(modelLabel, pkVal, elem, rErr)
+					}
+					if m2m.TargetMeta != nil && m2m.TargetMeta.PK != nil {
+						convElem, cErr := convertDeserializedScalar(m2m.TargetMeta.PK, resolved)
+						if cErr != nil {
+							return nil, withDeserData(modelLabel, pkVal, elem, cErr)
+						}
+						resolved = convElem
 					}
 					pks = append(pks, resolved)
 				}
-				m2mData[fieldName] = pks
+				if deferred {
+					deferredFields[fieldName] = val
+				} else {
+					m2mData[fieldName] = pks
+				}
 				continue
 			}
 
@@ -777,38 +1180,48 @@ func buildDeserializedObjects(items []map[string]any, cfg SerializerConfig) ([]*
 			if fk, isFK := asFK(f); isFK {
 				if val == nil {
 					if err := inst.SetFieldValue(f.Attname(), nil); err != nil {
-						return nil, dberr.NewDeserializationError("failed setting nil FK", err)
+						return nil, withDeserData(modelLabel, pkVal, val, err)
 					}
 					continue
 				}
 				resolved, rErr := resolveDeserializedRelTarget(fk.TargetMeta, val, cfg)
 				if rErr != nil {
-					return nil, rErr
+					if cfg.HandleForwardReferences {
+						deferredFields[fieldName] = val
+						continue
+					}
+					return nil, withDeserData(modelLabel, pkVal, val, rErr)
 				}
 				convFK, cErr := convertDeserializedScalar(f, resolved)
 				if cErr != nil {
-					return nil, dberr.NewDeserializationError(fmt.Sprintf("invalid FK value for %s", fieldName), cErr)
+					return nil, withDeserData(modelLabel, pkVal, val, cErr)
 				}
 				if err := inst.SetFieldValue(f.Attname(), convFK); err != nil {
-					return nil, dberr.NewDeserializationError("failed setting FK", err)
+					return nil, withDeserData(modelLabel, pkVal, val, err)
 				}
 				continue
 			}
 
 			convVal, cErr := convertDeserializedScalar(f, val)
 			if cErr != nil {
-				return nil, dberr.NewDeserializationError(fmt.Sprintf("invalid value for %s", fieldName), cErr)
+				return nil, withDeserData(modelLabel, pkVal, val, cErr)
 			}
 			if err := inst.SetFieldValue(f.Attname(), convVal); err != nil {
-				return nil, dberr.NewDeserializationError(fmt.Sprintf("failed setting field %s", fieldName), err)
+				return nil, withDeserData(modelLabel, pkVal, val, err)
 			}
 		}
 		if len(m2mData) == 0 {
 			m2mData = nil
 		}
+		if len(deferredFields) == 0 {
+			deferredFields = nil
+		}
 		out = append(out, &DeserializedObject{
-			Object:  inst,
-			M2MData: m2mData,
+			Object:         inst,
+			M2MData:        m2mData,
+			DeferredFields: deferredFields,
+			RawFields:      fieldsRaw,
+			Registry:       cfg.Registry,
 		})
 	}
 	return out, nil
@@ -827,9 +1240,18 @@ func findM2MField(meta *ModelMeta, name string) *ManyToManyField {
 }
 
 func resolveDeserializedRelTarget(targetMeta *ModelMeta, raw any, cfg SerializerConfig) (any, error) {
-	if arr, isArr := raw.([]any); isArr && targetMeta != nil && cfg.DB != nil {
-		// Natural key lookup if registered on targetMeta
-		_ = arr
+	if arr, isArr := raw.([]any); isArr {
+		if targetMeta == nil || targetMeta.GetByNaturalKeyFunc == nil || cfg.DB == nil {
+			return nil, fmt.Errorf("cannot resolve natural key %v for %v", arr, targetMeta)
+		}
+		target, err := targetMeta.GetByNaturalKeyFunc(cfg.Context, cfg.DB, arr...)
+		if err != nil || target == nil {
+			if err == nil {
+				err = dberr.NewDoesNotExistError(targetMeta.ObjectName, "matching natural key does not exist", nil)
+			}
+			return nil, err
+		}
+		return target.PK(), nil
 	}
 	if n, ok := raw.(json.Number); ok {
 		if i, err := n.Int64(); err == nil {
@@ -891,6 +1313,7 @@ func convertDeserializedScalar(f Field, val any) (any, error) {
 			case "false", "f", "0":
 				return false, nil
 			}
+			return nil, fmt.Errorf("invalid boolean %q", s)
 		}
 	case *AutoField, *BigAutoField, *SmallAutoField, *IntegerField, *BigIntegerField, *SmallIntegerField, *PositiveIntegerField, *PositiveBigIntegerField, *PositiveSmallIntegerField:
 		if s, ok := val.(string); ok {
@@ -912,17 +1335,48 @@ func convertDeserializedScalar(f Field, val any) (any, error) {
 	return val, nil
 }
 
+func validateXMLControlChars(s string, meta *ModelMeta, fieldName string, pkVal any) error {
+	for i := 0; i < len(s); {
+		r, width := utf8.DecodeRuneInString(s[i:])
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+			objName := ""
+			if meta != nil {
+				objName = meta.ObjectName
+			}
+			return fmt.Errorf("%s.%s (pk:%v) contains unserializable characters", objName, fieldName, pkVal)
+		}
+		i += width
+	}
+	return nil
+}
+
 func serializeXML(w io.Writer, objs []Model, cfg SerializerConfig) error {
+	var pb *ProgressBar
+	if cfg.ProgressOutput != nil {
+		total := cfg.ObjectCount
+		if total == 0 {
+			total = len(objs)
+		}
+		pb = newProgressBar(cfg.ProgressOutput, total)
+	}
 	var buf bytes.Buffer
 	buf.WriteString(`<?xml version="1.0" encoding="utf-8"?>`)
 	buf.WriteByte('\n')
 	buf.WriteString(`<django-objects version="1.0">`)
-	for _, obj := range objs {
+	if cfg.Indent > 0 && len(objs) > 0 {
+		buf.WriteByte('\n')
+	}
+	ind1 := strings.Repeat(" ", cfg.Indent)
+	ind2 := strings.Repeat(" ", cfg.Indent*2)
+	for i, obj := range objs {
 		modelLabel, pkVal, hasPK, scalarFields, m2mFields, err := extractModelDumpFields(obj, cfg, true)
 		if err != nil {
 			return err
 		}
 		meta := obj.ModelMeta()
+		if cfg.Indent > 0 {
+			buf.WriteString(ind1)
+		}
 		buf.WriteString(`<object model="`)
 		_ = xml.EscapeText(&buf, []byte(modelLabel))
 		buf.WriteByte('"')
@@ -932,9 +1386,15 @@ func serializeXML(w io.Writer, objs []Model, cfg SerializerConfig) error {
 			buf.WriteByte('"')
 		}
 		buf.WriteByte('>')
+		if cfg.Indent > 0 && (len(scalarFields) > 0 || len(m2mFields) > 0) {
+			buf.WriteByte('\n')
+		}
 
 		for _, kv := range scalarFields {
 			f, _ := meta.GetField(kv.Key)
+			if cfg.Indent > 0 {
+				buf.WriteString(ind2)
+			}
 			buf.WriteString(`<field name="`)
 			_ = xml.EscapeText(&buf, []byte(kv.Key))
 			buf.WriteByte('"')
@@ -956,14 +1416,25 @@ func serializeXML(w io.Writer, objs []Model, cfg SerializerConfig) error {
 					buf.WriteString(`<None></None>`)
 				} else if arr, isArr := kv.Value.([]any); isArr {
 					for _, nat := range arr {
+						strVal := fmt.Sprint(nat)
+						if err := validateXMLControlChars(strVal, meta, kv.Key, pkVal); err != nil {
+							return err
+						}
 						buf.WriteString(`<natural>`)
-						_ = xml.EscapeText(&buf, []byte(fmt.Sprint(nat)))
+						_ = xml.EscapeText(&buf, []byte(strVal))
 						buf.WriteString(`</natural>`)
 					}
 				} else {
-					_ = xml.EscapeText(&buf, []byte(fmt.Sprint(kv.Value)))
+					strVal := fmt.Sprint(kv.Value)
+					if err := validateXMLControlChars(strVal, meta, kv.Key, pkVal); err != nil {
+						return err
+					}
+					_ = xml.EscapeText(&buf, []byte(strVal))
 				}
 				buf.WriteString(`</field>`)
+				if cfg.Indent > 0 {
+					buf.WriteByte('\n')
+				}
 				continue
 			}
 			fType := ""
@@ -976,9 +1447,16 @@ func serializeXML(w io.Writer, objs []Model, cfg SerializerConfig) error {
 			if kv.Value == nil {
 				buf.WriteString(`<None></None>`)
 			} else {
-				_ = xml.EscapeText(&buf, []byte(fmt.Sprint(kv.Value)))
+				strVal := fmt.Sprint(kv.Value)
+				if err := validateXMLControlChars(strVal, meta, kv.Key, pkVal); err != nil {
+					return err
+				}
+				_ = xml.EscapeText(&buf, []byte(strVal))
 			}
 			buf.WriteString(`</field>`)
+			if cfg.Indent > 0 {
+				buf.WriteByte('\n')
+			}
 		}
 
 		for _, kv := range m2mFields {
@@ -986,6 +1464,9 @@ func serializeXML(w io.Writer, objs []Model, cfg SerializerConfig) error {
 			toLabel := ""
 			if m2m != nil && m2m.TargetMeta != nil {
 				toLabel = m2m.TargetMeta.LabelLower()
+			}
+			if cfg.Indent > 0 {
+				buf.WriteString(ind2)
 			}
 			buf.WriteString(`<field name="`)
 			_ = xml.EscapeText(&buf, []byte(kv.Key))
@@ -1010,10 +1491,28 @@ func serializeXML(w io.Writer, objs []Model, cfg SerializerConfig) error {
 				}
 			}
 			buf.WriteString(`</field>`)
+			if cfg.Indent > 0 {
+				buf.WriteByte('\n')
+			}
+		}
+		if cfg.Indent > 0 {
+			buf.WriteString(ind1)
 		}
 		buf.WriteString(`</object>`)
+		if cfg.Indent > 0 {
+			buf.WriteByte('\n')
+		}
+		if pb != nil {
+			pb.Update(i + 1)
+		}
+	}
+	if pb != nil && len(objs) == 0 {
+		pb.Update(0)
 	}
 	buf.WriteString(`</django-objects>`)
+	if cfg.Indent > 0 {
+		buf.WriteByte('\n')
+	}
 	_, err := w.Write(buf.Bytes())
 	return err
 }
@@ -1050,6 +1549,13 @@ func deserializeXML(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, e
 		if err != nil {
 			return nil, dberr.NewDeserializationError("invalid XML", err)
 		}
+		if dir, ok := tok.(xml.Directive); ok {
+			upper := strings.ToUpper(strings.TrimSpace(string(dir)))
+			if strings.HasPrefix(upper, "DOCTYPE") {
+				return nil, dberr.NewDeserializationError("DTD forbidden", ErrDTDForbidden)
+			}
+			continue
+		}
 		se, ok := tok.(xml.StartElement)
 		if !ok || se.Name.Local != "object" {
 			continue
@@ -1064,7 +1570,6 @@ func deserializeXML(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, e
 				mo.HasPK = true
 			}
 		}
-		// Read fields until </object>
 		for {
 			ftok, err := dec.Token()
 			if err != nil {
