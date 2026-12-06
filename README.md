@@ -368,4 +368,4 @@ Optional environment variables:
 
 See [docs/PROGRESS.md](docs/PROGRESS.md) for the subsystem-by-subsystem tracker generated from the Django 5.2.20 AST inventory (122 ORM test apps / 7,542 test methods total).
 
-Currently, **86 / 122** Django ORM test suites (**3,327 / 7,542** test methods, with Lookups/Expressions/Aggregates, Relations/Inheritance/Prefetch, Transactions/Constraints/Indexes, and Fields subsystems **100% complete**), plus core runtime, backend, migration, codegen, and Python↔Go interop tests, are ported and passing on **both SQLite3 and live PostgreSQL** (with the remaining 36 Django test apps actively in progress).
+Currently, **115 / 122** Django ORM test suites (**5,690 / 7,542** test methods, with Core CRUD & QuerySet, Lookups/Expressions/Aggregates, Relations/Inheritance/Prefetch, Transactions/Constraints/Indexes, Fields, and Schema & Migrations subsystems **100% complete**), plus core runtime, backend, migration, codegen, and Python↔Go interop tests, are ported and passing on **both SQLite3 and live PostgreSQL** (with the final 7 Django test apps actively in progress).
