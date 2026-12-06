@@ -288,6 +288,7 @@ type fakeBackend struct {
 	ops      backend.Operations
 	features backend.Features
 	openErr  error
+	openFn   func(string) (*sql.DB, error)
 }
 
 type fakeOperations struct {
@@ -338,7 +339,12 @@ func newFakeBackend(releaseSavepoints, usesSavepoints, supportsTx bool) *fakeBac
 
 func (b *fakeBackend) Vendor() string                      { return "fakesql" }
 func (b *fakeBackend) DisplayName() string                 { return "FakeSQL" }
-func (b *fakeBackend) Open(string) (*sql.DB, error)        { return nil, b.openErr }
+func (b *fakeBackend) Open(dsn string) (*sql.DB, error) {
+	if b.openFn != nil {
+		return b.openFn(dsn)
+	}
+	return nil, b.openErr
+}
 func (b *fakeBackend) Operations() backend.Operations      { return b.ops }
 func (b *fakeBackend) Features() backend.Features          { return b.features }
 func (b *fakeBackend) SchemaEditor(backend.Executor) backend.SchemaEditor {
@@ -1166,5 +1172,60 @@ func TestOnCommitErrAndRobust(t *testing.T) {
 	// Subsequent Atomic has no leftover hooks.
 	if err := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(context.Context) error { return nil }); err != nil {
 		t.Fatalf("subsequent Atomic failed: %v", err)
+	}
+}
+
+func TestCloseInsideAtomicAndReconnect(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeDBStore()
+	b := newFakeBackend(true, true, true)
+	b.openFn = func(string) (*sql.DB, error) {
+		return sql.OpenDB(&fakeConnector{store: store}), nil
+	}
+	db, err := conn.Open("default", b, "mem://test")
+	if err != nil {
+		t.Fatalf("conn.Open failed: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	var hookRan bool
+	err = conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+		if _, err := db.ExecContext(txCtx, "PUT ?", "k1", "v1"); err != nil {
+			return err
+		}
+		conn.OnCommit(txCtx, db, func() {
+			hookRan = true
+		})
+		if err := db.Close(); err != nil {
+			return err
+		}
+		_, qErr := db.ExecContext(txCtx, "PUT ?", "k2", "v2")
+		if !errors.Is(qErr, dberr.ErrError) {
+			t.Fatalf("expected dberr.ErrError after db.Close(), got %v", qErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Atomic returned unexpected error: %v", err)
+	}
+	if hookRan {
+		t.Fatal("OnCommit hook must be cleared when db.Close() is called in transaction")
+	}
+	if len(store.snapshot()) != 0 {
+		t.Fatalf("expected uncommitted writes rolled back on close, got %v", store.snapshot())
+	}
+
+	if err := db.Reconnect(); err != nil {
+		t.Fatalf("db.Reconnect() failed: %v", err)
+	}
+	err = conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+		_, err := db.ExecContext(txCtx, "PUT ?", "k3", "v3")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("Atomic after Reconnect failed: %v", err)
+	}
+	if store.snapshot()["k3"] != "v3" {
+		t.Fatalf("expected k3=v3 after Reconnect, got %v", store.snapshot())
 	}
 }

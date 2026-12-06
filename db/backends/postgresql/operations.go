@@ -55,6 +55,20 @@ func (PostgresOperations) LastInsertID(ctx context.Context, exec backend.Executo
 	return id, nil
 }
 
+// SequenceResetSQL returns a PostgreSQL statement that synchronizes the serial or
+// identity sequence for tableName.pkColumn to the current maximum primary key value,
+// matching Django 5.2's postgresql/operations.py sequence_reset_sql().
+func (o PostgresOperations) SequenceResetSQL(tableName, pkColumn string) string {
+	qTable := o.QuoteName(tableName)
+	qCol := o.QuoteName(pkColumn)
+	escTable := strings.ReplaceAll(qTable, "'", "''")
+	escCol := strings.ReplaceAll(pkColumn, "'", "''")
+	return fmt.Sprintf(
+		"SELECT setval(pg_get_serial_sequence('%s', '%s'), COALESCE(MAX(%s), 1), MAX(%s) IS NOT NULL) FROM %s",
+		escTable, escCol, qCol, qCol, qTable,
+	)
+}
+
 // MaxNameLength returns 63, PostgreSQL's default NAMEDATALEN - 1 identifier limit.
 func (PostgresOperations) MaxNameLength() int {
 	return 63

@@ -805,7 +805,8 @@ func TestRawQuerySetTests(t *testing.T) {
 	tc.RunCtx("RawQuerySetTests/test_basic", func(t *testing.T, ctx context.Context, db *conn.DB) {
 		var b1 *Book
 		ormtest.AssertNumQueriesCtx(t, ctx, db, 2, func(ctx context.Context) error {
-			books, err := BookObjects(db).All().Raw("SELECT * FROM prefetch_related_book WHERE id = ?", book1.ID).PrefetchRelated("authors").Fetch(ctx)
+			q := fmt.Sprintf("SELECT * FROM prefetch_related_book WHERE id = %s", db.Operations().Placeholder(1))
+			books, err := BookObjects(db).All().Raw(q, book1.ID).PrefetchRelated("authors").Fetch(ctx)
 			if err != nil {
 				return err
 			}
@@ -825,7 +826,8 @@ func TestRawQuerySetTests(t *testing.T) {
 	tc.RunCtx("RawQuerySetTests/test_prefetch_before_raw", func(t *testing.T, ctx context.Context, db *conn.DB) {
 		var b1 *Book
 		ormtest.AssertNumQueriesCtx(t, ctx, db, 2, func(ctx context.Context) error {
-			books, err := BookObjects(db).PrefetchRelated("authors").Raw("SELECT * FROM prefetch_related_book WHERE id = ?", book1.ID).Fetch(ctx)
+			q := fmt.Sprintf("SELECT * FROM prefetch_related_book WHERE id = %s", db.Operations().Placeholder(1))
+			books, err := BookObjects(db).PrefetchRelated("authors").Raw(q, book1.ID).Fetch(ctx)
 			if err != nil {
 				return err
 			}

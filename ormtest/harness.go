@@ -85,6 +85,8 @@ type Config struct {
 	Registry *orm.Registry
 	// Models are additional ModelMeta definitions registered into Registry.
 	Models []*orm.ModelMeta
+	// ModelFilter optionally filters which models are included in schema creation/drop/flush.
+	ModelFilter func(b backend.Backend, m *orm.ModelMeta) bool
 }
 
 // Option customizes Config for NewTestCase, NewTransactionTestCase, and RunTestCase.
@@ -122,6 +124,13 @@ func WithAlias(alias string) Option {
 func WithModels(models ...*orm.ModelMeta) Option {
 	return func(c *Config) {
 		c.Models = append(c.Models, models...)
+	}
+}
+
+// WithModelFilter sets Config.ModelFilter.
+func WithModelFilter(fn func(b backend.Backend, m *orm.ModelMeta) bool) Option {
+	return func(c *Config) {
+		c.ModelFilter = fn
 	}
 }
 
@@ -200,9 +209,10 @@ func NewSuite(t *testing.T, cfg ...Config) *Suite {
 	if err != nil {
 		t.Fatal(err)
 	}
+	include := bindModelFilter(db, c.ModelFilter)
 	t.Cleanup(func() {
 		if b := db.Backend(); b != nil && b.Vendor() != "sqlite" {
-			_ = dropExistingManagedTables(context.Background(), db, reg)
+			_ = dropExistingManagedTablesFiltered(context.Background(), db, reg, include)
 		}
 		if closeErr := db.Close(); closeErr != nil {
 			t.Errorf("ormtest: close test db: %v", closeErr)
@@ -212,7 +222,7 @@ func NewSuite(t *testing.T, cfg ...Config) *Suite {
 	conns := conn.NewConnections()
 	conns.Add(db.Alias(), db)
 
-	if err := flushSchema(context.Background(), db, reg); err != nil {
+	if err := flushSchemaFiltered(context.Background(), db, reg, include); err != nil {
 		t.Fatalf("ormtest: CreateSchema failed: %v", err)
 	}
 
@@ -236,17 +246,17 @@ func (s *Suite) Registry() *orm.Registry { return s.reg }
 
 // CreateSchema creates all managed tables in the suite's registry.
 func (s *Suite) CreateSchema(ctx context.Context) error {
-	return orm.CreateSchema(ctx, s.db, s.reg)
+	return orm.CreateSchemaFiltered(ctx, s.db, s.reg, bindModelFilter(s.db, s.cfg.ModelFilter))
 }
 
 // DropSchema drops all managed tables in the suite's registry.
 func (s *Suite) DropSchema(ctx context.Context) error {
-	return orm.DropSchema(ctx, s.db, s.reg)
+	return orm.DropSchemaFiltered(ctx, s.db, s.reg, bindModelFilter(s.db, s.cfg.ModelFilter))
 }
 
 // Flush drops and recreates all managed tables in the suite's registry.
 func (s *Suite) Flush(ctx context.Context) error {
-	return flushSchema(ctx, s.db, s.reg)
+	return flushSchemaFiltered(ctx, s.db, s.reg, bindModelFilter(s.db, s.cfg.ModelFilter))
 }
 
 // TestCase returns a TestCase bound to t sharing the suite's DB and schema.
@@ -265,11 +275,12 @@ func (s *Suite) TestCase(t *testing.T) *TestCase {
 func (s *Suite) TransactionTestCase(t *testing.T) *TransactionTestCase {
 	t.Helper()
 	return &TransactionTestCase{
-		t:     t,
-		db:    s.db,
-		conns: s.conns,
-		reg:   s.reg,
-		ctx:   context.Background(),
+		t:           t,
+		db:          s.db,
+		conns:       s.conns,
+		reg:         s.reg,
+		ctx:         context.Background(),
+		modelFilter: s.cfg.ModelFilter,
 	}
 }
 
@@ -398,11 +409,12 @@ func (tc *TestCase) RunCtx(name string, fn func(t *testing.T, ctx context.Contex
 // and recreated after each subtest so real commits, rollbacks, manual
 // transactions, and OnCommit hooks can be tested in isolation.
 type TransactionTestCase struct {
-	t     *testing.T
-	db    *conn.DB
-	conns *conn.Connections
-	reg   *orm.Registry
-	ctx   context.Context
+	t           *testing.T
+	db          *conn.DB
+	conns       *conn.Connections
+	reg         *orm.Registry
+	ctx         context.Context
+	modelFilter func(backend.Backend, *orm.ModelMeta) bool
 }
 
 // NewTransactionTestCase opens a test DB, creates schema for reg once, and
@@ -439,7 +451,7 @@ func (ttc *TransactionTestCase) Ctx() context.Context {
 // Flush drops and recreates all managed tables for ttc.Registry().
 func (ttc *TransactionTestCase) Flush(t *testing.T) {
 	t.Helper()
-	if err := flushSchema(ttc.Ctx(), ttc.db, ttc.reg); err != nil {
+	if err := flushSchemaFiltered(ttc.Ctx(), ttc.db, ttc.reg, bindModelFilter(ttc.db, ttc.modelFilter)); err != nil {
 		t.Fatalf("ormtest: Flush failed: %v", err)
 	}
 }
@@ -473,12 +485,26 @@ func (ttc *TransactionTestCase) cleanupSubtest(t *testing.T) {
 			t.Errorf("ormtest: restore autocommit failed: %v", err)
 		}
 	}
-	if err := flushSchema(ctx, ttc.db, ttc.reg); err != nil {
+	if err := flushSchemaFiltered(ctx, ttc.db, ttc.reg, bindModelFilter(ttc.db, ttc.modelFilter)); err != nil {
 		t.Errorf("ormtest: flush schema failed: %v", err)
 	}
 }
 
+func bindModelFilter(db *conn.DB, fn func(backend.Backend, *orm.ModelMeta) bool) func(*orm.ModelMeta) bool {
+	if fn == nil || db == nil {
+		return nil
+	}
+	b := db.Backend()
+	return func(m *orm.ModelMeta) bool {
+		return fn(b, m)
+	}
+}
+
 func flushSchema(ctx context.Context, db *conn.DB, reg *orm.Registry) error {
+	return flushSchemaFiltered(ctx, db, reg, nil)
+}
+
+func flushSchemaFiltered(ctx context.Context, db *conn.DB, reg *orm.Registry, include func(*orm.ModelMeta) bool) error {
 	if db == nil {
 		return dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
@@ -505,22 +531,26 @@ func flushSchema(ctx context.Context, db *conn.DB, reg *orm.Registry) error {
 			_, _ = db.ExecContext(context.WithoutCancel(pinnedCtx), "PRAGMA foreign_keys = ON")
 		}()
 
-		if err := dropExistingManagedTables(pinnedCtx, db, reg); err != nil {
+		if err := dropExistingManagedTablesFiltered(pinnedCtx, db, reg, include); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(pinnedCtx, "PRAGMA foreign_keys = ON"); err != nil {
 			return err
 		}
-		return orm.CreateSchema(pinnedCtx, db, reg)
+		return orm.CreateSchemaFiltered(pinnedCtx, db, reg, include)
 	}
 
-	if err := dropExistingManagedTables(ctx, db, reg); err != nil {
+	if err := dropExistingManagedTablesFiltered(ctx, db, reg, include); err != nil {
 		return err
 	}
-	return orm.CreateSchema(ctx, db, reg)
+	return orm.CreateSchemaFiltered(ctx, db, reg, include)
 }
 
 func dropExistingManagedTables(ctx context.Context, db *conn.DB, reg *orm.Registry) error {
+	return dropExistingManagedTablesFiltered(ctx, db, reg, nil)
+}
+
+func dropExistingManagedTablesFiltered(ctx context.Context, db *conn.DB, reg *orm.Registry, include func(*orm.ModelMeta) bool) error {
 	var existing map[string]bool
 	if intro := db.Introspection(); intro != nil {
 		names, err := intro.TableNames(ctx, false)
@@ -539,6 +569,9 @@ func dropExistingManagedTables(ctx context.Context, db *conn.DB, reg *orm.Regist
 		if m.Abstract || m.Proxy || !m.Managed || m.DBTable == "" {
 			continue
 		}
+		if include != nil && !include(m) {
+			continue
+		}
 		if existing != nil && !existing[m.DBTable] {
 			allExist = false
 		}
@@ -552,7 +585,7 @@ func dropExistingManagedTables(ctx context.Context, db *conn.DB, reg *orm.Regist
 		return nil
 	}
 	if allExist {
-		return orm.DropSchema(ctx, db, reg)
+		return orm.DropSchemaFiltered(ctx, db, reg, include)
 	}
 	editor := db.SchemaEditor()
 	if editor == nil {

@@ -336,8 +336,28 @@ func (f *ForeignKey) resolveTargetField() Field {
 	return nil
 }
 
-func (f *ForeignKey) relTargetTypeName() string {
+func (f *ForeignKey) resolveLeafTargetField() Field {
 	tf := f.resolveTargetField()
+	seen := make(map[Field]struct{})
+	for tf != nil {
+		if _, ok := seen[tf]; ok {
+			break
+		}
+		seen[tf] = struct{}{}
+		switch rel := tf.(type) {
+		case *ForeignKey:
+			tf = rel.resolveTargetField()
+		case *OneToOneField:
+			tf = rel.resolveTargetField()
+		default:
+			return tf
+		}
+	}
+	return tf
+}
+
+func (f *ForeignKey) relTargetTypeName() string {
+	tf := f.resolveLeafTargetField()
 	if tf == nil {
 		return "IntegerField"
 	}
@@ -416,7 +436,7 @@ func (f *ForeignKey) PreSave(model Model, add bool) (any, error) {
 		return nil, err
 	}
 	if u, isNil, uerr := unwrapValue(val); uerr == nil && !isNil {
-		if tf := f.resolveTargetField(); tf != nil && tf.IsAutoField() && !f.HasDefault() && !f.HasDBDefault() {
+		if tf := f.resolveLeafTargetField(); tf != nil && tf.IsAutoField() && !f.HasDefault() && !f.HasDBDefault() {
 			if n, ok := normalizePKForCompare(u).(int64); ok && n == 0 {
 				return nil, nil
 			}
@@ -426,7 +446,7 @@ func (f *ForeignKey) PreSave(model Model, add bool) (any, error) {
 }
 
 func (f *ForeignKey) DBType(b backend.Backend) string {
-	tf := f.resolveTargetField()
+	tf := f.resolveLeafTargetField()
 	maxLen, maxDig, decPlaces := 0, 0, 0
 	if tf != nil {
 		if spec, err := tf.ColumnSpec(nil, b); err == nil {
@@ -441,9 +461,10 @@ func (f *ForeignKey) DBType(b backend.Backend) string {
 func (f *ForeignKey) ColumnSpec(reg *Registry, b backend.Backend) (backend.ColumnSpec, error) {
 	spec := f.buildColumnSpec(f, b)
 	tf := f.resolveTargetField()
+	leaf := f.resolveLeafTargetField()
 	spec.Type = f.relTargetTypeName()
-	if tf != nil {
-		if tfSpec, err := tf.ColumnSpec(reg, b); err == nil {
+	if leaf != nil {
+		if tfSpec, err := leaf.ColumnSpec(reg, b); err == nil {
 			spec.MaxLength = tfSpec.MaxLength
 			spec.MaxDigits = tfSpec.MaxDigits
 			spec.DecimalPlaces = tfSpec.DecimalPlaces

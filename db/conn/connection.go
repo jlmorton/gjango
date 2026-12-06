@@ -151,16 +151,18 @@ type DB struct {
 	alias   string
 	backend backend.Backend
 	sqlDB   *sql.DB
+	dsn     string
 
-	mu                          sync.Mutex
-	autocommit                  bool
-	manualConn                  *sql.Conn
-	manualState                 *txState
-	testState                   *txState
-	pinnedConn                  *sql.Conn
-	runCommitHooksOnAutocommit  bool
-	captures                    []*QueryCapture
-	closed                      bool
+	mu                         sync.Mutex
+	autocommit                 bool
+	manualConn                 *sql.Conn
+	manualState                *txState
+	testState                  *txState
+	activeTxs                  map[*txState]struct{}
+	pinnedConn                 *sql.Conn
+	runCommitHooksOnAutocommit bool
+	captures                   []*QueryCapture
+	closed                     bool
 }
 
 // Open opens a database connection pool using b.Open(dsn) and wraps it in a *DB.
@@ -175,7 +177,9 @@ func Open(alias string, b backend.Backend, dsn string) (*DB, error) {
 		}
 		return nil, err
 	}
-	return New(alias, b, sqlDB), nil
+	db := New(alias, b, sqlDB)
+	db.dsn = dsn
+	return db, nil
 }
 
 // New wraps an existing backend.Backend and *sql.DB in a *DB.
@@ -253,7 +257,7 @@ func (d *DB) TranslateError(err error) error {
 	return err
 }
 
-// Close closes any pinned/manual/test connections and the underlying *sql.DB pool.
+// Close closes any pinned/manual/test/active-tx connections and the underlying *sql.DB pool.
 func (d *DB) Close() error {
 	d.mu.Lock()
 	if d.closed {
@@ -269,10 +273,34 @@ func (d *DB) Close() error {
 	d.manualConn = nil
 	pinnedConn := d.pinnedConn
 	d.pinnedConn = nil
+	var activeTxs []*txState
+	for st := range d.activeTxs {
+		activeTxs = append(activeTxs, st)
+	}
+	d.activeTxs = nil
+	sqlDB := d.sqlDB
 	d.autocommit = true
 	d.mu.Unlock()
 
 	var errs []error
+	for _, st := range activeTxs {
+		if st == nil {
+			continue
+		}
+		st.mu.Lock()
+		c := st.conn
+		owns := st.ownsConn
+		st.conn = nil
+		st.onCommit = nil
+		st.needsRollback = true
+		st.closedByDB = true
+		st.mu.Unlock()
+		if owns && c != nil {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
 	if testState != nil {
 		testState.mu.Lock()
 		tc := testState.conn
@@ -280,6 +308,7 @@ func (d *DB) Close() error {
 		testState.onCommit = nil
 		testState.blocks = nil
 		testState.finished = true
+		testState.closedByDB = true
 		testState.mu.Unlock()
 		if tc != nil {
 			if err := tc.Close(); err != nil {
@@ -294,6 +323,7 @@ func (d *DB) Close() error {
 		manualState.onCommit = nil
 		manualState.blocks = nil
 		manualState.finished = true
+		manualState.closedByDB = true
 		manualState.mu.Unlock()
 		if mc != nil && mc != manualConn {
 			if err := mc.Close(); err != nil {
@@ -311,12 +341,87 @@ func (d *DB) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	if d.sqlDB != nil {
-		if err := d.sqlDB.Close(); err != nil {
+	if sqlDB != nil {
+		if err := sqlDB.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Reconnect reopens the underlying *sql.DB pool using the DSN provided to Open.
+// If the connection is already open, Reconnect is a no-op.
+func (d *DB) Reconnect() error {
+	if d == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	if d.backend == nil {
+		d.mu.Unlock()
+		return dberr.NewInterfaceError("cannot reconnect without backend", nil)
+	}
+	if d.dsn == "" {
+		d.mu.Unlock()
+		return dberr.NewInterfaceError("cannot reconnect without DSN", nil)
+	}
+	b := d.backend
+	dsn := d.dsn
+	d.mu.Unlock()
+
+	sqlDB, err := b.Open(dsn)
+	if err != nil {
+		if translated := b.TranslateError(err); translated != nil {
+			return translated
+		}
+		return err
+	}
+
+	d.mu.Lock()
+	if !d.closed {
+		d.mu.Unlock()
+		_ = sqlDB.Close()
+		return nil
+	}
+	d.sqlDB = sqlDB
+	d.closed = false
+	d.autocommit = true
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *DB) isClosed() bool {
+	if d == nil {
+		return true
+	}
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	return closed
+}
+
+func (d *DB) registerActiveTx(st *txState) {
+	if d == nil || st == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.activeTxs == nil {
+		d.activeTxs = make(map[*txState]struct{})
+	}
+	d.activeTxs[st] = struct{}{}
+	d.mu.Unlock()
+}
+
+func (d *DB) unregisterActiveTx(st *txState) {
+	if d == nil || st == nil {
+		return
+	}
+	d.mu.Lock()
+	delete(d.activeTxs, st)
+	d.mu.Unlock()
 }
 
 // StartCapture begins recording all queries executed on this DB until Stop is called.
@@ -527,6 +632,11 @@ func (d *DB) BeginTestTransaction(ctx context.Context) (context.Context, func() 
 // ExecContext executes a query that does not return rows, routing through any
 // active pinned connection in ctx or DB and enforcing NeedsRollback checks.
 func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if d.isClosed() {
+		err := dberr.NewInterfaceError("sql: database is closed", nil)
+		d.recordQuery(ctx, query, args, 0, err)
+		return nil, err
+	}
 	if err := d.ValidateNoBrokenTransaction(ctx); err != nil {
 		d.recordQuery(ctx, query, args, 0, err)
 		return nil, err
@@ -550,6 +660,11 @@ func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Re
 // QueryContext executes a query that returns rows, routing through any active
 // pinned connection in ctx or DB and enforcing NeedsRollback checks.
 func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if d.isClosed() {
+		err := dberr.NewInterfaceError("sql: database is closed", nil)
+		d.recordQuery(ctx, query, args, 0, err)
+		return nil, err
+	}
 	if err := d.ValidateNoBrokenTransaction(ctx); err != nil {
 		d.recordQuery(ctx, query, args, 0, err)
 		return nil, err
@@ -573,6 +688,11 @@ func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.
 // QueryRowContext executes a query expected to return at most one row, routing
 // through any active pinned connection in ctx or DB and enforcing NeedsRollback checks.
 func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if d.isClosed() {
+		err := dberr.NewInterfaceError("sql: database is closed", nil)
+		d.recordQuery(ctx, query, args, 0, err)
+		return errorRow(err)
+	}
 	if err := d.ValidateNoBrokenTransaction(ctx); err != nil {
 		d.recordQuery(ctx, query, args, 0, err)
 		return errorRow(err)
@@ -651,6 +771,9 @@ func (d *DB) execInternal(ctx context.Context, target sqlExecutor, query string,
 }
 
 func (d *DB) executorForContext(ctx context.Context) sqlExecutor {
+	if d.isClosed() {
+		return nil
+	}
 	if state := d.activeTxState(ctx); state != nil {
 		state.mu.Lock()
 		c := state.conn
@@ -666,6 +789,7 @@ func (d *DB) executorForContext(ctx context.Context) sqlExecutor {
 	d.mu.Lock()
 	mc := d.manualConn
 	pc := d.pinnedConn
+	sqlDB := d.sqlDB
 	d.mu.Unlock()
 	if mc != nil {
 		return mc
@@ -673,8 +797,8 @@ func (d *DB) executorForContext(ctx context.Context) sqlExecutor {
 	if pc != nil {
 		return pc
 	}
-	if d.sqlDB != nil {
-		return d.sqlDB
+	if sqlDB != nil {
+		return sqlDB
 	}
 	return nil
 }
@@ -752,6 +876,7 @@ type txState struct {
 	blocks        []atomicBlock
 	onCommit      []onCommitHook
 	finished      bool
+	closedByDB    bool
 }
 
 type txStateKey struct{}

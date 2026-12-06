@@ -694,6 +694,9 @@ func TestTransactions(t *testing.T) {
 		if f := db.Features(); f == nil || !f.TestDBAllowsMultipleConnections() {
 			t.Skip("skipping: backend does not support test_db_allows_multiple_connections")
 		}
+		t.Cleanup(func() {
+			_ = db.Reconnect()
+		})
 		err := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
 			if _, err := ReporterObjects(db).Create(txCtx, orm.KV{"first_name": "Archibald", "last_name": "Haddock"}); err != nil {
 				return err
@@ -703,7 +706,9 @@ func TestTransactions(t *testing.T) {
 			ormtest.AssertErrorIs(t, err, dberr.ErrError)
 			return nil
 		})
-		_ = err
+		ormtest.AssertNoError(t, err)
+		ormtest.AssertNoError(t, db.Reconnect())
+		assertReporters(t, ctx, db)
 	})
 
 	// 6. AtomicMySQLTests (1 test)

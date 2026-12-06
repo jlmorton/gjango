@@ -95,12 +95,14 @@ func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func
 		commitOnExit: true,
 		blocks:       []atomicBlock{{savepointID: ""}},
 	}
+	db.registerActiveTx(state)
 	txCtx := contextWithTxState(ctx, db, state)
 
 	panicked := true
 	var fnErr error
 
 	defer func() {
+		db.unregisterActiveTx(state)
 		if panicked {
 			state.mu.Lock()
 			state.blocks = nil
@@ -110,12 +112,13 @@ func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func
 			state.finished = true
 			c := state.conn
 			state.conn = nil
+			closedByDB := state.closedByDB
 			state.mu.Unlock()
 
-			if db.supportsTransactions() && c != nil {
+			if !closedByDB && db.supportsTransactions() && c != nil {
 				_, _ = db.execInternal(context.WithoutCancel(ctx), c, "ROLLBACK")
 			}
-			if ownsConn && c != nil {
+			if !closedByDB && ownsConn && c != nil {
 				_ = c.Close()
 			}
 			return
@@ -126,12 +129,17 @@ func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func
 		needsRB := state.needsRollback
 		c := state.conn
 		hooks := state.onCommit
+		closedByDB := state.closedByDB
 		state.onCommit = nil
 		state.needsRollback = false
 		state.rollbackErr = nil
 		state.finished = true
 		state.conn = nil
 		state.mu.Unlock()
+
+		if closedByDB {
+			return
+		}
 
 		if fnErr == nil && !needsRB {
 			if db.supportsTransactions() && c != nil {
@@ -216,7 +224,12 @@ func runNestedAtomic(ctx context.Context, db *DB, state *txState, opts AtomicOpt
 		needsRB := state.needsRollback
 		prevRBErr := state.rollbackErr
 		conn := state.conn
+		closedByDB := state.closedByDB
 		state.mu.Unlock()
+
+		if closedByDB {
+			return
+		}
 
 		if !panicked && fnErr == nil && !needsRB {
 			if block.savepointID != "" && db.canReleaseSavepoints() && conn != nil {

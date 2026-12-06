@@ -416,6 +416,18 @@ func TestThroughLoadDataTestCase(t *testing.T) {
 		um, err := UserMembershipObjects(db).Create(ctx, orm.KV{"id": 1, "user": u, "group": g, "price": 100})
 		ormtest.AssertNoError(t, err)
 
+		// Match Django loaddata's post-fixture sequence_reset_sql() call.
+		if sr, ok := db.Operations().(interface {
+			SequenceResetSQL(tableName, pkColumn string) string
+		}); ok {
+			for _, meta := range []*orm.ModelMeta{PersonMeta, AuthUserMeta, GroupMeta, UserMembershipMeta} {
+				if meta.PK != nil && meta.PK.IsAutoField() {
+					_, err := db.ExecContext(ctx, sr.SequenceResetSQL(meta.DBTable, meta.PK.Column()))
+					ormtest.AssertNoError(t, err)
+				}
+			}
+		}
+
 		got := serializeModelsJSON(t, um, p, g)
 		expected := `[{"pk": 1, "model": "m2m_through_regress.usermembership", "fields": {"price": 100, "group": 1, "user": 1}}, {"pk": 1, "model": "m2m_through_regress.person", "fields": {"name": "Guido"}}, {"pk": 1, "model": "m2m_through_regress.group", "fields": {"name": "Python Core Group"}}]`
 		assertJSONEqual(t, got, expected)
