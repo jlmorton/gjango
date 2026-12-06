@@ -11,6 +11,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -154,6 +155,7 @@ type DB struct {
 	dsn     string
 
 	mu                         sync.Mutex
+	conns                      *Connections
 	autocommit                 bool
 	manualConn                 *sql.Conn
 	manualState                *txState
@@ -199,6 +201,32 @@ func New(alias string, b backend.Backend, sqlDB *sql.DB) *DB {
 // Alias returns the connection alias (e.g. "default").
 func (d *DB) Alias() string {
 	return d.alias
+}
+
+// DSN returns the data source name used to open this DB (if opened via Open).
+func (d *DB) DSN() string {
+	return d.dsn
+}
+
+// Connections returns the parent *Connections registry if this DB is registered in one.
+func (d *DB) Connections() *Connections {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	c := d.conns
+	d.mu.Unlock()
+	return c
+}
+
+// SetConnections associates this DB with a *Connections registry.
+func (d *DB) SetConnections(c *Connections) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.conns = c
+	d.mu.Unlock()
 }
 
 // Backend returns the underlying backend.Backend.
@@ -981,6 +1009,44 @@ func (c *Connections) Add(alias string, db *DB) {
 	c.mu.Lock()
 	c.conns[alias] = db
 	c.mu.Unlock()
+	db.SetConnections(c)
+}
+
+// Has reports whether alias is registered.
+func (c *Connections) Has(alias string) bool {
+	if c == nil {
+		return false
+	}
+	if alias == "" {
+		alias = DefaultAlias
+	}
+	c.mu.RLock()
+	_, ok := c.conns[alias]
+	c.mu.RUnlock()
+	return ok
+}
+
+// Aliases returns all registered connection aliases in sorted order (with DefaultAlias first if present).
+func (c *Connections) Aliases() []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	aliases := make([]string, 0, len(c.conns))
+	hasDefault := false
+	for a := range c.conns {
+		if a == DefaultAlias {
+			hasDefault = true
+			continue
+		}
+		aliases = append(aliases, a)
+	}
+	c.mu.RUnlock()
+	sort.Strings(aliases)
+	if hasDefault {
+		return append([]string{DefaultAlias}, aliases...)
+	}
+	return aliases
 }
 
 // Get retrieves the *DB registered under alias (or DefaultAlias if alias is empty).
