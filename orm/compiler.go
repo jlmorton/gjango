@@ -364,6 +364,10 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 }
 
 func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, prefix string) ([]*Col, *KlassInfo) {
+	return c.getDefaultColsFromParent(meta, alias, prefix, nil)
+}
+
+func (c *SQLCompiler) getDefaultColsFromParent(meta *ModelMeta, alias string, prefix string, fromParent *ModelMeta) ([]*Col, *KlassInfo) {
 	q := c.Query
 	var cols []*Col
 	var indices []int
@@ -413,10 +417,13 @@ func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, prefix strin
 			}
 		}
 
-		// If field belongs to an ancestor model in MTI, join parent table if needed.
+		// If field belongs to an ancestor model in MTI, skip if already loaded via fromParent, else join parent table.
 		colAlias := localAlias
 		concreteMeta := meta.GetConcreteModel()
 		if f.ModelMeta() != nil && f.ModelMeta() != concreteMeta {
+			if fromParent != nil && isMetaSubclass(fromParent.GetConcreteModel(), f.ModelMeta().GetConcreteModel()) {
+				continue
+			}
 			path := concreteMeta.GetPathToParent(f.ModelMeta())
 			curAlias := localAlias
 			for _, step := range path {
@@ -526,9 +533,9 @@ func (c *SQLCompiler) appendSelectRelated(
 		return strings.Join(choices, ", ")
 	}
 
-	appendCols := func(targetMeta *ModelMeta, targetAlias string, nextPrefix string) ([]*Col, *KlassInfo) {
+	appendColsFromParent := func(targetMeta *ModelMeta, targetAlias string, nextPrefix string, fromParent *ModelMeta) ([]*Col, *KlassInfo) {
 		startIdx := len(*items)
-		cols, childKI := c.getDefaultCols(targetMeta, targetAlias, nextPrefix)
+		cols, childKI := c.getDefaultColsFromParent(targetMeta, targetAlias, nextPrefix, fromParent)
 		childKI.SelectFields = make([]int, len(cols))
 		for i, col := range cols {
 			childKI.SelectFields[i] = startIdx + i
@@ -548,6 +555,9 @@ func (c *SQLCompiler) appendSelectRelated(
 			})
 		}
 		return cols, childKI
+	}
+	appendCols := func(targetMeta *ModelMeta, targetAlias string, nextPrefix string) ([]*Col, *KlassInfo) {
+		return appendColsFromParent(targetMeta, targetAlias, nextPrefix, nil)
 	}
 
 	fieldsFound := make(map[string]bool, len(meta.Fields)+len(meta.RelatedObjects))
@@ -699,7 +709,11 @@ func (c *SQLCompiler) appendSelectRelated(
 			}
 			targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
 			nextPrefix := prefix + relQueryName + LookupSep
-			_, childKI := appendCols(rel.RelatedModel(), targetAlias, nextPrefix)
+			var fromParent *ModelMeta
+			if meta != nil && rel.RelatedModel() != nil && isMetaSubclass(rel.RelatedModel().GetConcreteModel(), meta.GetConcreteModel()) {
+				fromParent = meta
+			}
+			_, childKI := appendColsFromParent(rel.RelatedModel(), targetAlias, nextPrefix, fromParent)
 			childKI.Field = rel.Field()
 			childKI.Reverse = true
 			childKI.ReverseRel = rel

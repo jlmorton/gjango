@@ -2227,7 +2227,7 @@ func (q *Query) TrimStartFields(namesWithPath []NamePath) (string, bool, []Field
 		prefixParts = append(prefixParts, np.Name)
 		rem -= len(np.Path)
 	}
-	if rem == 0 && len(prefixParts) == 0 && multiStep.JoinField != nil {
+	if rem == 0 && multiStep.JoinField != nil {
 		if frf := multiStep.JoinField.ForeignRelatedFields(); len(frf) > 0 && frf[0] != nil {
 			prefixParts = append(prefixParts, frf[0].Name())
 		}
@@ -2409,6 +2409,32 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 			inner.ExternalAliases[origAlias] = true
 		} else {
 			outerAlias := q.GetInitialAlias()
+			if trimmedPrefix != "" && strings.Contains(trimmedPrefix, LookupSep) {
+				existingOuterInner := make(map[string]struct{})
+				for a, entry := range q.AliasMap {
+					if entry.GetJoinType() == types.INNER && q.AliasRefcount[a] > 0 {
+						existingOuterInner[a] = struct{}{}
+					}
+				}
+				if ji, jErr := q.SetupJoins(strings.Split(trimmedPrefix, LookupSep), q.GetMeta(), outerAlias, canReuse, true); jErr == nil && ji != nil {
+					tFields, tAlias, jList := q.TrimJoins(ji.Targets, ji.Joins, ji.Path)
+					if len(tFields) > 0 {
+						outerAlias = tAlias
+						outerFields = tFields
+					}
+					if len(jList) > 1 {
+						var toPromote []string
+						for _, a := range jList[1:] {
+							if _, wasInner := existingOuterInner[a]; !wasInner {
+								toPromote = append(toPromote, a)
+							}
+						}
+						if len(toPromote) > 0 {
+							q.PromoteJoins(toPromote)
+						}
+					}
+				}
+			}
 			if len(outerFields) == 0 && len(namesWithPath) > 0 && len(namesWithPath[0].Path) > 0 {
 				pairs := namesWithPath[0].Path[0].JoinField.GetJoiningFields(!namesWithPath[0].Path[0].Direct)
 				for _, p := range pairs {
@@ -2934,6 +2960,12 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 			q.ValuesSelect = append(q.ValuesSelect, name)
 			continue
 		}
+		existingInner := make(map[string]struct{})
+		for a, entry := range q.AliasMap {
+			if entry.GetJoinType() == types.INNER && q.AliasRefcount[a] > 0 {
+				existingInner[a] = struct{}{}
+			}
+		}
 		parts := strings.Split(name, LookupSep)
 		joinInfo, err := q.SetupJoins(parts, q.GetMeta(), alias, nil, allowM2M)
 		if err != nil {
@@ -2948,7 +2980,15 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 		}
 		targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
 		if len(joinList) > 1 {
-			q.PromoteJoins(joinList[1:])
+			var toPromote []string
+			for _, a := range joinList[1:] {
+				if _, wasInner := existingInner[a]; !wasInner {
+					toPromote = append(toPromote, a)
+				}
+			}
+			if len(toPromote) > 0 {
+				q.PromoteJoins(toPromote)
+			}
 		}
 		for _, t := range targets {
 			if t != nil && t.InternalType() == "JSONField" && len(parts) > 1 {
