@@ -792,6 +792,8 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		val = b.Operations().FormatForLike(fmt.Sprint(val)) + "%"
 	case "endswith", "iendswith":
 		val = "%" + b.Operations().FormatForLike(fmt.Sprint(val))
+	case "regex", "iregex":
+		val = fmt.Sprint(val)
 	default:
 		prep, err := l.prepRHSValue(b, val)
 		if err != nil {

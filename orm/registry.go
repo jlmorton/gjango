@@ -437,7 +437,7 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 		if err != nil {
 			return fmt.Errorf("%s.%s: to_field %q: %w", source.Label(), fk.Name(), fk.ToField, err)
 		}
-		if tf.ModelMeta() != nil && tf.ModelMeta() != target {
+		if tf.ModelMeta() != nil && tf.ModelMeta() != target.GetConcreteModel() {
 			return dberr.NewFieldError(fmt.Sprintf("'%s.%s' refers to field '%s' which is not local to model '%s'.", source.Label(), fk.Name(), fk.ToField, target.Label()), nil)
 		}
 		toField = tf
