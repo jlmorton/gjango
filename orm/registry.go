@@ -125,6 +125,7 @@ func (r *Registry) Finalize() error {
 	for _, m := range r.models {
 		m.RelatedObjects = nil
 		m.ReverseManyToMany = nil
+		m.ReverseGenericRelations = nil
 		m.finalized = false
 		m.Normalize()
 	}
@@ -213,6 +214,12 @@ func (r *Registry) Finalize() error {
 					return fmt.Errorf("%s.%s: %w", m.Label(), gr.Name, err)
 				}
 				gr.TargetMeta = resolved
+			}
+			if gr.TargetMeta != nil && gr.RelatedQueryName != "" {
+				gr.TargetMeta.ReverseGenericRelations = append(gr.TargetMeta.ReverseGenericRelations, &GenericRel{
+					SourceMeta:      m,
+					GenericRelation: gr,
+				})
 			}
 		}
 		for _, m2m := range m.ManyToMany {

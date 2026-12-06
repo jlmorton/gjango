@@ -1399,6 +1399,11 @@ func countMatchingChars(a, b string) int {
 
 // AddQ adds a QNode to the query's WHERE clause, updating join types via JoinPromoter.
 func (q *Query) AddQ(qObj *QNode) error {
+	return q.AddQWithReuse(qObj, false)
+}
+
+// AddQWithReuse adds a QNode to the query's WHERE clause, optionally allowing reuse of all existing aliases.
+func (q *Query) AddQWithReuse(qObj *QNode, reuseAll bool) error {
 	if qObj == nil {
 		return nil
 	}
@@ -1408,9 +1413,15 @@ func (q *Query) AddQ(qObj *QNode) error {
 			existingInner[alias] = struct{}{}
 		}
 	}
-	canReuse := make(map[string]struct{}, len(q.UsedAliases))
-	for a := range q.UsedAliases {
-		canReuse[a] = struct{}{}
+	canReuse := make(map[string]struct{}, len(q.UsedAliases)+len(q.AliasMap))
+	if reuseAll {
+		for a := range q.AliasMap {
+			canReuse[a] = struct{}{}
+		}
+	} else {
+		for a := range q.UsedAliases {
+			canReuse[a] = struct{}{}
+		}
 	}
 	clause, _, err := q.buildFilterQ(qObj, false, false, canReuse, true, true, true, false, true)
 	if err != nil {

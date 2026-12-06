@@ -69,8 +69,11 @@ func (m *Manager[T]) GetQuerySet() *QuerySet[T] {
 		if filtered != nil {
 			if filtered.err != nil {
 				qs.err = filtered.err
-			} else if filtered.query != nil {
-				qs.query = filtered.query.Clone()
+			} else {
+				if filtered.query != nil {
+					qs.query = filtered.query.Clone()
+				}
+				qs.prefetchLookups = clonePrefetchSpecs(filtered.prefetchLookups)
 			}
 		}
 	}
