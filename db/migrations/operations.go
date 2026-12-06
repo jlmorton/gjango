@@ -521,28 +521,20 @@ func (op *CreateModel) Reduce(other Operation, appLabel string) ReduceResult {
 			}}}
 		}
 	case *RenameIndex:
-		if nameLower == strings.ToLower(o.ModelName) {
+		if nameLower == strings.ToLower(o.ModelName) && len(o.OldFields) > 0 {
 			opts := op.Options.Clone()
-			if len(o.OldFields) > 0 {
-				opts.Indexes = append(opts.Indexes, IndexState{
-					Name:   o.NewName,
-					Fields: append([]string(nil), o.OldFields...),
-				})
-				targetKey := togetherKey(o.OldFields)
-				keptIT := make([][]string, 0, len(opts.IndexTogether))
-				for _, it := range opts.IndexTogether {
-					if togetherKey(it) != targetKey {
-						keptIT = append(keptIT, it)
-					}
-				}
-				opts.IndexTogether = keptIT
-			} else {
-				for i := range opts.Indexes {
-					if opts.Indexes[i].Name == o.OldName {
-						opts.Indexes[i].Name = o.NewName
-					}
+			opts.Indexes = append(opts.Indexes, IndexState{
+				Name:   o.NewName,
+				Fields: append([]string(nil), o.OldFields...),
+			})
+			targetKey := togetherKey(o.OldFields)
+			keptIT := make([][]string, 0, len(opts.IndexTogether))
+			for _, it := range opts.IndexTogether {
+				if togetherKey(it) != targetKey {
+					keptIT = append(keptIT, it)
 				}
 			}
+			opts.IndexTogether = keptIT
 			return ReduceResult{Reduced: true, Ops: []Operation{&CreateModel{
 				Name:     op.Name,
 				Fields:   cloneFields(op.Fields),
@@ -1566,7 +1558,20 @@ func (op *AddField) Reduce(other Operation, appLabel string) ReduceResult {
 	case *RenameField:
 		if strings.EqualFold(op.ModelName, o.ModelName) && strings.EqualFold(op.Name, o.OldName) {
 			f := op.Field.Clone()
+			oldAtt := f.EffectiveAttname()
+			oldCol := f.EffectiveColumn()
 			f.Name = o.NewName
+			if f.Attname == "" || f.Attname == oldAtt {
+				if f.Type == "ForeignKey" || f.Type == "OneToOneField" {
+					f.Attname = o.NewName + "_id"
+				} else {
+					f.Attname = o.NewName
+				}
+			}
+			if f.Column == "" || f.Column == oldCol {
+				f.Column = f.Attname
+			}
+			f.ORMField = nil
 			return ReduceResult{Reduced: true, Ops: []Operation{&AddField{
 				ModelName:       op.ModelName,
 				Name:            o.NewName,
@@ -1813,9 +1818,22 @@ func (op *AlterField) Reduce(other Operation, appLabel string) ReduceResult {
 			return ReduceResult{Reduced: true, Ops: []Operation{o}}
 		}
 	case *RenameField:
-		if strings.EqualFold(op.ModelName, o.ModelName) && strings.EqualFold(op.Name, o.OldName) && op.Field.Column == "" {
+		if strings.EqualFold(op.ModelName, o.ModelName) && strings.EqualFold(op.Name, o.OldName) && (op.Field.Column == "" || op.Field.Column == op.Field.EffectiveAttname()) {
 			nf := op.Field.Clone()
+			oldAtt := nf.EffectiveAttname()
+			oldCol := nf.EffectiveColumn()
 			nf.Name = o.NewName
+			if nf.Attname == "" || nf.Attname == oldAtt {
+				if nf.Type == "ForeignKey" || nf.Type == "OneToOneField" {
+					nf.Attname = o.NewName + "_id"
+				} else {
+					nf.Attname = o.NewName
+				}
+			}
+			if nf.Column == "" || nf.Column == oldCol {
+				nf.Column = nf.Attname
+			}
+			nf.ORMField = nil
 			return ReduceResult{Reduced: true, Ops: []Operation{
 				o,
 				&AlterField{
@@ -2808,6 +2826,9 @@ func bindAppsContext(apps *StateApps, ctx context.Context, schemaEditor backend.
 // --- Helpers ---
 
 func cloneFields(fields []FieldState) []FieldState {
+	if len(fields) == 0 {
+		return nil
+	}
 	out := make([]FieldState, len(fields))
 	for i, f := range fields {
 		out[i] = f.Clone()
