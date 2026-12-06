@@ -2825,7 +2825,17 @@ func (v *ValuesQuerySet) Get(ctx context.Context, args ...any) (map[string]any, 
 
 // First returns the first row map or nil if empty.
 func (v *ValuesQuerySet) First(ctx context.Context) (map[string]any, error) {
-	items, err := v.Limit(1).Maps(ctx)
+	if v.base.err != nil {
+		return nil, v.base.err
+	}
+	ordered := v
+	if !v.base.query.HasOrdering() {
+		if v.base.query.GroupByAll || len(v.base.query.GroupBy) > 0 {
+			return nil, dberr.NewFieldError("Cannot use QuerySet.First() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
+		}
+		ordered = v.OrderBy("pk")
+	}
+	items, err := ordered.Limit(1).Maps(ctx)
 	if err != nil || len(items) == 0 {
 		return nil, err
 	}
@@ -2834,7 +2844,19 @@ func (v *ValuesQuerySet) First(ctx context.Context) (map[string]any, error) {
 
 // Last returns the last row map or nil if empty.
 func (v *ValuesQuerySet) Last(ctx context.Context) (map[string]any, error) {
-	items, err := v.Reverse().Limit(1).Maps(ctx)
+	if v.base.err != nil {
+		return nil, v.base.err
+	}
+	var ordered *ValuesQuerySet
+	if v.base.query.HasOrdering() {
+		ordered = v.Reverse()
+	} else {
+		if v.base.query.GroupByAll || len(v.base.query.GroupBy) > 0 {
+			return nil, dberr.NewFieldError("Cannot use QuerySet.Last() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
+		}
+		ordered = v.OrderBy("-pk")
+	}
+	items, err := ordered.Limit(1).Maps(ctx)
 	if err != nil || len(items) == 0 {
 		return nil, err
 	}
