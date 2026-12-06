@@ -636,7 +636,10 @@ func TestManyToOneTests(t *testing.T) {
 		cNil := NewChild()
 		cNil.Name = "xyzzy"
 		cNil.SetParent(nil)
-		_, err = ChildObjects(db).Create(ctx, orm.KV{"name": "xyzzy", "parent": nil})
+		err = conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+			_, cErr := ChildObjects(db).Create(txCtx, orm.KV{"name": "xyzzy", "parent": nil})
+			return cErr
+		})
 		ormtest.AssertIntegrityError(t, err)
 
 		// Creation with parent caches the related object.

@@ -951,8 +951,8 @@ func TestDeletionTests(t *testing.T) {
 		ormtest.AssertNoError(t, err)
 
 		batchSize := db.Features().MaxQueryParams()
-		if batchSize <= 0 {
-			batchSize = 1
+		if batchSize <= 0 || batchSize > testSize {
+			batchSize = testSize
 		}
 		expectedNumQueries := int(math.Ceil(float64(testSize) / float64(batchSize)))
 		expectedNumQueries += int(math.Ceil(float64(testSize)/float64(orm.GetIteratorChunkSize))) + 2

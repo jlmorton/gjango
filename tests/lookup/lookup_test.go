@@ -679,8 +679,13 @@ func TestLookupTests(t *testing.T) {
 		qs := ArticleObjects(tc.DB()).Filter(orm.KV{"slug__in": []string{"a1", "a2", "a3", "a4", "a5", "a6", "a7"}}).ValuesQuery("pk")
 		sqlStr, args, err := orm.NewSQLCompiler(qs.RawQuery(), tc.DB().Backend()).AsSQL(true, true)
 		ormtest.AssertNoError(t, err)
-		if !strings.Contains(sqlStr, " IN (?, ?, ?, ?, ?, ?, ?)") {
-			t.Fatalf("expected IN with 7 placeholders, got %s", sqlStr)
+		phs := make([]string, 7)
+		for i := range phs {
+			phs[i] = tc.DB().Operations().Placeholder(i + 1)
+		}
+		wantIN := " IN (" + strings.Join(phs, ", ") + ")"
+		if !strings.Contains(sqlStr, wantIN) {
+			t.Fatalf("expected %s, got %s", wantIN, sqlStr)
 		}
 		ormtest.AssertValuesEqual(t, args, []any{"a1", "a2", "a3", "a4", "a5", "a6", "a7"})
 	})
@@ -698,8 +703,9 @@ func TestLookupTests(t *testing.T) {
 		if len(queries) != 1 {
 			t.Fatalf("expected 1 query, got %d", len(queries))
 		}
-		if !strings.Contains(queries[0].SQL, "IN (?)") || !reflect.DeepEqual(queries[0].Args, []any{a1.ID}) {
-			t.Fatalf("expected IN (?) with [%d], got SQL=%q args=%v", a1.ID, queries[0].SQL, queries[0].Args)
+		wantIN := "IN (" + db.Operations().Placeholder(1) + ")"
+		if !strings.Contains(queries[0].SQL, wantIN) || !reflect.DeepEqual(queries[0].Args, []any{a1.ID}) {
+			t.Fatalf("expected %s with [%d], got SQL=%q args=%v", wantIN, a1.ID, queries[0].SQL, queries[0].Args)
 		}
 	})
 
@@ -724,8 +730,9 @@ func TestLookupTests(t *testing.T) {
 		if len(queries) != 1 {
 			t.Fatalf("expected 1 query, got %d", len(queries))
 		}
-		if !strings.Contains(queries[0].SQL, "IN (?)") || !reflect.DeepEqual(queries[0].Args, []any{a1.ID}) {
-			t.Fatalf("expected IN (?) with [%d], got SQL=%q args=%v", a1.ID, queries[0].SQL, queries[0].Args)
+		wantIN := "IN (" + db.Operations().Placeholder(1) + ")"
+		if !strings.Contains(queries[0].SQL, wantIN) || !reflect.DeepEqual(queries[0].Args, []any{a1.ID}) {
+			t.Fatalf("expected %s with [%d], got SQL=%q args=%v", wantIN, a1.ID, queries[0].SQL, queries[0].Args)
 		}
 	})
 
@@ -1350,8 +1357,12 @@ func TestLookupTests(t *testing.T) {
 		if !exists {
 			t.Fatal("expected exists == true")
 		}
-		if !strings.Contains(queries[0].SQL, "? > ?") || !reflect.DeepEqual(queries[0].Args, []any{int64(2), int64(1)}) {
-			t.Fatalf("expected unwrapped '? > ?' with args [2 1], got SQL=%q args=%v", queries[0].SQL, queries[0].Args)
+		wantCmp := db.Operations().Placeholder(1) + " > " + db.Operations().Placeholder(2)
+		if db.Backend() != nil && db.Backend().Vendor() == "postgresql" {
+			wantCmp = db.Operations().Placeholder(1) + "::integer > " + db.Operations().Placeholder(2)
+		}
+		if !strings.Contains(queries[0].SQL, wantCmp) || !reflect.DeepEqual(queries[0].Args, []any{int64(2), int64(1)}) {
+			t.Fatalf("expected unwrapped %q with args [2 1], got SQL=%q args=%v", wantCmp, queries[0].SQL, queries[0].Args)
 		}
 	})
 
