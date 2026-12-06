@@ -2,6 +2,7 @@ package orm
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/jlmorton/gjango/db/backend"
@@ -255,4 +256,51 @@ func Now() *Func {
 		return "CURRENT_TIMESTAMP", nil, nil
 	}
 	return f
+}
+
+// Equal reports whether two Func expressions have the same function, output field, and arguments.
+func (f *Func) Equal(other any) bool {
+	o, ok := other.(*Func)
+	if !ok || o == nil {
+		return f == nil
+	}
+	if f == nil {
+		return false
+	}
+	if f.Function != o.Function || f.Template != o.Template || f.ArgJoiner != o.ArgJoiner {
+		return false
+	}
+	if len(f.Expressions) != len(o.Expressions) {
+		return false
+	}
+	of1, _ := f.GetOutputField()
+	of2, _ := o.GetOutputField()
+	if (of1 == nil) != (of2 == nil) {
+		return false
+	}
+	if of1 != nil && of1.InternalType() != of2.InternalType() {
+		return false
+	}
+	for i := range f.Expressions {
+		a, b := f.Expressions[i], o.Expressions[i]
+		if eq, ok := a.(interface{ Equal(any) bool }); ok {
+			if !eq.Equal(b) {
+				return false
+			}
+			continue
+		}
+		if fa, okA := a.(*FExpr); okA {
+			if fb, okB := b.(*FExpr); okB {
+				if fa.Name != fb.Name {
+					return false
+				}
+				continue
+			}
+			return false
+		}
+		if !reflect.DeepEqual(a, b) {
+			return false
+		}
+	}
+	return true
 }
