@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
-	"github.com/jlmorton/gjango/db/backends/sqlite3"
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/orm"
 	"github.com/jlmorton/gjango/ormtest"
@@ -18,10 +17,12 @@ func indexCreateSQL(t *testing.T, db *conn.DB, meta *orm.ModelMeta, idx orm.Inde
 	t.Helper()
 	spec, err := orm.IndexSpecFromDef(db.Backend(), meta, idx)
 	ormtest.AssertNoError(t, err)
-	if se, ok := db.SchemaEditor().(*sqlite3.SQLiteSchemaEditor); ok {
+	if se, ok := db.SchemaEditor().(interface {
+		CreateIndexSQL(string, backend.IndexSpec) string
+	}); ok {
 		return spec, se.CreateIndexSQL(meta.DBTable, spec)
 	}
-	// Fallback: capture SQL when executed via SchemaEditor.CreateIndex on non-SQLite backends.
+	// Fallback: capture SQL when executed via SchemaEditor.CreateIndex on backends without CreateIndexSQL.
 	var sqlStr string
 	queries := ormtest.CaptureQueries(t, db, func() {
 		ormtest.AssertNoError(t, db.SchemaEditor().CreateIndex(context.Background(), meta.DBTable, spec))

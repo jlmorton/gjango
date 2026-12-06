@@ -638,9 +638,8 @@ func (s *PostgresSchemaEditor) AlterColumn(ctx context.Context, tableName string
 	return nil
 }
 
-// CreateIndex creates an index on tableName, supporting USING, expressions,
-// INCLUDE covering columns, TABLESPACE, and partial WHERE predicates.
-func (s *PostgresSchemaEditor) CreateIndex(ctx context.Context, tableName string, idx backend.IndexSpec) error {
+// CreateIndexSQL returns the CREATE [UNIQUE] INDEX statement for tableName and idx.
+func (s *PostgresSchemaEditor) CreateIndexSQL(tableName string, idx backend.IndexSpec) string {
 	if tableName == "" {
 		tableName = idx.Table
 	}
@@ -682,7 +681,13 @@ func (s *PostgresSchemaEditor) CreateIndex(ctx context.Context, tableName string
 	if idx.Where != "" {
 		query += " WHERE " + idx.Where
 	}
-	return s.execSQL(ctx, query)
+	return query
+}
+
+// CreateIndex creates an index on tableName, supporting USING, expressions,
+// INCLUDE covering columns, TABLESPACE, and partial WHERE predicates.
+func (s *PostgresSchemaEditor) CreateIndex(ctx context.Context, tableName string, idx backend.IndexSpec) error {
+	return s.execSQL(ctx, s.CreateIndexSQL(tableName, idx))
 }
 
 // DropIndex drops indexName if it exists.
