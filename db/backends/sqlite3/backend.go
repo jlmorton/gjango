@@ -84,12 +84,12 @@ func (*SQLiteBackend) Features() backend.Features {
 
 // SchemaEditor constructs a SQLite3 SchemaEditor bound to exec.
 func (*SQLiteBackend) SchemaEditor(exec backend.Executor) backend.SchemaEditor {
-	return nil
+	return NewSchemaEditor(exec)
 }
 
 // Introspection constructs a SQLite3 Introspection helper bound to exec.
 func (*SQLiteBackend) Introspection(exec backend.Executor) backend.Introspection {
-	return nil
+	return NewIntrospection(exec)
 }
 
 // TranslateError maps a mattn/go-sqlite3 error into the dberr exception hierarchy.
