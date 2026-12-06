@@ -1,0 +1,218 @@
+package postgresql
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// Compile-time interface satisfaction check.
+var _ backend.Operations = PostgresOperations{}
+
+var (
+	extractFormatRe = regexp.MustCompile(`^[A-Z_]+$`)
+	truncFormatRe   = regexp.MustCompile(`^[a-z_]+$`)
+	tzOffsetRe      = regexp.MustCompile(`^\d{1,2}:\d{2}(:\d{2})?$`)
+)
+
+// PostgresOperations implements backend.Operations for PostgreSQL, matching Django 5.2.
+type PostgresOperations struct {
+	backend.BaseOperations
+}
+
+// QuoteName quotes a PostgreSQL identifier with double quotes, escaping internal quotes.
+func (PostgresOperations) QuoteName(name string) string {
+	if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+		inner := name[1 : len(name)-1]
+		if !strings.Contains(strings.ReplaceAll(inner, `""`, ""), `"`) {
+			return name
+		}
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// Placeholder returns PostgreSQL positional parameter syntax "$1", "$2", ...
+func (PostgresOperations) Placeholder(index int) string {
+	return fmt.Sprintf("$%d", index)
+}
+
+// SupportsReturning returns true for PostgreSQL INSERT/UPDATE ... RETURNING support.
+func (PostgresOperations) SupportsReturning() bool {
+	return true
+}
+
+// LastInsertID returns SELECT LASTVAL() from the connection.
+func (PostgresOperations) LastInsertID(ctx context.Context, exec backend.Executor, tableName, pkColumn string) (int64, error) {
+	var id int64
+	if err := exec.QueryRowContext(ctx, "SELECT LASTVAL()").Scan(&id); err != nil {
+		return 0, translatePostgresError(err)
+	}
+	return id, nil
+}
+
+// MaxNameLength returns 63, PostgreSQL's default NAMEDATALEN - 1 identifier limit.
+func (PostgresOperations) MaxNameLength() int {
+	return 63
+}
+
+// RandomFunctionSQL returns "RANDOM()".
+func (PostgresOperations) RandomFunctionSQL() string {
+	return "RANDOM()"
+}
+
+func cloneParams(params []any) []any {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make([]any, len(params))
+	copy(out, params)
+	return out
+}
+
+// prepareTznameDelta flips the sign of an explicit UTC offset (e.g. "+03:00" -> "-03:00")
+// to match PostgreSQL AT TIME ZONE POSIX offset sign semantics.
+func prepareTznameDelta(tzName string) string {
+	for _, sign := range []string{"+", "-"} {
+		if idx := strings.LastIndex(tzName, sign); idx >= 0 {
+			name := tzName[:idx]
+			offset := tzName[idx+1:]
+			if tzOffsetRe.MatchString(offset) {
+				flipped := "-"
+				if sign == "-" {
+					flipped = "+"
+				}
+				return name + flipped + offset
+			}
+		}
+	}
+	return tzName
+}
+
+func convertSQLToTZ(sqlExpr string, params []any, tzName string) (string, []any) {
+	args := cloneParams(params)
+	if tzName != "" {
+		args = append(args, prepareTznameDelta(tzName))
+		return sqlExpr + " AT TIME ZONE ?", args
+	}
+	return sqlExpr, args
+}
+
+// DateExtractSQL returns SQL and parameters for extracting a component from a date expression,
+// matching Django 5.2's postgresql/operations.py.
+func (PostgresOperations) DateExtractSQL(lookupType, sqlExpr string, params []any) (string, []any, error) {
+	args := cloneParams(params)
+	switch strings.ToLower(lookupType) {
+	case "week_day":
+		return fmt.Sprintf("EXTRACT(DOW FROM %s) + 1", sqlExpr), args, nil
+	case "iso_week_day":
+		return fmt.Sprintf("EXTRACT(ISODOW FROM %s)", sqlExpr), args, nil
+	case "iso_year":
+		return fmt.Sprintf("EXTRACT(ISOYEAR FROM %s)", sqlExpr), args, nil
+	}
+
+	upper := strings.ToUpper(lookupType)
+	if !extractFormatRe.MatchString(upper) {
+		return "", nil, dberr.NewProgrammingError(fmt.Sprintf("invalid extract lookup type: %q", lookupType), nil)
+	}
+	return fmt.Sprintf("EXTRACT(%s FROM %s)", upper, sqlExpr), args, nil
+}
+
+// DatetimeExtractSQL returns SQL and parameters for extracting a component from a datetime expression.
+func (o PostgresOperations) DatetimeExtractSQL(lookupType, sqlExpr string, params []any, tzName string) (string, []any, error) {
+	convertedSQL, args := convertSQLToTZ(sqlExpr, params, tzName)
+	if strings.EqualFold(lookupType, "second") {
+		return fmt.Sprintf("EXTRACT(SECOND FROM DATE_TRUNC('second', %s))", convertedSQL), args, nil
+	}
+	return o.DateExtractSQL(lookupType, convertedSQL, args)
+}
+
+// TimeExtractSQL returns SQL and parameters for extracting a component from a time expression.
+func (o PostgresOperations) TimeExtractSQL(lookupType, sqlExpr string, params []any) (string, []any, error) {
+	if strings.EqualFold(lookupType, "second") {
+		return fmt.Sprintf("EXTRACT(SECOND FROM DATE_TRUNC('second', %s))", sqlExpr), cloneParams(params), nil
+	}
+	return o.DateExtractSQL(lookupType, sqlExpr, params)
+}
+
+// DateTruncSQL returns SQL and parameters for DATE_TRUNC on a date expression.
+func (PostgresOperations) DateTruncSQL(lookupType, sqlExpr string, params []any, tzName string) (string, []any, error) {
+	unit := strings.ToLower(lookupType)
+	if !truncFormatRe.MatchString(unit) {
+		return "", nil, dberr.NewProgrammingError(fmt.Sprintf("invalid trunc lookup type: %q", lookupType), nil)
+	}
+	convertedSQL, args := convertSQLToTZ(sqlExpr, params, tzName)
+	return fmt.Sprintf("DATE_TRUNC('%s', %s)", unit, convertedSQL), args, nil
+}
+
+// DatetimeTruncSQL returns SQL and parameters for DATE_TRUNC on a datetime expression.
+func (PostgresOperations) DatetimeTruncSQL(lookupType, sqlExpr string, params []any, tzName string) (string, []any, error) {
+	unit := strings.ToLower(lookupType)
+	if !truncFormatRe.MatchString(unit) {
+		return "", nil, dberr.NewProgrammingError(fmt.Sprintf("invalid trunc lookup type: %q", lookupType), nil)
+	}
+	convertedSQL, args := convertSQLToTZ(sqlExpr, params, tzName)
+	return fmt.Sprintf("DATE_TRUNC('%s', %s)", unit, convertedSQL), args, nil
+}
+
+// TimeTruncSQL returns SQL and parameters for DATE_TRUNC(...)::time on a time/datetime expression.
+func (PostgresOperations) TimeTruncSQL(lookupType, sqlExpr string, params []any, tzName string) (string, []any, error) {
+	unit := strings.ToLower(lookupType)
+	if !truncFormatRe.MatchString(unit) {
+		return "", nil, dberr.NewProgrammingError(fmt.Sprintf("invalid trunc lookup type: %q", lookupType), nil)
+	}
+	convertedSQL, args := convertSQLToTZ(sqlExpr, params, tzName)
+	return fmt.Sprintf("DATE_TRUNC('%s', %s)::time", unit, convertedSQL), args, nil
+}
+
+// DatetimeCastDateSQL casts a datetime expression to date (after timezone conversion if tzName != "").
+func (PostgresOperations) DatetimeCastDateSQL(sqlExpr string, params []any, tzName string) (string, []any, error) {
+	convertedSQL, args := convertSQLToTZ(sqlExpr, params, tzName)
+	return fmt.Sprintf("(%s)::date", convertedSQL), args, nil
+}
+
+// DatetimeCastTimeSQL casts a datetime expression to time (after timezone conversion if tzName != "").
+func (PostgresOperations) DatetimeCastTimeSQL(sqlExpr string, params []any, tzName string) (string, []any, error) {
+	convertedSQL, args := convertSQLToTZ(sqlExpr, params, tzName)
+	return fmt.Sprintf("(%s)::time", convertedSQL), args, nil
+}
+
+// RegexLookupSQL builds a PostgreSQL POSIX regex comparison (~ or ~*).
+func (PostgresOperations) RegexLookupSQL(lookupType, lhsExpr, rhsExpr string) (string, error) {
+	switch lookupType {
+	case "regex":
+		return fmt.Sprintf("%s ~ %s", lhsExpr, rhsExpr), nil
+	case "iregex":
+		return fmt.Sprintf("%s ~* %s", lhsExpr, rhsExpr), nil
+	default:
+		return "", dberr.NewProgrammingError(fmt.Sprintf("unsupported regex lookup type: %q", lookupType), nil)
+	}
+}
+
+// AdaptDurationValue adapts a Duration to a PostgreSQL interval string literal ("[-]HH:MM:SS[.ffffff]").
+func (PostgresOperations) AdaptDurationValue(v types.Duration) (any, error) {
+	return formatPGInterval(v), nil
+}
+
+func formatPGInterval(v types.Duration) string {
+	us := v.Microseconds()
+	sign := ""
+	if us < 0 {
+		sign = "-"
+		us = -us
+	}
+	hours := us / 3_600_000_000
+	rem := us % 3_600_000_000
+	mins := rem / 60_000_000
+	rem = rem % 60_000_000
+	secs := rem / 1_000_000
+	frac := rem % 1_000_000
+	if frac == 0 {
+		return fmt.Sprintf("%s%02d:%02d:%02d", sign, hours, mins, secs)
+	}
+	return fmt.Sprintf("%s%02d:%02d:%02d.%06d", sign, hours, mins, secs, frac)
+}

@@ -1,0 +1,76 @@
+package postgresql
+
+import "github.com/go-django-orm/go-django-orm/db/backend"
+
+// Compile-time interface satisfaction check.
+var _ backend.Features = PostgresFeatures{}
+
+// PostgresFeatures exposes PostgreSQL backend capabilities matching Django 5.2's
+// django.db.backends.postgresql.features.DatabaseFeatures.
+type PostgresFeatures struct {
+	backend.BaseFeatures
+}
+
+// NewFeatures returns PostgresFeatures configured for PostgreSQL 15+.
+func NewFeatures() PostgresFeatures {
+	f := backend.DefaultBaseFeatures()
+
+	// RETURNING support
+	f.HasCanReturnColumnsFromInsert = true
+	f.HasCanReturnRowsFromInsert = true
+	f.HasCanReturnColumnsFromBulkInsert = true
+	f.HasSupportsReturningOnUpdate = true
+
+	// Transactions, savepoints, and DDL
+	f.HasSupportsTransactions = true
+	f.HasUsesSavepoints = true
+	f.HasCanReleaseSavepoints = true
+	f.HasCanRollbackDDL = true
+	f.HasSupportsCombinedAlters = true
+	f.HasCanRenameIndex = true
+	f.HasCanCreateInlineFK = true
+	f.HasIndexesForeignKeys = true
+
+	// Native types and timezones
+	f.HasSupportsTimezones = true
+	f.HasNativeJSON = true
+	f.HasNativeUUID = true
+	f.HasNativeDuration = true
+	f.HasSupportsTemporalSubtraction = true
+	f.HasSupportsUnlimitedCharField = true
+
+	// Locking
+	f.HasSupportsSelectForUpdate = true
+	f.HasSupportsSelectForUpdateNowait = true
+	f.HasSupportsSelectForUpdateSkipLocked = true
+	f.HasSupportsSelectForUpdateOf = true
+	f.HasSupportsSelectForUpdateWithLimit = true
+
+	// Ordering, compound queries, window/aggregate clauses
+	f.HasSupportsNullsOrder = true
+	f.HasNullsOrderLargest = true
+	f.HasOrderByNullsFirst = false
+	f.HasGreatestLeastIgnoresNulls = true
+	f.HasCanDistinctOnFields = true
+	f.HasSupportsOverClause = true
+	f.HasSupportsAggregateFilterClause = true
+	f.HasSupportsSlicingOrderingInCompound = true
+
+	// Constraints, indexes, generated columns, composite PKs, and upsert
+	f.HasSupportsPartialIndexes = true
+	f.HasSupportsExpressionIndexes = true
+	f.HasSupportsDeferrableUniqueConstraints = true
+	f.HasSupportsNullsDistinctUniqueConstraints = true
+	f.HasSupportsCompositePrimaryKeys = true
+	f.HasSupportsGeneratedColumns = true
+	f.HasSupportsStoredGeneratedColumns = true
+	f.HasSupportsVirtualGeneratedColumns = false
+	f.HasSupportsUpdateConflicts = true
+	f.HasSupportsUpdateConflictsWithTarget = true
+
+	// Comments
+	f.HasSupportsComments = true
+	f.HasSupportsCommentsInline = false
+
+	return PostgresFeatures{BaseFeatures: f}
+}
