@@ -805,16 +805,34 @@ func (f *ManyToManyField) throughLinkFields() (fromFK, toFK *ForeignKey) {
 			return fromFK, toFK
 		}
 	}
-	for _, lf := range f.Through.LocalFields {
+	throughConcrete := f.Through.GetConcreteModel()
+	if throughConcrete == nil {
+		throughConcrete = f.Through
+	}
+	var srcConcrete, tgtConcrete *ModelMeta
+	if f.Meta != nil {
+		srcConcrete = f.Meta.GetConcreteModel()
+	}
+	if f.TargetMeta != nil {
+		tgtConcrete = f.TargetMeta.GetConcreteModel()
+	}
+	for _, lf := range throughConcrete.ConcreteFields {
+		if o2o, ok := lf.(*OneToOneField); ok && o2o.ParentLink {
+			continue
+		}
 		fk, ok := asFK(lf)
 		if !ok {
 			continue
 		}
-		if fromFK == nil && fk.TargetMeta == f.Meta {
+		var fkTargetConcrete *ModelMeta
+		if fk.TargetMeta != nil {
+			fkTargetConcrete = fk.TargetMeta.GetConcreteModel()
+		}
+		if fromFK == nil && (fk.TargetMeta == f.Meta || (srcConcrete != nil && fkTargetConcrete == srcConcrete)) {
 			fromFK = fk
 			continue
 		}
-		if toFK == nil && fk.TargetMeta == f.TargetMeta {
+		if toFK == nil && (fk.TargetMeta == f.TargetMeta || (tgtConcrete != nil && fkTargetConcrete == tgtConcrete)) {
 			toFK = fk
 		}
 	}
@@ -836,68 +854,50 @@ func (f *ManyToManyField) GetJoiningFields(reverseJoin bool) [][2]Field {
 	return nil
 }
 
-func (f *ManyToManyField) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+func (f *ManyToManyField) getPathInfo(direct bool, filteredRelation *FilteredRelation) []PathInfo {
 	fromFK, toFK := f.throughLinkFields()
 	if fromFK == nil || toFK == nil || f.Through == nil {
 		return nil
 	}
-	// Step 1: source -> through (reverse FK on through pointing to source)
-	// Step 2: through -> target (forward FK on through pointing to target)
-	var targetPK Field
-	if f.TargetMeta != nil {
-		targetPK = f.TargetMeta.PK
+	var join1Infos, join2Infos []PathInfo
+	if direct {
+		join1Infos = fromFK.GetReversePathInfo(nil)
+		join2Infos = toFK.GetPathInfo(filteredRelation)
+	} else {
+		join1Infos = toFK.GetReversePathInfo(nil)
+		join2Infos = fromFK.GetPathInfo(filteredRelation)
 	}
-	return []PathInfo{
-		{
-			FromOpts:         f.Meta,
-			ToOpts:           f.Through,
-			TargetFields:     []Field{fromFK},
-			JoinField:        fromFK,
-			M2M:              true,
-			Direct:           false,
-			FilteredRelation: filteredRelation,
-		},
-		{
-			FromOpts:         f.Through,
-			ToOpts:           f.TargetMeta,
-			TargetFields:     []Field{targetPK},
-			JoinField:        toFK,
-			M2M:              true,
-			Direct:           true,
-			FilteredRelation: filteredRelation,
-		},
+	for i := range join1Infos {
+		join1Infos[i].M2M = true
 	}
+	for i := range join2Infos {
+		join2Infos[i].M2M = true
+	}
+	var intermediateInfos []PathInfo
+	if len(join1Infos) > 0 && len(join2Infos) > 0 {
+		join1Final := join1Infos[len(join1Infos)-1].ToOpts
+		join2Initial := join2Infos[0].FromOpts
+		if join1Final != nil && join2Initial != nil && join1Final.GetConcreteModel() != join2Initial.GetConcreteModel() {
+			if join1Final.IsSubclass(join2Initial) {
+				intermediateInfos = join1Final.GetPathToParent(join2Initial)
+			} else {
+				intermediateInfos = join2Initial.GetPathFromParent(join1Final)
+			}
+		}
+	}
+	out := make([]PathInfo, 0, len(join1Infos)+len(intermediateInfos)+len(join2Infos))
+	out = append(out, join1Infos...)
+	out = append(out, intermediateInfos...)
+	out = append(out, join2Infos...)
+	return out
+}
+
+func (f *ManyToManyField) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	return f.getPathInfo(true, filteredRelation)
 }
 
 func (f *ManyToManyField) GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo {
-	fromFK, toFK := f.throughLinkFields()
-	if fromFK == nil || toFK == nil || f.Through == nil {
-		return nil
-	}
-	var sourcePK Field
-	if f.Meta != nil {
-		sourcePK = f.Meta.PK
-	}
-	return []PathInfo{
-		{
-			FromOpts:         f.TargetMeta,
-			ToOpts:           f.Through,
-			TargetFields:     []Field{toFK},
-			JoinField:        toFK,
-			M2M:              true,
-			Direct:           false,
-			FilteredRelation: filteredRelation,
-		},
-		{
-			FromOpts:         f.Through,
-			ToOpts:           f.Meta,
-			TargetFields:     []Field{sourcePK},
-			JoinField:        fromFK,
-			M2M:              true,
-			Direct:           true,
-			FilteredRelation: filteredRelation,
-		},
-	}
+	return f.getPathInfo(false, filteredRelation)
 }
 
 // --- Reverse Relation Descriptors ---

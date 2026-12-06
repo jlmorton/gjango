@@ -356,6 +356,66 @@ func (m *ModelMeta) GetPathToParent(parent *ModelMeta) []PathInfo {
 	return path
 }
 
+// IsSubclass reports whether m is equal to or inherits from other (unwrapping proxies).
+func (m *ModelMeta) IsSubclass(other *ModelMeta) bool {
+	if m == nil || other == nil {
+		return false
+	}
+	mc := m.GetConcreteModel()
+	oc := other.GetConcreteModel()
+	if mc == oc {
+		return true
+	}
+	for _, p := range mc.GetParentList() {
+		if p != nil && p.GetConcreteModel() == oc {
+			return true
+		}
+	}
+	return false
+}
+
+// GetPathFromParent returns the reverse PathInfo steps from parent down to m.
+func (m *ModelMeta) GetPathFromParent(parent *ModelMeta) []PathInfo {
+	if m == parent {
+		return nil
+	}
+	var chain []*ModelMeta
+	var findChain func(cur *ModelMeta) bool
+	findChain = func(cur *ModelMeta) bool {
+		if cur == parent {
+			return true
+		}
+		for _, p := range cur.orderedParents() {
+			if findChain(p) {
+				chain = append(chain, cur)
+				return true
+			}
+		}
+		return false
+	}
+	if !findChain(m) {
+		return nil
+	}
+	prev := parent
+	var path []PathInfo
+	for _, cur := range chain {
+		link := cur.Parents[prev]
+		if link == nil {
+			prev = cur
+			continue
+		}
+		path = append(path, PathInfo{
+			FromOpts:     prev,
+			ToOpts:       cur,
+			TargetFields: []Field{cur.PK},
+			JoinField:    link,
+			Direct:       false,
+		})
+		prev = cur
+	}
+	return path
+}
+
 // Normalize populates derived metadata slices, maps, defaults, and backpointers.
 func (m *ModelMeta) Normalize() {
 	if m.ObjectName == "" && m.ModelName != "" {
@@ -432,6 +492,14 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		}
 		for _, pm := range p.ManyToMany {
 			addField(pm, false)
+		}
+	}
+	if m.Proxy && m.ConcreteModel != nil && m.ConcreteModel != m {
+		for _, cf := range m.ConcreteModel.ConcreteFields {
+			addField(cf, false)
+		}
+		for _, cm := range m.ConcreteModel.ManyToMany {
+			addField(cm, false)
 		}
 	}
 

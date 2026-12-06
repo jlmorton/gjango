@@ -569,9 +569,13 @@ func prefetchM2M(
 
 	// Identify the through table alias in qs.query so we can select sourceFK.Column() alongside target columns.
 	q := qs.query
-	aliases := q.TableMap[rel.Through.DBTable]
+	throughTable := rel.Through.GetConcreteModel().DBTable
+	if sourceFK.ModelMeta() != nil {
+		throughTable = sourceFK.ModelMeta().GetConcreteModel().DBTable
+	}
+	aliases := q.TableMap[throughTable]
 	if len(aliases) == 0 {
-		return nil, nil, dberr.NewFieldError(fmt.Sprintf("prefetch M2M could not locate through table alias for %s", rel.Through.DBTable), nil)
+		return nil, nil, dberr.NewFieldError(fmt.Sprintf("prefetch M2M could not locate through table alias for %s", throughTable), nil)
 	}
 	throughAlias := aliases[len(aliases)-1]
 	qn := db.Backend().Operations().QuoteName
