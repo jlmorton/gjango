@@ -2290,7 +2290,7 @@ func (op *AlterField) Reduce(other Operation, appLabel string) ReduceResult {
 			return ReduceResult{Reduced: true, Ops: []Operation{o}}
 		}
 	case *RenameField:
-		if strings.EqualFold(op.ModelName, o.ModelName) && strings.EqualFold(op.Name, o.OldName) && (op.Field.Column == "" || op.Field.Column == op.Field.EffectiveAttname()) {
+		if strings.EqualFold(op.ModelName, o.ModelName) && strings.EqualFold(op.Name, o.OldName) && !op.Field.DBColumnSet && (op.Field.Column == "" || op.Field.Column == op.Field.EffectiveAttname()) {
 			nf := op.Field.Clone()
 			oldAtt := nf.EffectiveAttname()
 			oldCol := nf.EffectiveColumn()

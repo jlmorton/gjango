@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -60,6 +61,7 @@ type RelationState struct {
 	ThroughFields    [2]string
 	Symmetrical      *bool // nil defaults to true
 	DBTable          string
+	Swappable        *bool // nil defaults to true
 }
 
 // HasDBConstraint reports whether a database foreign key constraint should be created.
@@ -78,6 +80,14 @@ func (r *RelationState) IsSymmetrical() bool {
 	return *r.Symmetrical
 }
 
+// HasSwappable reports whether this relation resolves swappable settings (defaults to true).
+func (r *RelationState) HasSwappable() bool {
+	if r == nil || r.Swappable == nil {
+		return true
+	}
+	return *r.Swappable
+}
+
 // Clone returns a deep copy of RelationState.
 func (r *RelationState) Clone() *RelationState {
 	if r == nil {
@@ -94,6 +104,10 @@ func (r *RelationState) Clone() *RelationState {
 		v := *r.Symmetrical
 		cp.Symmetrical = &v
 	}
+	if r.Swappable != nil {
+		v := *r.Swappable
+		cp.Swappable = &v
+	}
 	return &cp
 }
 
@@ -102,6 +116,7 @@ type FieldState struct {
 	Name                string
 	Attname             string
 	Column              string
+	DBColumnSet         bool // true when db_column was explicitly preserved/specified even if equal to Attname
 	Type                string // Django internal type e.g. "AutoField", "CharField", "ForeignKey"
 	DBType              string
 	Null                bool
@@ -127,11 +142,52 @@ type FieldState struct {
 	Generated           bool
 	GeneratedSQL        string
 	GeneratedPersist    bool
+	GeneratedExprFields []string
 	BaseField           *FieldState
 	CompositeFields     []string
 	Choices             []orm.Choice
+	Validators          []any
+	UploadTo            any
+	SwappableSetting    string
 	Relation            *RelationState
 	ORMField            orm.Field // optional cached/source orm.Field
+}
+
+// EmptyStringsAllowed reports whether blank=True implies an empty string default without prompting.
+func (f FieldState) EmptyStringsAllowed() bool {
+	switch f.Type {
+	case "CharField", "TextField", "SlugField", "EmailField", "URLField",
+		"FileField", "FilePathField", "ImageField", "GenericIPAddressField", "Field":
+		return true
+	default:
+		return false
+	}
+}
+
+var sqlIdentRE = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+
+// ReferencedBaseFields returns base field/attnames referenced by a GeneratedField expression or SQL.
+func (f FieldState) ReferencedBaseFields() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
+	for _, fn := range f.GeneratedExprFields {
+		add(fn)
+	}
+	if f.GeneratedSQL != "" {
+		for _, tok := range sqlIdentRE.FindAllString(f.GeneratedSQL, -1) {
+			add(tok)
+		}
+	}
+	return out
 }
 
 // IsEditable reports whether the field is editable (defaults to true).
@@ -239,8 +295,14 @@ func (f FieldState) Clone() FieldState {
 		cp.BaseField = &bf
 	}
 	cp.CompositeFields = append([]string(nil), f.CompositeFields...)
+	if len(f.GeneratedExprFields) > 0 {
+		cp.GeneratedExprFields = append([]string(nil), f.GeneratedExprFields...)
+	}
 	if len(f.Choices) > 0 {
 		cp.Choices = append([]orm.Choice(nil), f.Choices...)
+	}
+	if len(f.Validators) > 0 {
+		cp.Validators = append([]any(nil), f.Validators...)
 	}
 	if f.Relation != nil {
 		cp.Relation = f.Relation.Clone()
@@ -435,9 +497,12 @@ func (f FieldState) DeconstructMap(ignoreNameAndTarget bool) map[string]any {
 	if f.AutoNowAdd {
 		m["auto_now_add"] = true
 	}
+	if f.Editable != nil && *f.Editable != (!f.AutoNow && !f.AutoNowAdd) {
+		m["editable"] = *f.Editable
+	}
 	if f.HasDefault {
 		m["has_default"] = true
-		m["default"] = f.Default
+		m["default"] = DeepDeconstruct(f.Default)
 		if f.DefaultCallableName != "" {
 			m["default_callable"] = f.DefaultCallableName
 		}
@@ -455,9 +520,21 @@ func (f FieldState) DeconstructMap(ignoreNameAndTarget bool) map[string]any {
 		m["generated"] = true
 		m["generated_sql"] = f.GeneratedSQL
 		m["generated_persist"] = f.GeneratedPersist
+		if len(f.GeneratedExprFields) > 0 {
+			m["generated_expr_fields"] = append([]string(nil), f.GeneratedExprFields...)
+		}
+	}
+	if len(f.CompositeFields) > 0 {
+		m["composite_fields"] = append([]string(nil), f.CompositeFields...)
 	}
 	if len(f.Choices) > 0 {
 		m["choices"] = f.Choices
+	}
+	if len(f.Validators) > 0 {
+		m["validators"] = DeepDeconstruct(f.Validators)
+	}
+	if f.UploadTo != nil {
+		m["upload_to"] = DeepDeconstruct(f.UploadTo)
 	}
 	if f.Relation != nil {
 		relMap := map[string]any{
@@ -1352,6 +1429,8 @@ func (c ConstraintState) Equal(other ConstraintState) bool {
 		reflect.DeepEqual(c.Fields, other.Fields) &&
 		reflect.DeepEqual(c.Columns, other.Columns) &&
 		c.CheckSQL == other.CheckSQL &&
+		qNodeEqual(c.Check, other.Check) &&
+		qNodeEqual(c.Condition, other.Condition) &&
 		c.ConditionSQL == other.ConditionSQL &&
 		reflect.DeepEqual(c.Expressions, other.Expressions) &&
 		c.Deferrable == other.Deferrable &&
@@ -1361,6 +1440,71 @@ func (c ConstraintState) Equal(other ConstraintState) bool {
 		reflect.DeepEqual(c.ForeignKey, other.ForeignKey) &&
 		c.ViolationErrorCode == other.ViolationErrorCode &&
 		c.ViolationErrorMessage == other.ViolationErrorMessage
+}
+
+func qNodeEqual(a, b *orm.QNode) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Connector != b.Connector || a.Negated != b.Negated || len(a.Children) != len(b.Children) {
+		return false
+	}
+	for i := range a.Children {
+		ca, cb := a.Children[i], b.Children[i]
+		na, oka := ca.(*orm.QNode)
+		nb, okb := cb.(*orm.QNode)
+		if oka || okb {
+			if !oka || !okb || !qNodeEqual(na, nb) {
+				return false
+			}
+			continue
+		}
+		pa, okpa := ca.(orm.Predicate)
+		pb, okpb := cb.(orm.Predicate)
+		if okpa && okpb {
+			if pa.Path != pb.Path || !reflect.DeepEqual(DeepDeconstruct(pa.Value), DeepDeconstruct(pb.Value)) {
+				return false
+			}
+			continue
+		}
+		if !reflect.DeepEqual(DeepDeconstruct(ca), DeepDeconstruct(cb)) {
+			return false
+		}
+	}
+	return true
+}
+
+func qNodeReferencedFields(q *orm.QNode) []string {
+	if q == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	var walk func(n *orm.QNode)
+	walk = func(n *orm.QNode) {
+		if n == nil {
+			return
+		}
+		for _, ch := range n.Children {
+			switch c := ch.(type) {
+			case *orm.QNode:
+				walk(c)
+			case orm.Predicate:
+				base := strings.SplitN(c.Path, "__", 2)[0]
+				if base != "" {
+					if _, ok := seen[base]; !ok {
+						seen[base] = struct{}{}
+						out = append(out, base)
+					}
+				}
+			}
+		}
+	}
+	walk(q)
+	return out
 }
 
 // IsUniqueIndex reports whether this ConstraintState is emitted as a UNIQUE INDEX
@@ -2829,6 +2973,29 @@ func (s *ProjectState) Relations() map[ModelKey]map[ModelKey]map[string]FieldSta
 	}
 	s.relations = rels
 	return s.relations
+}
+
+// GetConcreteModelKey resolves ref (e.g. "app.ProxyModel") to its concrete (non-proxy) ModelKey.
+func (s *ProjectState) GetConcreteModelKey(sourceApp, ref string) (ModelKey, bool) {
+	if s == nil {
+		return ModelKey{}, false
+	}
+	curKey := parseModelRef(sourceApp, ref)
+	seen := map[ModelKey]bool{}
+	for {
+		if seen[curKey] {
+			return ModelKey{}, false
+		}
+		seen[curKey] = true
+		ms, ok := s.Models[curKey]
+		if !ok {
+			return curKey, false
+		}
+		if !ms.Options.Proxy || len(ms.Bases) == 0 {
+			return curKey, true
+		}
+		curKey = parseModelRef(curKey.App, ms.Bases[0])
+	}
 }
 
 // Apps returns a rendered StateApps registry for this ProjectState.

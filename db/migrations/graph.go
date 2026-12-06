@@ -3,8 +3,10 @@ package migrations
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/conn"
@@ -141,6 +143,42 @@ func (m *Migration) IsAtomic() bool {
 // String returns "<app_label>.<name>".
 func (m *Migration) String() string {
 	return fmt.Sprintf("%s.%s", m.AppLabel, m.Name)
+}
+
+var nonWordRe = regexp.MustCompile(`\W+`)
+
+// SuggestName returns a suggested filename suffix for the migration, matching
+// Django 5.2's Migration.suggest_name().
+func (m *Migration) SuggestName() string {
+	if m != nil && m.Initial != nil && *m.Initial {
+		return "initial"
+	}
+	if m == nil || len(m.Operations) == 0 {
+		return "auto_" + time.Now().Format("20060102_1504")
+	}
+	fragments := make([]string, 0, len(m.Operations))
+	for _, op := range m.Operations {
+		if op == nil {
+			continue
+		}
+		raw := op.MigrationNameFragment()
+		if raw != "" {
+			fragments = append(fragments, nonWordRe.ReplaceAllString(raw, "_"))
+		}
+	}
+	if len(fragments) == 0 || len(fragments) != len(m.Operations) {
+		return "auto_" + time.Now().Format("20060102_1504")
+	}
+	name := fragments[0]
+	for _, frag := range fragments[1:] {
+		candidate := name + "_" + frag
+		if len(candidate) > 52 {
+			name += "_and_more"
+			break
+		}
+		name = candidate
+	}
+	return name
 }
 
 // MutateState applies all operations' StateForwards to projectState.
