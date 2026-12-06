@@ -529,8 +529,8 @@ func validateDeferredFields(meta *ModelMeta, fields []string) error {
 					cur = rf.TargetModelMeta()
 					continue
 				}
-				if rr, ok := item.(ReverseRelation); ok && rr.Model() != nil {
-					cur = rr.Model()
+				if rr, ok := item.(ReverseRelation); ok && rr.RelatedModel() != nil {
+					cur = rr.RelatedModel()
 					continue
 				}
 				return dberr.NewFieldDoesNotExistError(cur.ObjectName, p, "", nil)

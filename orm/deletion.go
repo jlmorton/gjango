@@ -372,12 +372,10 @@ func getCandidateRelationsToDelete(meta *ModelMeta, keepParents bool) []ReverseR
 			if rel == nil || rel.IsManyToMany() {
 				continue
 			}
-			if isParent {
-				if fk, ok := asFK(rel.Field()); ok && fk.ParentLink {
-					relModel := rel.RelatedModel()
-					if relModel != nil && selfAndAncestors[relModel.GetConcreteModel()] {
-						continue
-					}
+			if fk, ok := asFK(rel.Field()); ok && fk.ParentLink {
+				relModel := rel.RelatedModel()
+				if relModel != nil && selfAndAncestors[relModel.GetConcreteModel()] {
+					continue
 				}
 			}
 			if _, ok := seen[rel]; !ok {
