@@ -3,6 +3,7 @@ package orm
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/go-django-orm/go-django-orm/db/types"
 )
@@ -164,6 +165,57 @@ func (q *QNode) Not() *QNode {
 	cp := q.Clone()
 	cp.Negated = !cp.Negated
 	return cp
+}
+
+// String returns a Django-style repr string for the QNode, e.g. "<Q: (AND: ('a', 1))>".
+func (q *QNode) String() string {
+	if q == nil {
+		return "<Q: (AND: )>"
+	}
+	return fmt.Sprintf("<Q: %s>", q.formatNode())
+}
+
+func (q *QNode) formatNode() string {
+	conn := q.Connector.String()
+	if conn == "" {
+		conn = "AND"
+	}
+	parts := make([]string, len(q.Children))
+	for i, c := range q.Children {
+		switch v := c.(type) {
+		case *QNode:
+			parts[i] = v.formatNode()
+		case Predicate:
+			parts[i] = fmt.Sprintf("('%s', %s)", v.Path, formatQReprValue(v.Value))
+		default:
+			parts[i] = fmt.Sprint(v)
+		}
+	}
+	inner := fmt.Sprintf("(%s: %s)", conn, strings.Join(parts, ", "))
+	if q.Negated {
+		return fmt.Sprintf("(NOT %s)", inner)
+	}
+	return inner
+}
+
+func formatQReprValue(v any) string {
+	if v == nil {
+		return "None"
+	}
+	if m, ok := v.(Model); ok {
+		name := "Model"
+		if meta := m.ModelMeta(); meta != nil && meta.ObjectName != "" {
+			name = meta.ObjectName
+		}
+		if s, ok := v.(fmt.Stringer); ok {
+			return fmt.Sprintf("<%s: %s>", name, s.String())
+		}
+		return fmt.Sprintf("<%s: %s object (%v)>", name, name, m.PK())
+	}
+	if s, ok := v.(string); ok {
+		return fmt.Sprintf("'%s'", s)
+	}
+	return fmt.Sprint(v)
 }
 
 // Clone deep-copies the QNode tree.

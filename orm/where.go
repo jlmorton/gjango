@@ -63,8 +63,7 @@ func (w *WhereNode) Add(child Expression, conn types.Connector) {
 		w.Children = append(w.Children, sub.Children...)
 		return
 	}
-	if len(w.Children) == 0 && !w.Negated {
-		w.Connector = conn
+	if len(w.Children) == 0 && !w.Negated && w.Connector == conn {
 		w.Children = append(w.Children, child)
 		return
 	}

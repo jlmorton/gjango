@@ -791,6 +791,96 @@ func (qs *QuerySet[T]) SelectForUpdate(opts ...ForUpdateOption) *QuerySet[T] {
 	return cp
 }
 
+// ComplexFilter adds filterObj (*QNode, KV, Predicate, or Expression) to the QuerySet filters.
+func (qs *QuerySet[T]) ComplexFilter(filterObj any) *QuerySet[T] {
+	if qs.err != nil {
+		return qs.clone()
+	}
+	if qn, ok := filterObj.(*QNode); ok {
+		cp := qs.clone()
+		if err := cp.query.AddQ(qn); err != nil {
+			cp.err = err
+		}
+		return cp
+	}
+	return qs.Filter(filterObj)
+}
+
+// And combines two QuerySets with SQL AND (matching Django's qs1 & qs2).
+func (qs *QuerySet[T]) And(other *QuerySet[T]) *QuerySet[T] {
+	return qs.combineBoolean(types.AND, other)
+}
+
+// Or combines two QuerySets with SQL OR (matching Django's qs1 | qs2).
+func (qs *QuerySet[T]) Or(other *QuerySet[T]) *QuerySet[T] {
+	return qs.combineBoolean(types.OR, other)
+}
+
+// Xor combines two QuerySets with SQL XOR (matching Django's qs1 ^ qs2).
+func (qs *QuerySet[T]) Xor(other *QuerySet[T]) *QuerySet[T] {
+	return qs.combineBoolean(types.XOR, other)
+}
+
+func (qs *QuerySet[T]) combineBoolean(connType types.Connector, other *QuerySet[T]) *QuerySet[T] {
+	if qs.err != nil {
+		return qs.clone()
+	}
+	if other == nil {
+		cp := qs.clone()
+		cp.err = dberr.NewFieldError("Cannot combine with nil QuerySet.", nil)
+		return cp
+	}
+	if other.err != nil {
+		cp := qs.clone()
+		cp.err = other.err
+		return cp
+	}
+	if err := qs.checkNotCombined(connType.String()); err != nil {
+		cp := qs.clone()
+		cp.err = err
+		return cp
+	}
+	if err := other.checkNotCombined(connType.String()); err != nil {
+		cp := qs.clone()
+		cp.err = err
+		return cp
+	}
+
+	selfEmpty := qs.query != nil && qs.query.IsEmpty()
+	otherEmpty := other.query != nil && other.query.IsEmpty()
+	if connType == types.AND {
+		if otherEmpty {
+			return other.clone()
+		}
+		if selfEmpty {
+			return qs.clone()
+		}
+	} else {
+		if selfEmpty {
+			return other.clone()
+		}
+		if otherEmpty {
+			return qs.clone()
+		}
+	}
+
+	left := qs
+	right := other
+	if connType != types.AND {
+		if !left.query.CanFilter() {
+			left = NewQuerySet[T](qs.db, qs.meta).Filter(KV{"pk__in": left})
+		}
+		if !right.query.CanFilter() {
+			right = NewQuerySet[T](other.db, other.meta).Filter(KV{"pk__in": right})
+		}
+	}
+	cp := left.clone()
+	if err := cp.query.Combine(right.query, connType); err != nil {
+		cp.err = err
+	}
+	return cp
+}
+
 // Union combines this QuerySet with others using SQL UNION (deduplicated).
 func (qs *QuerySet[T]) Union(others ...*QuerySet[T]) *QuerySet[T] {
 	return qs.combine("union", false, others...)

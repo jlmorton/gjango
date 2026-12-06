@@ -82,7 +82,10 @@ func (m *Manager[T]) UsingDB(db *conn.DB) *Manager[T] {
 
 func (m *Manager[T]) All() *QuerySet[T]                  { return m.GetQuerySet() }
 func (m *Manager[T]) None() *QuerySet[T]                 { return m.GetQuerySet().None() }
-func (m *Manager[T]) Filter(args ...any) *QuerySet[T]    { return m.GetQuerySet().Filter(args...) }
+func (m *Manager[T]) Filter(args ...any) *QuerySet[T]        { return m.GetQuerySet().Filter(args...) }
+func (m *Manager[T]) ComplexFilter(filterObj any) *QuerySet[T] {
+	return m.GetQuerySet().ComplexFilter(filterObj)
+}
 func (m *Manager[T]) Exclude(args ...any) *QuerySet[T]   { return m.GetQuerySet().Exclude(args...) }
 func (m *Manager[T]) OrderBy(fields ...any) *QuerySet[T] { return m.GetQuerySet().OrderBy(fields...) }
 func (m *Manager[T]) Reverse() *QuerySet[T]              { return m.GetQuerySet().Reverse() }

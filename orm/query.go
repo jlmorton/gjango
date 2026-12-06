@@ -468,9 +468,13 @@ func (q *Query) ChangeAliases(changeMap map[string]string) {
 }
 
 // BumpPrefix re-prefixes aliases in q to avoid colliding with outerQuery (e.g. "U0", "U1").
-func (q *Query) BumpPrefix(outerQuery *Query) {
+func (q *Query) BumpPrefix(outerQuery *Query, exclude ...map[string]struct{}) {
 	if outerQuery == nil {
 		return
+	}
+	var excl map[string]struct{}
+	if len(exclude) > 0 {
+		excl = exclude[0]
 	}
 	prefix := "U"
 	if outerQuery.AliasPrefix == "U" {
@@ -481,12 +485,139 @@ func (q *Query) BumpPrefix(outerQuery *Query) {
 	q.AliasPrefix = prefix
 	changeMap := make(map[string]string, len(q.AliasOrder))
 	for i, oldAlias := range q.AliasOrder {
+		if excl != nil {
+			if _, skip := excl[oldAlias]; skip {
+				continue
+			}
+		}
 		changeMap[oldAlias] = fmt.Sprintf("%s%d", prefix, i)
 	}
 	q.ChangeAliases(changeMap)
 	for outerAlias := range outerQuery.AliasMap {
 		q.ExternalAliases[outerAlias] = true
 	}
+}
+
+// Combine merges rhs's WHERE clause, joins, annotations, and ordering into q using conn
+// (matching Django 5.2's sql.Query.combine for QuerySet &, |, and ^).
+func (q *Query) Combine(rhs *Query, conn types.Connector) error {
+	if rhs == nil {
+		return nil
+	}
+	if q.Model != rhs.Model {
+		return dberr.NewFieldError("Cannot combine queries on two different base models.", nil)
+	}
+	if q.IsSliced() || rhs.IsSliced() {
+		return dberr.NewFieldError("Cannot combine queries once a slice has been taken.", nil)
+	}
+	if q.Distinct != rhs.Distinct {
+		return dberr.NewFieldError("Cannot combine a unique query with a non-unique query.", nil)
+	}
+	if len(q.DistinctFields) != len(rhs.DistinctFields) {
+		return dberr.NewFieldError("Cannot combine queries with different distinct fields.", nil)
+	}
+	for i := range q.DistinctFields {
+		if q.DistinctFields[i] != rhs.DistinctFields[i] {
+			return dberr.NewFieldError("Cannot combine queries with different distinct fields.", nil)
+		}
+	}
+
+	initialAlias := q.GetInitialAlias()
+	rhsClone := rhs.Clone()
+	rhsInitial := rhsClone.GetInitialAlias()
+	rhsClone.BumpPrefix(q, map[string]struct{}{rhsInitial: {}})
+
+	changeMap := make(map[string]string)
+	if rhsInitial != initialAlias {
+		changeMap[rhsInitial] = initialAlias
+	}
+	conjunction := conn == types.AND
+
+	reuse := make(map[string]struct{})
+	if !conjunction {
+		for alias := range q.AliasMap {
+			reuse[alias] = struct{}{}
+		}
+	}
+
+	jp := NewJoinPromoter(conn, 2, false)
+	var existingInner []string
+	for alias, entry := range q.AliasMap {
+		if entry.GetJoinType() == types.INNER {
+			existingInner = append(existingInner, alias)
+		}
+	}
+	jp.AddVotes(existingInner)
+
+	var rhsVotes []string
+	for _, alias := range rhsClone.AliasOrder {
+		if alias == rhsInitial {
+			continue
+		}
+		entry, ok := rhsClone.AliasMap[alias]
+		if !ok {
+			continue
+		}
+		join, ok := entry.(*Join)
+		if !ok {
+			continue
+		}
+		relabeled := join.RelabeledClone(changeMap).(*Join)
+		newAlias := q.Join(relabeled, reuse)
+		if join.JoinType == types.INNER {
+			rhsVotes = append(rhsVotes, newAlias)
+		}
+		delete(reuse, newAlias)
+		if alias != newAlias {
+			changeMap[alias] = newAlias
+		}
+		if rhsClone.AliasRefcount[alias] == 0 {
+			q.UnrefAlias(newAlias, 1)
+		}
+	}
+	jp.AddVotes(rhsVotes)
+	jp.UpdateJoinTypes(q)
+
+	if rhsClone.Where != nil {
+		w := rhsClone.Where.Clone().(*WhereNode)
+		if len(changeMap) > 0 {
+			w = w.RelabeledClone(changeMap).(*WhereNode)
+		}
+		q.Where.Add(w, conn)
+	}
+
+	for _, k := range rhsClone.AnnotationOrder {
+		if _, exists := q.Annotations[k]; !exists {
+			q.AnnotationOrder = append(q.AnnotationOrder, k)
+		}
+		ann := rhsClone.Annotations[k].Clone()
+		if len(changeMap) > 0 {
+			ann = ann.RelabeledClone(changeMap)
+		}
+		q.Annotations[k] = ann
+	}
+
+	if conn == types.OR && len(q.ExtraSelect) > 0 && len(rhsClone.ExtraSelect) > 0 {
+		return dberr.NewFieldError("When merging querysets using 'or', you cannot have extra(select=...) on both sides.", nil)
+	}
+	for _, k := range rhsClone.ExtraSelectOrder {
+		if _, exists := q.ExtraSelect[k]; !exists {
+			q.ExtraSelectOrder = append(q.ExtraSelectOrder, k)
+		}
+		q.ExtraSelect[k] = rhsClone.ExtraSelect[k]
+	}
+
+	if len(rhsClone.OrderBy) > 0 {
+		q.OrderBy = make([]any, len(rhsClone.OrderBy))
+		for i, o := range rhsClone.OrderBy {
+			if expr, ok := o.(Expression); ok && len(changeMap) > 0 {
+				q.OrderBy[i] = expr.RelabeledClone(changeMap)
+			} else {
+				q.OrderBy[i] = o
+			}
+		}
+	}
+	return nil
 }
 
 // ResolveDeferredOuterRefs resolves any OuterRef / ResolvedOuterRef nodes inside q against q.OuterQuery.
