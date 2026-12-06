@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/go-django-orm/go-django-orm/db/types"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 // QItem is any item that can be passed into Q(...), And(...), Or(...), Xor(...), or Not(...).

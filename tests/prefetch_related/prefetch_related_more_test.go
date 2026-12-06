@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-django-orm/go-django-orm/db/backends/sqlite3"
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/orm"
-	"github.com/go-django-orm/go-django-orm/ormtest"
+	"github.com/jlmorton/gjango/db/backends/sqlite3"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/orm"
+	"github.com/jlmorton/gjango/ormtest"
 )
 
 func TestDefaultManagerTests(t *testing.T) {

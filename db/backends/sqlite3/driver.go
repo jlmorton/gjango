@@ -1,4 +1,4 @@
-// Package sqlite3 implements the Django 5.2 SQLite3 database backend for go-django-orm.
+// Package sqlite3 implements the Django 5.2 SQLite3 database backend for gjango.
 //
 // This package depends only on the Go standard library, github.com/mattn/go-sqlite3,
 // db/dberr, db/types, and db/backend.
@@ -23,7 +23,7 @@ import (
 
 	sqlite3 "github.com/mattn/go-sqlite3"
 
-	"github.com/go-django-orm/go-django-orm/db/types"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 // DriverName is the database/sql driver name registered for Django-compatible SQLite3 connections.

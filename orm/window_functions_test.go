@@ -7,13 +7,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/backends/mysql"
-	"github.com/go-django-orm/go-django-orm/db/backends/postgresql"
-	"github.com/go-django-orm/go-django-orm/db/backends/sqlite3"
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/db/types"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/backends/mysql"
+	"github.com/jlmorton/gjango/db/backends/postgresql"
+	"github.com/jlmorton/gjango/db/backends/sqlite3"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/types"
+	"github.com/jlmorton/gjango/orm"
 )
 
 // qualifyBackend wraps sqlite3 backend to test SupportsWindowQualify() == true SQL emission.

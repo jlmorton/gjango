@@ -6,8 +6,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/go-django-orm/go-django-orm/db/dberr"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/orm"
 )
 
 func init() {

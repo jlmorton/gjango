@@ -6,8 +6,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
 )
 
 // DefaultIndexSuffix is the default suffix for auto-generated index names, matching Django's Index.suffix.

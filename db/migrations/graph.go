@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/conn"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/conn"
 )
 
 // MigrationKey uniquely identifies a migration by (App, Name).

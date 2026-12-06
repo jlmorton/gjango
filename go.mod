@@ -1,4 +1,4 @@
-module github.com/go-django-orm/go-django-orm
+module github.com/jlmorton/gjango
 
 go 1.26.5
 

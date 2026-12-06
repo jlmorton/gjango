@@ -1,4 +1,4 @@
-// Command dgo extracts Django 5.2 model metadata into SchemaIR JSON and
+// Command gjango extracts Django 5.2 model metadata into SchemaIR JSON and
 // generates gofmt-formatted Go ORM model packages.
 package main
 
@@ -11,16 +11,42 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
-	"github.com/go-django-orm/go-django-orm/codegen"
-	"github.com/go-django-orm/go-django-orm/ir"
+	"github.com/jlmorton/gjango/codegen"
+	"github.com/jlmorton/gjango/ir"
 )
 
-const (
-	defaultVenvPython = "/Users/jmorton/dev/repos/go-django-orm/python/.venv/bin/python"
-	defaultCompilerPy = "/Users/jmorton/dev/repos/go-django-orm/python/dgo_compiler/cli.py"
-)
+func repoRoot() string {
+	if cwd, err := os.Getwd(); err == nil {
+		dir := cwd
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+				return dir
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		dir := filepath.Dir(file)
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+				return dir
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return ""
+}
 
 type stringSliceFlag []string
 
@@ -42,7 +68,7 @@ func main() {
 			}
 			os.Exit(exitErr.code)
 		}
-		fmt.Fprintf(os.Stderr, "dgo: %v\n", err)
+		fmt.Fprintf(os.Stderr, "gjango: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -78,14 +104,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprint(w, `Usage: dgo <subcommand> [flags]
+	fmt.Fprint(w, `Usage: gjango <subcommand> [flags]
 
 Subcommands:
-  extract       Extract Django 5.2 model SchemaIR JSON via Python dgo_compiler
+  extract       Extract Django 5.2 model SchemaIR JSON via Python gjango_compiler
   generate      Generate Go ORM model files from a SchemaIR JSON file
   gen-test-app  Extract a Django test app and generate Go ORM code in one step
 
-Run "dgo <subcommand> --help" for subcommand flags.
+Run "gjango <subcommand> --help" for subcommand flags.
 `)
 }
 
@@ -258,7 +284,7 @@ func runGenTestApp(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if fs.NArg() < 1 {
-		return errors.New("gen-test-app requires <app> positional argument (e.g. dgo gen-test-app basic)")
+		return errors.New("gen-test-app requires <app> positional argument (e.g. gjango gen-test-app basic)")
 	}
 	appArg := strings.Join(fs.Args(), ",")
 	parts := strings.Split(appArg, ",")
@@ -329,30 +355,31 @@ func invokePythonCompiler(pyArgs []string, stderr io.Writer) ([]byte, error) {
 	cmd.Stdout = &outBuf
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("python dgo_compiler failed (%s %s): %w", pyExe, cliPy, err)
+		return nil, fmt.Errorf("python gjango_compiler failed (%s %s): %w", pyExe, cliPy, err)
 	}
 	return outBuf.Bytes(), nil
 }
 
 func findPythonExecutable() string {
-	if env := strings.TrimSpace(os.Getenv("DGO_PYTHON")); env != "" {
-		return env
+	for _, envVar := range []string{"GJANGO_PYTHON", "DGO_PYTHON"} {
+		if env := strings.TrimSpace(os.Getenv(envVar)); env != "" {
+			return env
+		}
 	}
-	candidates := []string{
-		filepath.Join("python", ".venv", "bin", "python"),
-		defaultVenvPython,
-	}
+	var candidates []string
 	if cwd, err := os.Getwd(); err == nil {
 		dir := cwd
 		for {
-			cand := filepath.Join(dir, "python", ".venv", "bin", "python")
-			candidates = append([]string{cand}, candidates...)
+			candidates = append(candidates, filepath.Join(dir, "python", ".venv", "bin", "python"))
 			parent := filepath.Dir(dir)
 			if parent == dir {
 				break
 			}
 			dir = parent
 		}
+	}
+	if root := repoRoot(); root != "" {
+		candidates = append(candidates, filepath.Join(root, "python", ".venv", "bin", "python"))
 	}
 	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() {
@@ -367,7 +394,7 @@ func findCompilerCLI() (string, error) {
 	if cwd, err := os.Getwd(); err == nil {
 		dir := cwd
 		for {
-			candidates = append(candidates, filepath.Join(dir, "python", "dgo_compiler", "cli.py"))
+			candidates = append(candidates, filepath.Join(dir, "python", "gjango_compiler", "cli.py"))
 			parent := filepath.Dir(dir)
 			if parent == dir {
 				break
@@ -375,13 +402,15 @@ func findCompilerCLI() (string, error) {
 			dir = parent
 		}
 	}
-	candidates = append(candidates, defaultCompilerPy)
+	if root := repoRoot(); root != "" {
+		candidates = append(candidates, filepath.Join(root, "python", "gjango_compiler", "cli.py"))
+	}
 	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() {
 			return c, nil
 		}
 	}
-	return "", fmt.Errorf("could not locate python/dgo_compiler/cli.py")
+	return "", fmt.Errorf("could not locate python/gjango_compiler/cli.py")
 }
 
 // reorderFlagsFirst moves flags (and their values) before positional arguments so

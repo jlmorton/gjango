@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-django-orm/go-django-orm/db/types"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 // Compile-time interface satisfaction checks.

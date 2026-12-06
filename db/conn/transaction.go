@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/jlmorton/gjango/db/dberr"
 )
 
 // AtomicOptions configures the behavior of Atomic.

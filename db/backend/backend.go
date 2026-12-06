@@ -1,5 +1,5 @@
 // Package backend defines the database backend Service Provider Interface (SPI)
-// for go-django-orm, modeled on Django 5.2's django.db.backends.base.
+// for gjango, modeled on Django 5.2's django.db.backends.base.
 //
 // This package depends only on the Go standard library, db/dberr, and db/types.
 // It must never import orm or driver-specific packages.
@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-django-orm/go-django-orm/db/dberr"
-	"github.com/go-django-orm/go-django-orm/db/types"
+	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 // Executor abstracts query execution over *sql.DB, *sql.Conn, *sql.Tx, or conn.DB.

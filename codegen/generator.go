@@ -14,11 +14,11 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/go-django-orm/go-django-orm/db/types"
-	"github.com/go-django-orm/go-django-orm/ir"
+	"github.com/jlmorton/gjango/db/types"
+	"github.com/jlmorton/gjango/ir"
 )
 
-const ormModuleBase = "github.com/go-django-orm/go-django-orm"
+const ormModuleBase = "github.com/jlmorton/gjango"
 
 // Options configures Go model code generation from a *ir.SchemaIR.
 type Options struct {

@@ -1,4 +1,4 @@
-"""Python compiler and test inventory tooling for go-django-orm."""
+"""Python compiler and test inventory tooling for gjango."""
 
 from .test_inventory import (
     SUBSYSTEM_ORDER,

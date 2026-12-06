@@ -1,4 +1,4 @@
-// Package mysql implements the go-django-orm database backend SPI for MySQL 8.0+
+// Package mysql implements the gjango database backend SPI for MySQL 8.0+
 // via github.com/go-sql-driver/mysql, modeled on Django 5.2's mysql backend.
 package mysql
 
@@ -9,8 +9,8 @@ import (
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
 )
 
 // Compile-time interface satisfaction check.

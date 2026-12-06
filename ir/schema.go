@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// SchemaVersion is the current IR schema format version emitted by dgo_compiler.
+// SchemaVersion is the current IR schema format version emitted by gjango_compiler.
 const SchemaVersion = "1.0"
 
 // SchemaIR is the root IR document emitted by the Python Django model introspector.

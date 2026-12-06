@@ -14,9 +14,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
-	"github.com/go-django-orm/go-django-orm/db/types"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 // --- Recording mock backend.Executor for DDL tests ---

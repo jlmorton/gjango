@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
 )
 
 var collationRe = regexp.MustCompile(`^[\w-]+$`)

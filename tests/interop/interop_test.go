@@ -4,27 +4,43 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/go-django-orm/go-django-orm/db/backends/sqlite3"
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/db/types"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/backends/sqlite3"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/types"
+	"github.com/jlmorton/gjango/orm"
 )
 
 const (
-	pythonBin        = "/Users/jmorton/dev/repos/go-django-orm/python/.venv/bin/python"
-	djangoTestsDir   = "/Users/jmorton/dev/repos/go-django-orm/third_party/django/tests"
 	unicodeHeadline  = "日本語テスト — café 🚀"
 	asciiHeadline    = "Python ASCII Article"
 	updatedHeadline  = "Go Updated Headline — αβγ"
 	goNewHeadline    = "Go Created Article — 東京 🦀"
 	deleteTargetText = "Delete Me From Go"
 )
+
+func interopPaths(t *testing.T) (pythonBin, djangoTestsDir string) {
+	t.Helper()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	py := filepath.Join(root, "python", ".venv", "bin", "python")
+	testsDir := filepath.Join(root, "third_party", "django", "tests")
+	if _, err := os.Stat(py); err != nil {
+		t.Skipf("python venv not present at %s: %v", py, err)
+	}
+	if _, err := os.Stat(testsDir); err != nil {
+		t.Skipf("third_party/django/tests not present at %s: %v", testsDir, err)
+	}
+	return py, testsDir
+}
 
 type stepAState struct {
 	ArticleASCIIID      int64  `json:"article_ascii_id"`
@@ -58,8 +74,10 @@ type stepCExpected struct {
 
 func runPythonScript(t *testing.T, script string, args ...string) string {
 	t.Helper()
+	pythonBin, djangoTestsDir := interopPaths(t)
 	cmdArgs := append([]string{"-c", script}, args...)
 	cmd := exec.Command(pythonBin, cmdArgs...)
+	cmd.Env = append(os.Environ(), "GJANGO_DJANGO_TESTS_DIR="+djangoTestsDir)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -70,10 +88,10 @@ func runPythonScript(t *testing.T, script string, args ...string) string {
 }
 
 const pythonBootstrap = `
-import json, sys, uuid
+import json, os, sys, uuid
 from datetime import datetime
 
-sys.path.insert(0, ` + `"` + djangoTestsDir + `"` + `)
+sys.path.insert(0, os.environ["GJANGO_DJANGO_TESTS_DIR"])
 
 from django.conf import settings
 db_path = sys.argv[1]

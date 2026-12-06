@@ -1,6 +1,6 @@
 package postgresql
 
-import "github.com/go-django-orm/go-django-orm/db/backend"
+import "github.com/jlmorton/gjango/db/backend"
 
 // Compile-time interface satisfaction check.
 var _ backend.Features = PostgresFeatures{}

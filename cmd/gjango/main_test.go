@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-django-orm/go-django-orm/ir"
+	"github.com/jlmorton/gjango/ir"
 )
 
-func TestDgoCLI_GenerateFromIRFile(t *testing.T) {
+func TestGjangoCLI_GenerateFromIRFile(t *testing.T) {
 	irJSON := `{
   "version": "1.0",
   "django_version": "5.2",
@@ -46,7 +46,7 @@ func TestDgoCLI_GenerateFromIRFile(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	err := run([]string{"generate", "--ir", irPath, "--out", outDir, "--package", "demogen", "--single-package"}, &stdout, &stderr)
 	if err != nil {
-		t.Fatalf("dgo generate failed: %v\nstderr: %s", err, stderr.String())
+		t.Fatalf("gjango generate failed: %v\nstderr: %s", err, stderr.String())
 	}
 	genFile := filepath.Join(outDir, "models_gen.go")
 	data, err := os.ReadFile(genFile)
@@ -59,9 +59,10 @@ func TestDgoCLI_GenerateFromIRFile(t *testing.T) {
 	}
 }
 
-func TestDgoCLI_ExtractAndGenTestApp(t *testing.T) {
-	if _, err := os.Stat(defaultVenvPython); err != nil {
-		t.Skipf("python venv not present at %s: %v", defaultVenvPython, err)
+func TestGjangoCLI_ExtractAndGenTestApp(t *testing.T) {
+	venvPy := filepath.Join(repoRoot(), "python", ".venv", "bin", "python")
+	if _, err := os.Stat(venvPy); err != nil {
+		t.Skipf("python venv not present at %s: %v", venvPy, err)
 	}
 
 	tmpDir := t.TempDir()
@@ -69,7 +70,7 @@ func TestDgoCLI_ExtractAndGenTestApp(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	if err := run([]string{"extract", "--django-test", "basic", "-o", irOut}, &stdout, &stderr); err != nil {
-		t.Fatalf("dgo extract failed: %v\nstderr: %s", err, stderr.String())
+		t.Fatalf("gjango extract failed: %v\nstderr: %s", err, stderr.String())
 	}
 	raw, err := os.ReadFile(irOut)
 	if err != nil {
@@ -88,7 +89,7 @@ func TestDgoCLI_ExtractAndGenTestApp(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	if err := run([]string{"gen-test-app", "basic", "--out", genOut, "--package", "basictest"}, &stdout, &stderr); err != nil {
-		t.Fatalf("dgo gen-test-app failed: %v\nstderr: %s", err, stderr.String())
+		t.Fatalf("gjango gen-test-app failed: %v\nstderr: %s", err, stderr.String())
 	}
 	modelBytes, err := os.ReadFile(filepath.Join(genOut, "models_gen.go"))
 	if err != nil {
@@ -99,7 +100,7 @@ func TestDgoCLI_ExtractAndGenTestApp(t *testing.T) {
 	}
 }
 
-func TestDgoCLI_ArgValidation(t *testing.T) {
+func TestGjangoCLI_ArgValidation(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if err := run([]string{"extract"}, &stdout, &stderr); err == nil {
 		t.Fatal("expected error for extract without --django-test or --settings")

@@ -5,8 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/orm"
 )
 
 var (

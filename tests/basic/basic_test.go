@@ -16,12 +16,12 @@ import (
 
 	sqlite3 "github.com/mattn/go-sqlite3"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	bsqlite "github.com/go-django-orm/go-django-orm/db/backends/sqlite3"
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
-	"github.com/go-django-orm/go-django-orm/orm"
-	"github.com/go-django-orm/go-django-orm/ormtest"
+	"github.com/jlmorton/gjango/db/backend"
+	bsqlite "github.com/jlmorton/gjango/db/backends/sqlite3"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/orm"
+	"github.com/jlmorton/gjango/ormtest"
 )
 
 type lazyText string

@@ -11,12 +11,12 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
-	"github.com/go-django-orm/go-django-orm/db/types"
-	"github.com/go-django-orm/go-django-orm/ir"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/db/types"
+	"github.com/jlmorton/gjango/ir"
+	"github.com/jlmorton/gjango/orm"
 )
 
 // Bool returns a pointer to v. Useful for optional boolean fields in migration structs.

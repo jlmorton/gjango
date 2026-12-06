@@ -7,8 +7,8 @@ import (
 
 	sqlite3 "github.com/mattn/go-sqlite3"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
 )
 
 // Compile-time interface satisfaction check.

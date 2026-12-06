@@ -6,9 +6,9 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
-	"github.com/go-django-orm/go-django-orm/db/types"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 // Model is the runtime interface implemented by generated and dynamic ORM models.

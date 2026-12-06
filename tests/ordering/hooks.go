@@ -1,6 +1,6 @@
 package ordering
 
-import "github.com/go-django-orm/go-django-orm/orm"
+import "github.com/jlmorton/gjango/orm"
 
 func init() {
 	OrderedByFArticleMeta.OrderingExprs = []any{

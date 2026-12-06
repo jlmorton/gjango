@@ -1,4 +1,4 @@
-// Package postgresql implements the Django 5.2 PostgreSQL database backend for go-django-orm
+// Package postgresql implements the Django 5.2 PostgreSQL database backend for gjango
 // using github.com/jackc/pgx/v5/stdlib.
 package postgresql
 
@@ -11,8 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
 )
 
 // Compile-time interface satisfaction check.

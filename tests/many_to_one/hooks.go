@@ -1,6 +1,6 @@
 package many_to_one
 
-import "github.com/go-django-orm/go-django-orm/orm"
+import "github.com/jlmorton/gjango/orm"
 
 func init() {
 	SchoolMeta.DefaultManagerFilter = func(qs *orm.QuerySet[orm.Model]) *orm.QuerySet[orm.Model] {

@@ -4,8 +4,8 @@ import (
 	"database/sql/driver"
 	"reflect"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/types"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 // LookupSep is Django's lookup path separator ("__").

@@ -1,5 +1,5 @@
 // Package ormtest provides Django-inspired test suite, transaction isolation,
-// query capture, and assertion helpers for go-django-orm tests.
+// query capture, and assertion helpers for gjango tests.
 //
 // TestCase creates the schema once and isolates each subtest inside an outer
 // database transaction via db.BeginTestTransaction, rolling back automatically
@@ -19,13 +19,13 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/backends/mysql"
-	"github.com/go-django-orm/go-django-orm/db/backends/postgresql"
-	"github.com/go-django-orm/go-django-orm/db/backends/sqlite3"
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/backends/mysql"
+	"github.com/jlmorton/gjango/db/backends/postgresql"
+	"github.com/jlmorton/gjango/db/backends/sqlite3"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/orm"
 )
 
 const (

@@ -6,9 +6,9 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/dberr"
 )
 
 // ReduceResult describes the outcome of Operation.Reduce(other, appLabel).

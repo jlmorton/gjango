@@ -1,6 +1,6 @@
 package update_only_fields
 
-import "github.com/go-django-orm/go-django-orm/orm"
+import "github.com/jlmorton/gjango/orm"
 
 type nonConcreteField struct {
 	*orm.IntegerField

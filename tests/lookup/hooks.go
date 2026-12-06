@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/orm"
 )
 
 // String implements fmt.Stringer matching Django's Alarm.__str__.

@@ -1,6 +1,6 @@
 {
   "django_version": "5.2.20",
-  "generated_by": "python/dgo_compiler/test_inventory.py",
+  "generated_by": "python/gjango_compiler/test_inventory.py",
   "summary": {
     "total_apps": 122,
     "total_files": 364,

@@ -12,7 +12,7 @@ import django
 from django.conf import settings
 
 try:
-    from dgo_compiler.extract import extract_schema
+    from gjango_compiler.extract import extract_schema
 except ImportError:
     from extract import extract_schema
 
@@ -38,7 +38,7 @@ def _resolve_django_tests_dir(explicit: str | None) -> Path:
 
     candidates = [
         Path(django.__file__).resolve().parent.parent / "tests",
-        Path("/Users/jmorton/dev/repos/go-django-orm/third_party/django/tests"),
+        Path(__file__).resolve().parents[2] / "third_party" / "django" / "tests",
     ]
     for candidate in candidates:
         if candidate.is_dir():
@@ -67,7 +67,7 @@ def _setup_django_test_apps(
                 "other": {"ENGINE": "django.db.backends.sqlite3"},
             },
             INSTALLED_APPS=installed,
-            SECRET_KEY="dgo-compiler-django-test-secret-key",
+            SECRET_KEY="gjango-compiler-django-test-secret-key",
             DEFAULT_AUTO_FIELD="django.db.models.AutoField",
             USE_TZ=False,
         )
@@ -132,7 +132,7 @@ def _setup_project_settings(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="dgo_compiler",
+        prog="gjango_compiler",
         description="Extract Django 5.2 model metadata into SchemaIR JSON.",
     )
     mode = parser.add_mutually_exclusive_group(required=True)

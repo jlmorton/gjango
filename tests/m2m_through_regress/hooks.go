@@ -3,9 +3,9 @@ package m2m_through_regress
 import (
 	"context"
 
-	"github.com/go-django-orm/go-django-orm/db/conn"
-	"github.com/go-django-orm/go-django-orm/db/dberr"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/orm"
 )
 
 // AuthUser represents django.contrib.auth.models.User for m2m_through_regress.

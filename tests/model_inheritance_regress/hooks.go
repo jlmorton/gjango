@@ -3,7 +3,7 @@ package model_inheritance_regress
 import (
 	"time"
 
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/orm"
 )
 
 func init() {

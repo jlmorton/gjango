@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/go-django-orm/go-django-orm/orm"
-	"github.com/go-django-orm/go-django-orm/ormtest"
+	"github.com/jlmorton/gjango/orm"
+	"github.com/jlmorton/gjango/ormtest"
 )
 
 func TestTimeFieldLookupTests(t *testing.T) {

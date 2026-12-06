@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-django-orm/go-django-orm/orm"
-	"github.com/go-django-orm/go-django-orm/ormtest"
+	"github.com/jlmorton/gjango/orm"
+	"github.com/jlmorton/gjango/ormtest"
 )
 
 func dt(year int, month time.Month, day int) time.Time {

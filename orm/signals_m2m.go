@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/go-django-orm/go-django-orm/db/conn"
+	"github.com/jlmorton/gjango/db/conn"
 )
 
 // M2MChangedEvent carries the payload for an m2m_changed signal, matching

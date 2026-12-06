@@ -10,13 +10,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-django-orm/go-django-orm/ir"
+	"github.com/jlmorton/gjango/ir"
 )
 
-const (
-	venvPythonPath  = "/Users/jmorton/dev/repos/go-django-orm/python/.venv/bin/python"
-	djangoTestsPath = "/Users/jmorton/dev/repos/go-django-orm/third_party/django/tests"
-)
+func repoPaths(t *testing.T) (venvPythonPath, djangoTestsPath string) {
+	t.Helper()
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	return filepath.Join(root, "python", ".venv", "bin", "python"), filepath.Join(root, "third_party", "django", "tests")
+}
 
 func intPtr(v int) *int    { return &v }
 func boolPtr(v bool) *bool { return &v }
@@ -240,6 +244,7 @@ func TestSchemaIRRoundTrip(t *testing.T) {
 
 func runExtractor(t *testing.T, args ...string) []byte {
 	t.Helper()
+	venvPythonPath, _ := repoPaths(t)
 	if _, err := os.Stat(venvPythonPath); err != nil {
 		t.Skipf("python venv binary not found at %s: %v", venvPythonPath, err)
 	}
@@ -248,7 +253,7 @@ func runExtractor(t *testing.T, args ...string) []byte {
 	if err != nil {
 		t.Fatalf("resolve python dir: %v", err)
 	}
-	cliPath := filepath.Join(pythonDir, "dgo_compiler", "cli.py")
+	cliPath := filepath.Join(pythonDir, "gjango_compiler", "cli.py")
 
 	cmd := exec.Command(venvPythonPath, append([]string{cliPath}, args...)...)
 	cmd.Env = append(os.Environ(), "PYTHONPATH="+pythonDir)
@@ -263,6 +268,7 @@ func runExtractor(t *testing.T, args ...string) []byte {
 }
 
 func TestExtractDjangoTestApps(t *testing.T) {
+	_, djangoTestsPath := repoPaths(t)
 	if _, err := os.Stat(djangoTestsPath); err != nil {
 		t.Skipf("third_party/django/tests not found at %s: %v", djangoTestsPath, err)
 	}
@@ -461,6 +467,7 @@ func TestExtractDjangoTestApps(t *testing.T) {
 }
 
 func TestExtractSettingsMode(t *testing.T) {
+	venvPythonPath, _ := repoPaths(t)
 	if _, err := os.Stat(venvPythonPath); err != nil {
 		t.Skipf("python venv binary not found at %s: %v", venvPythonPath, err)
 	}

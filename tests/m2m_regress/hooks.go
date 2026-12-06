@@ -1,7 +1,7 @@
 package m2m_regress
 
 import (
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/orm"
 )
 
 type authUserStub struct {

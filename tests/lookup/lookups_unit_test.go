@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/orm"
 )
 
 func TestLookupUnitTests(t *testing.T) {

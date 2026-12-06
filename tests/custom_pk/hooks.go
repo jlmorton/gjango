@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/go-django-orm/go-django-orm/db/backend"
-	"github.com/go-django-orm/go-django-orm/orm"
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/orm"
 )
 
 // MyWrapper mirrors Django's custom_pk.fields.MyWrapper.
