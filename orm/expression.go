@@ -1,0 +1,1290 @@
+package orm
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// Expression is the core SQL AST node interface modeled on Django 5.2's Expression.
+type Expression interface {
+	QItem
+	ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error)
+	AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+	GetSourceExpressions() []Expression
+	SetSourceExpressions(exprs []Expression)
+	GetOutputField() (Field, error)
+	ContainsAggregate() bool
+	ContainsOverClause() bool
+	ContainsColumnReferences() bool
+	IsSummary() bool
+	Conditional() bool
+	RelabeledClone(changeMap map[string]string) Expression
+	Clone() Expression
+	GetGroupByCols() []*Col
+	SelectFormat(compiler *SQLCompiler, sql string, params []any) (string, []any)
+}
+
+// BaseExpression provides default implementations for Expression methods.
+type BaseExpression struct {
+	OutputField Field
+}
+
+func (BaseExpression) isQItem() {}
+
+func (b *BaseExpression) GetSourceExpressions() []Expression { return nil }
+func (b *BaseExpression) SetSourceExpressions([]Expression)  {}
+func (b *BaseExpression) GetOutputField() (Field, error)     { return b.OutputField, nil }
+func (b *BaseExpression) ContainsAggregate() bool            { return false }
+func (b *BaseExpression) ContainsOverClause() bool           { return false }
+func (b *BaseExpression) ContainsColumnReferences() bool     { return false }
+func (b *BaseExpression) IsSummary() bool                    { return false }
+func (b *BaseExpression) Conditional() bool                  { return false }
+func (b *BaseExpression) GetGroupByCols() []*Col             { return nil }
+func (b *BaseExpression) SelectFormat(_ *SQLCompiler, sql string, params []any) (string, []any) {
+	return sql, params
+}
+
+func anySourceContainsAggregate(exprs []Expression) bool {
+	for _, e := range exprs {
+		if e != nil && e.ContainsAggregate() {
+			return true
+		}
+	}
+	return false
+}
+
+func anySourceContainsOver(exprs []Expression) bool {
+	for _, e := range exprs {
+		if e != nil && e.ContainsOverClause() {
+			return true
+		}
+	}
+	return false
+}
+
+func anySourceContainsCols(exprs []Expression) bool {
+	for _, e := range exprs {
+		if e != nil && e.ContainsColumnReferences() {
+			return true
+		}
+	}
+	return false
+}
+
+func anySourceIsSummary(exprs []Expression) bool {
+	for _, e := range exprs {
+		if e != nil && e.IsSummary() {
+			return true
+		}
+	}
+	return false
+}
+
+func collectGroupByCols(exprs []Expression) []*Col {
+	var cols []*Col
+	for _, e := range exprs {
+		if e != nil {
+			cols = append(cols, e.GetGroupByCols()...)
+		}
+	}
+	return cols
+}
+
+// asExpression converts a Go value or Expression into an Expression.
+func asExpression(v any) Expression {
+	if e, ok := v.(Expression); ok {
+		return e
+	}
+	return NewValue(v)
+}
+
+// --- Col ---
+
+// Col represents a database column reference (alias.column).
+type Col struct {
+	BaseExpression
+	Alias  string
+	Target Field
+}
+
+// NewCol constructs a Col referencing target on table alias.
+func NewCol(alias string, target, outputField Field) *Col {
+	if outputField == nil {
+		outputField = target
+	}
+	return &Col{
+		BaseExpression: BaseExpression{OutputField: outputField},
+		Alias:          alias,
+		Target:         target,
+	}
+}
+
+func (c *Col) ContainsColumnReferences() bool { return true }
+func (c *Col) GetGroupByCols() []*Col         { return []*Col{c} }
+func (c *Col) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	return c.Clone(), nil
+}
+func (c *Col) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	colName := b.Operations().QuoteName(c.Target.Column())
+	if c.Alias != "" {
+		return fmt.Sprintf("%s.%s", compiler.QuoteNameUnlessAlias(c.Alias), colName), nil, nil
+	}
+	return colName, nil, nil
+}
+func (c *Col) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *c
+	if mapped, ok := changeMap[c.Alias]; ok {
+		cp.Alias = mapped
+	}
+	return &cp
+}
+func (c *Col) Clone() Expression {
+	cp := *c
+	return &cp
+}
+
+// --- Value ---
+
+// Value represents a literal SQL parameter value.
+type Value struct {
+	BaseExpression
+	Val        any
+	ForSave    bool
+}
+
+// NewValue constructs a Value expression wrapping val and optional outputField.
+func NewValue(val any, outputField ...Field) *Value {
+	var out Field
+	if len(outputField) > 0 {
+		out = outputField[0]
+	}
+	return &Value{
+		BaseExpression: BaseExpression{OutputField: out},
+		Val:            val,
+	}
+}
+
+func (v *Value) GetOutputField() (Field, error) {
+	if v.OutputField != nil {
+		return v.OutputField, nil
+	}
+	return inferOutputField(v.Val), nil
+}
+
+func inferOutputField(val any) Field {
+	if val == nil {
+		return nil
+	}
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil
+	}
+	switch u.(type) {
+	case bool:
+		return NewBooleanField("")
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return NewIntegerField("")
+	case float32, float64:
+		return NewFloatField("")
+	case types.Decimal:
+		return NewDecimalField("", 20, 6)
+	case types.Date:
+		return NewDateField("")
+	case types.Time:
+		return NewTimeField("")
+	case types.Duration:
+		return NewDurationField("")
+	case types.UUID:
+		return NewUUIDField("")
+	case string:
+		return NewCharField("")
+	case []byte:
+		return NewBinaryField("")
+	default:
+		return nil
+	}
+}
+
+func (v *Value) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	cp := *v
+	cp.ForSave = forSave
+	return &cp, nil
+}
+
+func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	val := v.Val
+	if val == nil {
+		return "NULL", nil, nil
+	}
+	outField := v.OutputField
+	if outField == nil {
+		outField = inferOutputField(val)
+	}
+	if outField != nil {
+		if v.ForSave {
+			prep, err := outField.GetDBPrepSave(val, b)
+			if err != nil {
+				return "", nil, err
+			}
+			val = prep
+		} else {
+			prep, err := outField.GetDBPrepValue(val, b, false)
+			if err != nil {
+				return "", nil, err
+			}
+			val = prep
+		}
+	}
+	if val == nil {
+		return "NULL", nil, nil
+	}
+	return compiler.NextPlaceholder(), []any{val}, nil
+}
+
+func (v *Value) RelabeledClone(map[string]string) Expression { return v.Clone() }
+func (v *Value) Clone() Expression {
+	cp := *v
+	return &cp
+}
+
+// --- F() Expression ---
+
+// FExpr represents a reference to a model field or annotation (Django's F()).
+type FExpr struct {
+	BaseExpression
+	Name string
+}
+
+// F constructs a field reference expression (e.g. F("views").Add(1)).
+func F(name string) *FExpr {
+	return &FExpr{Name: name}
+}
+
+func (f *FExpr) ContainsColumnReferences() bool { return true }
+func (f *FExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if q == nil {
+		return nil, dberr.NewFieldError("cannot resolve F() without Query", nil)
+	}
+	return q.ResolveRef(f.Name, allowJoins, reuse, summarize)
+}
+func (f *FExpr) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	return "", nil, dberr.NewFieldError(fmt.Sprintf("unresolved F(%q)", f.Name), nil)
+}
+func (f *FExpr) RelabeledClone(map[string]string) Expression { return f.Clone() }
+func (f *FExpr) Clone() Expression {
+	cp := *f
+	return &cp
+}
+
+func (f *FExpr) Add(rhs any) *CombinedExpression { return NewCombinedExpression(f, "+", asExpression(rhs)) }
+func (f *FExpr) Sub(rhs any) *CombinedExpression { return NewCombinedExpression(f, "-", asExpression(rhs)) }
+func (f *FExpr) Mul(rhs any) *CombinedExpression { return NewCombinedExpression(f, "*", asExpression(rhs)) }
+func (f *FExpr) Div(rhs any) *CombinedExpression { return NewCombinedExpression(f, "/", asExpression(rhs)) }
+func (f *FExpr) Mod(rhs any) *CombinedExpression { return NewCombinedExpression(f, "%%", asExpression(rhs)) }
+func (f *FExpr) Asc(opts ...OrderOption) *OrderBy  { return NewOrderBy(f, false, opts...) }
+func (f *FExpr) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, opts...) }
+
+// --- OuterRef & ResolvedOuterRef ---
+
+// OuterRefExpr references a field from an enclosing outer query inside a Subquery.
+type OuterRefExpr struct {
+	BaseExpression
+	Name string
+}
+
+// OuterRef constructs an OuterRef expression for use inside Subquery/Exists.
+func OuterRef(name string) *OuterRefExpr {
+	return &OuterRefExpr{Name: name}
+}
+
+func (o *OuterRefExpr) ContainsColumnReferences() bool { return true }
+func (o *OuterRefExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if q != nil && q.OuterQuery != nil {
+		return q.OuterQuery.ResolveRef(o.Name, allowJoins, reuse, summarize)
+	}
+	return &ResolvedOuterRef{Name: o.Name}, nil
+}
+func (o *OuterRefExpr) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
+	return "", nil, dberr.NewFieldError(fmt.Sprintf("OuterRef(%q) can only be used inside a Subquery", o.Name), nil)
+}
+func (o *OuterRefExpr) RelabeledClone(map[string]string) Expression { return o.Clone() }
+func (o *OuterRefExpr) Clone() Expression                          { cp := *o; return &cp }
+
+// ResolvedOuterRef is an OuterRef bound to a subquery pending resolution against the outer query.
+type ResolvedOuterRef struct {
+	BaseExpression
+	Name string
+}
+
+func (r *ResolvedOuterRef) ContainsColumnReferences() bool { return true }
+func (r *ResolvedOuterRef) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if q != nil && q.OuterQuery != nil {
+		return q.OuterQuery.ResolveRef(r.Name, allowJoins, reuse, summarize)
+	}
+	if q != nil {
+		return q.ResolveRef(r.Name, allowJoins, reuse, summarize)
+	}
+	return r.Clone(), nil
+}
+func (r *ResolvedOuterRef) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
+	return "", nil, dberr.NewFieldError(fmt.Sprintf("unresolved OuterRef(%q)", r.Name), nil)
+}
+func (r *ResolvedOuterRef) RelabeledClone(map[string]string) Expression { return r.Clone() }
+func (r *ResolvedOuterRef) Clone() Expression                          { cp := *r; return &cp }
+
+// --- CombinedExpression ---
+
+// CombinedExpression combines LHS and RHS expressions with an operator (+, -, *, /, etc.).
+type CombinedExpression struct {
+	BaseExpression
+	LHS       Expression
+	Connector string
+	RHS       Expression
+}
+
+// NewCombinedExpression constructs a CombinedExpression.
+func NewCombinedExpression(lhs Expression, connector string, rhs Expression, outputField ...Field) *CombinedExpression {
+	var out Field
+	if len(outputField) > 0 {
+		out = outputField[0]
+	}
+	return &CombinedExpression{
+		BaseExpression: BaseExpression{OutputField: out},
+		LHS:            lhs,
+		Connector:      connector,
+		RHS:            rhs,
+	}
+}
+
+func (c *CombinedExpression) GetSourceExpressions() []Expression { return []Expression{c.LHS, c.RHS} }
+func (c *CombinedExpression) SetSourceExpressions(exprs []Expression) {
+	if len(exprs) >= 2 {
+		c.LHS = exprs[0]
+		c.RHS = exprs[1]
+	}
+}
+func (c *CombinedExpression) ContainsAggregate() bool {
+	return anySourceContainsAggregate(c.GetSourceExpressions())
+}
+func (c *CombinedExpression) ContainsOverClause() bool {
+	return anySourceContainsOver(c.GetSourceExpressions())
+}
+func (c *CombinedExpression) ContainsColumnReferences() bool {
+	return anySourceContainsCols(c.GetSourceExpressions())
+}
+func (c *CombinedExpression) IsSummary() bool        { return anySourceIsSummary(c.GetSourceExpressions()) }
+func (c *CombinedExpression) GetGroupByCols() []*Col { return collectGroupByCols(c.GetSourceExpressions()) }
+
+func (c *CombinedExpression) GetOutputField() (Field, error) {
+	if c.OutputField != nil {
+		return c.OutputField, nil
+	}
+	if c.LHS != nil {
+		if f, err := c.LHS.GetOutputField(); err == nil && f != nil {
+			return f, nil
+		}
+	}
+	if c.RHS != nil {
+		return c.RHS.GetOutputField()
+	}
+	return nil, nil
+}
+
+func (c *CombinedExpression) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	lhs, err := c.LHS.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	rhs, err := c.RHS.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	cp := *c
+	cp.LHS = lhs
+	cp.RHS = rhs
+	return &cp, nil
+}
+
+func (c *CombinedExpression) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	lhsSQL, lhsParams, err := compiler.Compile(c.LHS)
+	if err != nil {
+		return "", nil, err
+	}
+	rhsSQL, rhsParams, err := compiler.Compile(c.RHS)
+	if err != nil {
+		return "", nil, err
+	}
+	params := append(lhsParams, rhsParams...)
+	conn := c.Connector
+	if conn == "%%" {
+		conn = "%"
+	}
+	return fmt.Sprintf("(%s %s %s)", lhsSQL, conn, rhsSQL), params, nil
+}
+
+func (c *CombinedExpression) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *c
+	if c.LHS != nil {
+		cp.LHS = c.LHS.RelabeledClone(changeMap)
+	}
+	if c.RHS != nil {
+		cp.RHS = c.RHS.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+
+func (c *CombinedExpression) Clone() Expression {
+	cp := *c
+	if c.LHS != nil {
+		cp.LHS = c.LHS.Clone()
+	}
+	if c.RHS != nil {
+		cp.RHS = c.RHS.Clone()
+	}
+	return &cp
+}
+
+func (c *CombinedExpression) Add(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "+", asExpression(rhs))
+}
+func (c *CombinedExpression) Sub(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "-", asExpression(rhs))
+}
+func (c *CombinedExpression) Mul(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "*", asExpression(rhs))
+}
+func (c *CombinedExpression) Div(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "/", asExpression(rhs))
+}
+
+// --- ExpressionWrapper ---
+
+// ExpressionWrapper wraps an inner Expression with an explicit OutputField.
+type ExpressionWrapper struct {
+	BaseExpression
+	Expr Expression
+}
+
+// NewExpressionWrapper constructs an ExpressionWrapper.
+func NewExpressionWrapper(expr Expression, outputField Field) *ExpressionWrapper {
+	return &ExpressionWrapper{
+		BaseExpression: BaseExpression{OutputField: outputField},
+		Expr:           expr,
+	}
+}
+
+func (e *ExpressionWrapper) GetSourceExpressions() []Expression { return []Expression{e.Expr} }
+func (e *ExpressionWrapper) SetSourceExpressions(exprs []Expression) {
+	if len(exprs) > 0 {
+		e.Expr = exprs[0]
+	}
+}
+func (e *ExpressionWrapper) ContainsAggregate() bool        { return e.Expr != nil && e.Expr.ContainsAggregate() }
+func (e *ExpressionWrapper) ContainsOverClause() bool       { return e.Expr != nil && e.Expr.ContainsOverClause() }
+func (e *ExpressionWrapper) ContainsColumnReferences() bool { return e.Expr != nil && e.Expr.ContainsColumnReferences() }
+func (e *ExpressionWrapper) IsSummary() bool                { return e.Expr != nil && e.Expr.IsSummary() }
+func (e *ExpressionWrapper) GetGroupByCols() []*Col {
+	if e.Expr == nil {
+		return nil
+	}
+	return e.Expr.GetGroupByCols()
+}
+func (e *ExpressionWrapper) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	inner, err := e.Expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	return &ExpressionWrapper{
+		BaseExpression: BaseExpression{OutputField: e.OutputField},
+		Expr:           inner,
+	}, nil
+}
+func (e *ExpressionWrapper) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	return compiler.Compile(e.Expr)
+}
+func (e *ExpressionWrapper) RelabeledClone(changeMap map[string]string) Expression {
+	return &ExpressionWrapper{
+		BaseExpression: BaseExpression{OutputField: e.OutputField},
+		Expr:           e.Expr.RelabeledClone(changeMap),
+	}
+}
+func (e *ExpressionWrapper) Clone() Expression {
+	return &ExpressionWrapper{
+		BaseExpression: BaseExpression{OutputField: e.OutputField},
+		Expr:           e.Expr.Clone(),
+	}
+}
+
+// --- Func ---
+
+// Func represents a SQL function call (Django's Func).
+type Func struct {
+	BaseExpression
+	Function    string
+	Template    string // default "%(function)s(%(expressions)s)"
+	ArgJoiner   string // default ", "
+	Expressions []Expression
+	Extra       map[string]string
+	CustomSQL   func(f *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+}
+
+// NewFunc constructs a Func expression.
+func NewFunc(function string, args ...any) *Func {
+	exprs := make([]Expression, len(args))
+	for i, a := range args {
+		if s, ok := a.(string); ok {
+			exprs[i] = F(s)
+		} else {
+			exprs[i] = asExpression(a)
+		}
+	}
+	return &Func{
+		Function:    function,
+		Template:    "%(function)s(%(expressions)s)",
+		ArgJoiner:   ", ",
+		Expressions: exprs,
+	}
+}
+
+func (f *Func) GetSourceExpressions() []Expression        { return f.Expressions }
+func (f *Func) SetSourceExpressions(exprs []Expression)   { f.Expressions = exprs }
+func (f *Func) ContainsAggregate() bool                   { return anySourceContainsAggregate(f.Expressions) }
+func (f *Func) ContainsOverClause() bool                  { return anySourceContainsOver(f.Expressions) }
+func (f *Func) ContainsColumnReferences() bool            { return anySourceContainsCols(f.Expressions) }
+func (f *Func) IsSummary() bool                           { return anySourceIsSummary(f.Expressions) }
+func (f *Func) GetGroupByCols() []*Col                    { return collectGroupByCols(f.Expressions) }
+func (f *Func) GetOutputField() (Field, error) {
+	if f.OutputField != nil {
+		return f.OutputField, nil
+	}
+	if len(f.Expressions) > 0 && f.Expressions[0] != nil {
+		return f.Expressions[0].GetOutputField()
+	}
+	return nil, nil
+}
+
+func (f *Func) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	cp := *f
+	cp.Expressions = make([]Expression, len(f.Expressions))
+	for i, e := range f.Expressions {
+		res, err := e.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.Expressions[i] = res
+	}
+	return &cp, nil
+}
+
+func (f *Func) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if f.CustomSQL != nil {
+		return f.CustomSQL(f, compiler, b)
+	}
+	argSQLs := make([]string, 0, len(f.Expressions))
+	var params []any
+	for _, e := range f.Expressions {
+		sqlStr, p, err := compiler.Compile(e)
+		if err != nil {
+			return "", nil, err
+		}
+		argSQLs = append(argSQLs, sqlStr)
+		params = append(params, p...)
+	}
+	joiner := f.ArgJoiner
+	if joiner == "" {
+		joiner = ", "
+	}
+	tmpl := f.Template
+	if tmpl == "" {
+		tmpl = "%(function)s(%(expressions)s)"
+	}
+	rendered := strings.ReplaceAll(tmpl, "%(function)s", f.Function)
+	rendered = strings.ReplaceAll(rendered, "%(expressions)s", strings.Join(argSQLs, joiner))
+	for k, v := range f.Extra {
+		rendered = strings.ReplaceAll(rendered, "%("+k+")s", v)
+	}
+	return rendered, params, nil
+}
+
+func (f *Func) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *f
+	cp.Expressions = make([]Expression, len(f.Expressions))
+	for i, e := range f.Expressions {
+		cp.Expressions[i] = e.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+
+func (f *Func) Clone() Expression {
+	cp := *f
+	cp.Expressions = make([]Expression, len(f.Expressions))
+	for i, e := range f.Expressions {
+		cp.Expressions[i] = e.Clone()
+	}
+	return &cp
+}
+
+// --- Case & When ---
+
+// When represents a single WHEN ... THEN ... branch inside Case.
+type When struct {
+	BaseExpression
+	Condition QItem
+	CondExpr  Expression
+	Then      Expression
+}
+
+// NewWhen constructs a When branch.
+func NewWhen(condition QItem, thenVal any) *When {
+	return &When{
+		Condition: condition,
+		Then:      asExpression(thenVal),
+	}
+}
+
+func (w *When) GetSourceExpressions() []Expression {
+	return []Expression{w.CondExpr, w.Then}
+}
+func (w *When) SetSourceExpressions(exprs []Expression) {
+	if len(exprs) >= 2 {
+		w.CondExpr = exprs[0]
+		w.Then = exprs[1]
+	}
+}
+func (w *When) ContainsAggregate() bool        { return anySourceContainsAggregate(w.GetSourceExpressions()) }
+func (w *When) ContainsOverClause() bool       { return anySourceContainsOver(w.GetSourceExpressions()) }
+func (w *When) ContainsColumnReferences() bool { return anySourceContainsCols(w.GetSourceExpressions()) }
+func (w *When) IsSummary() bool                { return anySourceIsSummary(w.GetSourceExpressions()) }
+func (w *When) GetGroupByCols() []*Col         { return collectGroupByCols(w.GetSourceExpressions()) }
+
+func (w *When) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	cp := *w
+	switch cond := w.Condition.(type) {
+	case *QNode:
+		res, err := cond.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.CondExpr = res
+	case KV:
+		res, err := Q(cond).ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.CondExpr = res
+	case Predicate:
+		res, err := Q(cond).ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.CondExpr = res
+	case Expression:
+		res, err := cond.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.CondExpr = res
+	default:
+		if w.CondExpr != nil {
+			res, err := w.CondExpr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+			if err != nil {
+				return nil, err
+			}
+			cp.CondExpr = res
+		}
+	}
+	if w.Then != nil {
+		resThen, err := w.Then.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.Then = resThen
+	}
+	return &cp, nil
+}
+
+func (w *When) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	condSQL, condParams, err := compiler.Compile(w.CondExpr)
+	if err != nil {
+		return "", nil, err
+	}
+	thenSQL, thenParams, err := compiler.Compile(w.Then)
+	if err != nil {
+		return "", nil, err
+	}
+	params := append(condParams, thenParams...)
+	return fmt.Sprintf("WHEN %s THEN %s", condSQL, thenSQL), params, nil
+}
+
+func (w *When) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *w
+	if w.CondExpr != nil {
+		cp.CondExpr = w.CondExpr.RelabeledClone(changeMap)
+	}
+	if w.Then != nil {
+		cp.Then = w.Then.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+
+func (w *When) Clone() Expression {
+	cp := *w
+	if w.CondExpr != nil {
+		cp.CondExpr = w.CondExpr.Clone()
+	}
+	if w.Then != nil {
+		cp.Then = w.Then.Clone()
+	}
+	return &cp
+}
+
+// Case represents a SQL CASE WHEN ... ELSE ... END expression.
+type Case struct {
+	BaseExpression
+	Cases   []*When
+	Default Expression
+}
+
+// NewCase constructs a Case expression.
+func NewCase(cases []*When, defaultVal any, outputField Field) *Case {
+	var def Expression
+	if defaultVal != nil {
+		def = asExpression(defaultVal)
+	}
+	return &Case{
+		BaseExpression: BaseExpression{OutputField: outputField},
+		Cases:          cases,
+		Default:        def,
+	}
+}
+
+func (c *Case) GetSourceExpressions() []Expression {
+	out := make([]Expression, 0, len(c.Cases)+1)
+	for _, w := range c.Cases {
+		out = append(out, w)
+	}
+	if c.Default != nil {
+		out = append(out, c.Default)
+	}
+	return out
+}
+
+func (c *Case) SetSourceExpressions(exprs []Expression) {
+	var cases []*When
+	var def Expression
+	for _, e := range exprs {
+		if w, ok := e.(*When); ok {
+			cases = append(cases, w)
+		} else {
+			def = e
+		}
+	}
+	c.Cases = cases
+	c.Default = def
+}
+
+func (c *Case) ContainsAggregate() bool        { return anySourceContainsAggregate(c.GetSourceExpressions()) }
+func (c *Case) ContainsOverClause() bool       { return anySourceContainsOver(c.GetSourceExpressions()) }
+func (c *Case) ContainsColumnReferences() bool { return anySourceContainsCols(c.GetSourceExpressions()) }
+func (c *Case) IsSummary() bool                { return anySourceIsSummary(c.GetSourceExpressions()) }
+func (c *Case) GetGroupByCols() []*Col         { return collectGroupByCols(c.GetSourceExpressions()) }
+
+func (c *Case) GetOutputField() (Field, error) {
+	if c.OutputField != nil {
+		return c.OutputField, nil
+	}
+	for _, w := range c.Cases {
+		if w != nil && w.Then != nil {
+			if f, err := w.Then.GetOutputField(); err == nil && f != nil {
+				return f, nil
+			}
+		}
+	}
+	if c.Default != nil {
+		return c.Default.GetOutputField()
+	}
+	return nil, nil
+}
+
+func (c *Case) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	cp := *c
+	cp.Cases = make([]*When, len(c.Cases))
+	for i, w := range c.Cases {
+		res, err := w.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.Cases[i] = res.(*When)
+	}
+	if c.Default != nil {
+		resDef, err := c.Default.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.Default = resDef
+	}
+	return &cp, nil
+}
+
+func (c *Case) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	var parts []string
+	var params []any
+	for _, w := range c.Cases {
+		sqlStr, p, err := w.AsSQL(compiler, b)
+		if err != nil {
+			if err == dberr.ErrEmptyResultSet {
+				continue
+			}
+			if err == dberr.ErrFullResultSet {
+				thenSQL, thenParams, err2 := compiler.Compile(w.Then)
+				if err2 != nil {
+					return "", nil, err2
+				}
+				return thenSQL, append(params, thenParams...), nil
+			}
+			return "", nil, err
+		}
+		parts = append(parts, sqlStr)
+		params = append(params, p...)
+	}
+	if len(parts) == 0 {
+		if c.Default == nil {
+			return "NULL", nil, nil
+		}
+		return compiler.Compile(c.Default)
+	}
+	var sb strings.Builder
+	sb.WriteString("CASE ")
+	sb.WriteString(strings.Join(parts, " "))
+	if c.Default != nil {
+		defSQL, defParams, err := compiler.Compile(c.Default)
+		if err != nil {
+			return "", nil, err
+		}
+		sb.WriteString(" ELSE ")
+		sb.WriteString(defSQL)
+		params = append(params, defParams...)
+	}
+	sb.WriteString(" END")
+	return sb.String(), params, nil
+}
+
+func (c *Case) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *c
+	cp.Cases = make([]*When, len(c.Cases))
+	for i, w := range c.Cases {
+		cp.Cases[i] = w.RelabeledClone(changeMap).(*When)
+	}
+	if c.Default != nil {
+		cp.Default = c.Default.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+
+func (c *Case) Clone() Expression {
+	cp := *c
+	cp.Cases = make([]*When, len(c.Cases))
+	for i, w := range c.Cases {
+		cp.Cases[i] = w.Clone().(*When)
+	}
+	if c.Default != nil {
+		cp.Default = c.Default.Clone()
+	}
+	return &cp
+}
+
+// --- Subquery & Exists ---
+
+// Subquery wraps a Query for use inside an outer query expression.
+type Subquery struct {
+	BaseExpression
+	Query    *Query
+	Template string
+}
+
+// NewSubquery constructs a Subquery expression.
+func NewSubquery(q *Query, outputField ...Field) *Subquery {
+	var out Field
+	if len(outputField) > 0 {
+		out = outputField[0]
+	}
+	return &Subquery{
+		BaseExpression: BaseExpression{OutputField: out},
+		Query:          q,
+		Template:       "(%(subquery)s)",
+	}
+}
+
+func (s *Subquery) GetOutputField() (Field, error) {
+	if s.OutputField != nil {
+		return s.OutputField, nil
+	}
+	if s.Query != nil && len(s.Query.Select) == 1 {
+		return s.Query.Select[0].GetOutputField()
+	}
+	return nil, nil
+}
+
+func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if s.Query == nil {
+		return nil, dberr.NewFieldError("Subquery has nil Query", nil)
+	}
+	cp := *s
+	sub := s.Query.Clone()
+	sub.Subquery = true
+	sub.OuterQuery = outer
+	if outer != nil {
+		sub.BumpPrefix(outer)
+	}
+	// Resolve any pending OuterRef filters/expressions inside sub.
+	if err := sub.ResolveDeferredOuterRefs(); err != nil {
+		return nil, err
+	}
+	cp.Query = sub
+	return &cp, nil
+}
+
+func (s *Subquery) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	subCompiler := NewSQLCompiler(s.Query, b)
+	subCompiler.ParamOffset = compiler.ParamCount
+	sqlStr, params, err := subCompiler.AsSQL(true, false)
+	if err != nil {
+		return "", nil, err
+	}
+	compiler.ParamCount = subCompiler.ParamCount
+	tmpl := s.Template
+	if tmpl == "" {
+		tmpl = "(%(subquery)s)"
+	}
+	return strings.ReplaceAll(tmpl, "%(subquery)s", sqlStr), params, nil
+}
+
+func (s *Subquery) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *s
+	if s.Query != nil {
+		sub := s.Query.Clone()
+		sub.ChangeAliases(changeMap)
+		cp.Query = sub
+	}
+	return &cp
+}
+
+func (s *Subquery) Clone() Expression {
+	cp := *s
+	if s.Query != nil {
+		cp.Query = s.Query.Clone()
+	}
+	return &cp
+}
+
+// Exists wraps a Subquery in an EXISTS(...) boolean expression.
+type Exists struct {
+	Subquery
+	Negated bool
+}
+
+// NewExists constructs an Exists expression from a Query.
+func NewExists(q *Query) *Exists {
+	return &Exists{
+		Subquery: Subquery{
+			BaseExpression: BaseExpression{OutputField: NewBooleanField("")},
+			Query:          q,
+			Template:       "EXISTS(%(subquery)s)",
+		},
+	}
+}
+
+func (e *Exists) Conditional() bool { return true }
+
+func (e *Exists) ResolveExpression(outer *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	res, err := e.Subquery.ResolveExpression(outer, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	sub := res.(*Subquery)
+	// Optimize Exists subquery: clear ordering & select 1.
+	sub.Query.ClearOrdering(true, true)
+	if len(sub.Query.Select) == 0 && len(sub.Query.Annotations) == 0 {
+		sub.Query.ClearSelectClause()
+		sub.Query.AddSelect(NewValue(1))
+	}
+	return &Exists{Subquery: *sub, Negated: e.Negated}, nil
+}
+
+func (e *Exists) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	sqlStr, params, err := e.Subquery.AsSQL(compiler, b)
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			if e.Negated {
+				return "", nil, dberr.ErrFullResultSet
+			}
+			return "", nil, dberr.ErrEmptyResultSet
+		}
+		return "", nil, err
+	}
+	if e.Negated {
+		return "NOT " + sqlStr, params, nil
+	}
+	return sqlStr, params, nil
+}
+
+func (e *Exists) RelabeledClone(changeMap map[string]string) Expression {
+	sub := e.Subquery.RelabeledClone(changeMap).(*Subquery)
+	return &Exists{Subquery: *sub, Negated: e.Negated}
+}
+
+func (e *Exists) Clone() Expression {
+	sub := e.Subquery.Clone().(*Subquery)
+	return &Exists{Subquery: *sub, Negated: e.Negated}
+}
+
+// --- RawSQL ---
+
+// RawSQL embeds an explicit SQL fragment and parameters as an Expression.
+type RawSQL struct {
+	BaseExpression
+	SQL    string
+	Params []any
+}
+
+// NewRawSQL constructs a RawSQL expression.
+func NewRawSQL(sql string, params []any, outputField ...Field) *RawSQL {
+	var out Field
+	if len(outputField) > 0 {
+		out = outputField[0]
+	}
+	return &RawSQL{
+		BaseExpression: BaseExpression{OutputField: out},
+		SQL:            sql,
+		Params:         append([]any(nil), params...),
+	}
+}
+
+func (r *RawSQL) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	return r.Clone(), nil
+}
+
+func (r *RawSQL) AsSQL(_ *SQLCompiler, _ backend.Backend) (string, []any, error) {
+	return fmt.Sprintf("(%s)", r.SQL), append([]any(nil), r.Params...), nil
+}
+
+func (r *RawSQL) RelabeledClone(map[string]string) Expression { return r.Clone() }
+func (r *RawSQL) Clone() Expression {
+	return &RawSQL{
+		BaseExpression: BaseExpression{OutputField: r.OutputField},
+		SQL:            r.SQL,
+		Params:         append([]any(nil), r.Params...),
+	}
+}
+
+// --- OrderBy ---
+
+// OrderOption configures an OrderBy expression.
+type OrderOption func(*OrderBy)
+
+func WithNullsFirst() OrderOption {
+	return func(o *OrderBy) { o.NullsFirst = true }
+}
+
+func WithNullsLast() OrderOption {
+	return func(o *OrderBy) { o.NullsLast = true }
+}
+
+// OrderBy wraps an Expression with sort direction and NULLS FIRST/LAST ordering.
+type OrderBy struct {
+	BaseExpression
+	Expr       Expression
+	Descending bool
+	NullsFirst bool
+	NullsLast  bool
+}
+
+// NewOrderBy constructs an OrderBy expression.
+func NewOrderBy(expr Expression, descending bool, opts ...OrderOption) *OrderBy {
+	o := &OrderBy{
+		Expr:       expr,
+		Descending: descending,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(o)
+		}
+	}
+	return o
+}
+
+func (o *OrderBy) GetSourceExpressions() []Expression { return []Expression{o.Expr} }
+func (o *OrderBy) SetSourceExpressions(exprs []Expression) {
+	if len(exprs) > 0 {
+		o.Expr = exprs[0]
+	}
+}
+func (o *OrderBy) ContainsAggregate() bool        { return o.Expr != nil && o.Expr.ContainsAggregate() }
+func (o *OrderBy) ContainsOverClause() bool       { return o.Expr != nil && o.Expr.ContainsOverClause() }
+func (o *OrderBy) ContainsColumnReferences() bool { return o.Expr != nil && o.Expr.ContainsColumnReferences() }
+func (o *OrderBy) GetGroupByCols() []*Col {
+	if o.Expr == nil {
+		return nil
+	}
+	return o.Expr.GetGroupByCols()
+}
+
+func (o *OrderBy) ReverseOrdering() *OrderBy {
+	cp := *o
+	cp.Descending = !cp.Descending
+	return &cp
+}
+
+func (o *OrderBy) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	res, err := o.Expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	cp := *o
+	cp.Expr = res
+	return &cp, nil
+}
+
+func (o *OrderBy) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	exprSQL, params, err := compiler.Compile(o.Expr)
+	if err != nil {
+		return "", nil, err
+	}
+	dir := "ASC"
+	if o.Descending {
+		dir = "DESC"
+	}
+	var suffix string
+	if o.NullsFirst {
+		if b.Features().SupportsNullsOrder() {
+			suffix = " NULLS FIRST"
+		} else {
+			return fmt.Sprintf("(%s IS NOT NULL), %s %s", exprSQL, exprSQL, dir), append(append([]any(nil), params...), params...), nil
+		}
+	} else if o.NullsLast {
+		if b.Features().SupportsNullsOrder() {
+			suffix = " NULLS LAST"
+		} else {
+			return fmt.Sprintf("(%s IS NULL), %s %s", exprSQL, exprSQL, dir), append(append([]any(nil), params...), params...), nil
+		}
+	}
+	return fmt.Sprintf("%s %s%s", exprSQL, dir, suffix), params, nil
+}
+
+func (o *OrderBy) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *o
+	if o.Expr != nil {
+		cp.Expr = o.Expr.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+
+func (o *OrderBy) Clone() Expression {
+	cp := *o
+	if o.Expr != nil {
+		cp.Expr = o.Expr.Clone()
+	}
+	return &cp
+}
+
+// --- Ref ---
+
+// Ref references an annotated alias in the SELECT / GROUP BY / ORDER BY clause.
+type Ref struct {
+	BaseExpression
+	Refs   string
+	Source Expression
+}
+
+// NewRef constructs a Ref expression.
+func NewRef(refs string, source Expression) *Ref {
+	var out Field
+	if source != nil {
+		out, _ = source.GetOutputField()
+	}
+	return &Ref{
+		BaseExpression: BaseExpression{OutputField: out},
+		Refs:           refs,
+		Source:         source,
+	}
+}
+
+func (r *Ref) GetSourceExpressions() []Expression {
+	if r.Source == nil {
+		return nil
+	}
+	return []Expression{r.Source}
+}
+func (r *Ref) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	return r.Clone(), nil
+}
+func (r *Ref) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	return b.Operations().QuoteName(r.Refs), nil, nil
+}
+func (r *Ref) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *r
+	if r.Source != nil {
+		cp.Source = r.Source.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+func (r *Ref) Clone() Expression {
+	cp := *r
+	if r.Source != nil {
+		cp.Source = r.Source.Clone()
+	}
+	return &cp
+}
+
+// --- Star ---
+
+// Star represents SQL `*` (used in COUNT(*)).
+type Star struct {
+	BaseExpression
+}
+
+func (s *Star) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	return s, nil
+}
+func (s *Star) AsSQL(_ *SQLCompiler, _ backend.Backend) (string, []any, error) {
+	return "*", nil, nil
+}
+func (s *Star) RelabeledClone(map[string]string) Expression { return s }
+func (s *Star) Clone() Expression                          { return &Star{} }
+
+// --- DatabaseDefault ---
+
+// DatabaseDefault represents SQL DEFAULT keyword (or the field's db_default SQL).
+type DatabaseDefault struct {
+	BaseExpression
+	Field Field
+}
+
+func NewDatabaseDefault(f ...Field) *DatabaseDefault {
+	var fld Field
+	if len(f) > 0 {
+		fld = f[0]
+	}
+	return &DatabaseDefault{
+		BaseExpression: BaseExpression{OutputField: fld},
+		Field:          fld,
+	}
+}
+
+func (d *DatabaseDefault) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	return d.Clone(), nil
+}
+func (d *DatabaseDefault) AsSQL(_ *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if b != nil && !b.Features().SupportsDefaultKeywordInInsert() && d.Field != nil && d.Field.HasDBDefault() {
+		return d.Field.DBDefaultSQL(), nil, nil
+	}
+	return "DEFAULT", nil, nil
+}
+func (d *DatabaseDefault) RelabeledClone(map[string]string) Expression { return d.Clone() }
+func (d *DatabaseDefault) Clone() Expression {
+	return &DatabaseDefault{BaseExpression: BaseExpression{OutputField: d.OutputField}, Field: d.Field}
+}

@@ -1,0 +1,411 @@
+package orm
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/conn"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+)
+
+// TableSpecFromModel converts a ModelMeta into a backend.TableSpec for DDL execution.
+func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (backend.TableSpec, error) {
+	if meta == nil {
+		return backend.TableSpec{}, dberr.NewFieldError("cannot build TableSpec from nil ModelMeta", nil)
+	}
+	spec := backend.TableSpec{
+		Name:       meta.DBTable,
+		Comment:    meta.DBTableComment,
+		Tablespace: meta.DBTablespace,
+	}
+
+	if meta.IsCompositePK() {
+		pkCols := make([]string, 0, len(meta.CompositePKFields))
+		for _, pf := range meta.CompositePKFields {
+			pkCols = append(pkCols, pf.Column())
+		}
+		spec.PrimaryKey = pkCols
+	}
+
+	for _, f := range meta.LocalConcreteFields {
+		colSpec, err := f.ColumnSpec(reg, b)
+		if err != nil {
+			return spec, fmt.Errorf("%s.%s: %w", meta.Label(), f.Name(), err)
+		}
+		spec.Columns = append(spec.Columns, colSpec)
+
+		if f.IsDBIndex() && !f.IsPrimaryKey() && !f.IsUnique() {
+			if f.IsRelation() && b != nil && !b.Features().IndexesForeignKeys() {
+				continue
+			}
+			idxName := backend.NamesDigestLen(8, meta.DBTable, f.Column())
+			spec.Indexes = append(spec.Indexes, backend.IndexSpec{
+				Name:    fmt.Sprintf("%s_%s_%s_idx", meta.DBTable, f.Column(), idxName),
+				Table:   meta.DBTable,
+				Columns: []string{f.Column()},
+			})
+		}
+	}
+
+	// UniqueTogether -> UNIQUE constraints
+	for _, ut := range meta.UniqueTogether {
+		if len(ut) == 0 {
+			continue
+		}
+		cols := make([]string, 0, len(ut))
+		for _, fname := range ut {
+			f, err := meta.GetField(fname)
+			if err != nil {
+				return spec, err
+			}
+			cols = append(cols, f.Column())
+		}
+		digest := backend.NamesDigestLen(8, append([]string{meta.DBTable}, cols...)...)
+		spec.Constraints = append(spec.Constraints, backend.ConstraintSpec{
+			Name:    fmt.Sprintf("%s_%s_%s_uniq", meta.DBTable, strings.Join(cols, "_"), digest),
+			Type:    backend.ConstraintUnique,
+			Columns: cols,
+		})
+	}
+
+	// ModelMeta.Constraints
+	for _, c := range meta.Constraints {
+		cs := backend.ConstraintSpec{
+			Name:                  c.Name,
+			Type:                  c.Kind,
+			CheckSQL:              c.CheckSQL,
+			Deferrable:            c.Deferrable,
+			NullsDistinct:         c.NullsDistinct,
+			ViolationErrorMessage: c.ViolationErrorMessage,
+		}
+		for _, fname := range c.Fields {
+			if f, err := meta.GetField(fname); err == nil {
+				cs.Columns = append(cs.Columns, f.Column())
+			} else {
+				cs.Columns = append(cs.Columns, fname)
+			}
+		}
+		for _, inc := range c.Include {
+			if f, err := meta.GetField(inc); err == nil {
+				cs.Include = append(cs.Include, f.Column())
+			} else {
+				cs.Include = append(cs.Include, inc)
+			}
+		}
+		if cs.CheckSQL == "" && c.Check != nil {
+			compiled, err := compileDDLWhere(b, meta, c.Check)
+			if err != nil {
+				return spec, err
+			}
+			cs.CheckSQL = compiled
+		}
+		if cs.Name == "" {
+			cs.Name = fmt.Sprintf("%s_%s_chk", meta.DBTable, backend.NamesDigestLen(8, meta.DBTable, string(c.Kind), strings.Join(cs.Columns, "_"), cs.CheckSQL))
+		}
+		spec.Constraints = append(spec.Constraints, cs)
+	}
+
+	// ModelMeta.Indexes
+	for _, idx := range meta.Indexes {
+		is := backend.IndexSpec{
+			Name:       idx.Name,
+			Table:      meta.DBTable,
+			Unique:     idx.Unique,
+			Type:       idx.Type,
+			OpClasses:  append([]string(nil), idx.OpClasses...),
+			Tablespace: idx.DBTablespace,
+		}
+		for _, fieldSpec := range idx.Fields {
+			desc := false
+			name := fieldSpec
+			if strings.HasPrefix(name, "-") {
+				desc = true
+				name = name[1:]
+			}
+			colName := name
+			if f, err := meta.GetField(name); err == nil {
+				colName = f.Column()
+			}
+			is.Columns = append(is.Columns, colName)
+			if desc {
+				is.Orders = append(is.Orders, "DESC")
+			} else {
+				is.Orders = append(is.Orders, "ASC")
+			}
+		}
+		for _, inc := range idx.Include {
+			if f, err := meta.GetField(inc); err == nil {
+				is.Include = append(is.Include, f.Column())
+			} else {
+				is.Include = append(is.Include, inc)
+			}
+		}
+		if idx.Condition != nil {
+			compiled, err := compileDDLWhere(b, meta, idx.Condition)
+			if err != nil {
+				return spec, err
+			}
+			is.Where = compiled
+		}
+		if is.Name == "" {
+			is.Name = fmt.Sprintf("%s_%s_idx", meta.DBTable, backend.NamesDigestLen(8, append([]string{meta.DBTable}, is.Columns...)...))
+		}
+		spec.Indexes = append(spec.Indexes, is)
+	}
+
+	return spec, nil
+}
+
+func compileDDLWhere(b backend.Backend, meta *ModelMeta, qNode *QNode) (string, error) {
+	q := NewQuery(meta)
+	q.AliasCols = false
+	if err := q.AddQ(qNode); err != nil {
+		return "", err
+	}
+	compiler := NewSQLCompiler(q, b)
+	whereSQL, params, err := compiler.Compile(q.Where)
+	if err == dberr.ErrFullResultSet {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(params) == 0 || b == nil {
+		return whereSQL, nil
+	}
+	editor := b.SchemaEditor(nil)
+	if editor == nil {
+		return whereSQL, nil
+	}
+	// Substitute placeholders sequentially with quoted SQL literals (DDL forbids bound parameters).
+	var sb strings.Builder
+	inQuote := false
+	paramIdx := 0
+	ph := b.Operations().Placeholder(1)
+	for i := 0; i < len(whereSQL); i++ {
+		ch := whereSQL[i]
+		if ch == '\'' {
+			inQuote = !inQuote
+			sb.WriteByte(ch)
+			continue
+		}
+		if !inQuote && paramIdx < len(params) {
+			if ph == "?" && ch == '?' {
+				quoted, qErr := editor.QuoteValue(params[paramIdx])
+				if qErr != nil {
+					return "", qErr
+				}
+				sb.WriteString(quoted)
+				paramIdx++
+				continue
+			}
+			if ph != "?" {
+				curPH := b.Operations().Placeholder(paramIdx + 1)
+				if strings.HasPrefix(whereSQL[i:], curPH) {
+					quoted, qErr := editor.QuoteValue(params[paramIdx])
+					if qErr != nil {
+						return "", qErr
+					}
+					sb.WriteString(quoted)
+					paramIdx++
+					i += len(curPH) - 1
+					continue
+				}
+			}
+		}
+		sb.WriteByte(ch)
+	}
+	return sb.String(), nil
+}
+
+// CreateSchema finalizes reg, topologically sorts managed concrete models (including
+// auto-created M2M through tables), and creates their tables via db.SchemaEditor().
+func CreateSchema(ctx context.Context, db *conn.DB, reg *Registry) error {
+	if db == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	if err := reg.Finalize(); err != nil {
+		return err
+	}
+	editor := db.SchemaEditor()
+	if editor == nil {
+		return dberr.NewInterfaceError("backend SchemaEditor is nil", nil)
+	}
+
+	ordered, cyclicFKs := topologicalModelOrder(reg)
+	b := db.Backend()
+	canInlineDeferred := b != nil && b.Vendor() == "sqlite"
+
+	var deferredConstraints []struct {
+		table string
+		spec  backend.ConstraintSpec
+	}
+
+	for _, meta := range ordered {
+		spec, err := TableSpecFromModel(reg, b, meta)
+		if err != nil {
+			return err
+		}
+		if !canInlineDeferred && len(cyclicFKs[meta]) > 0 {
+			stripSet := cyclicFKs[meta]
+			for i := range spec.Columns {
+				if spec.Columns[i].References != nil {
+					if _, strip := stripSet[spec.Columns[i].Name]; strip {
+						fkRef := spec.Columns[i].References
+						spec.Columns[i].References = nil
+						deferredConstraints = append(deferredConstraints, struct {
+							table string
+							spec  backend.ConstraintSpec
+						}{
+							table: meta.DBTable,
+							spec: backend.ConstraintSpec{
+								Name:       fmt.Sprintf("%s_%s_fk", meta.DBTable, spec.Columns[i].Name),
+								Type:       backend.ConstraintForeignKey,
+								Columns:    []string{spec.Columns[i].Name},
+								ForeignKey: fkRef,
+							},
+						})
+					}
+				}
+			}
+		}
+		if err := editor.CreateTable(ctx, spec); err != nil {
+			return err
+		}
+	}
+
+	for _, dc := range deferredConstraints {
+		if err := editor.AddConstraint(ctx, dc.table, dc.spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DropSchema drops all managed concrete tables in reg in reverse topological dependency order.
+func DropSchema(ctx context.Context, db *conn.DB, reg *Registry) error {
+	if db == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	if err := reg.Finalize(); err != nil {
+		return err
+	}
+	editor := db.SchemaEditor()
+	if editor == nil {
+		return dberr.NewInterfaceError("backend SchemaEditor is nil", nil)
+	}
+	ordered, _ := topologicalModelOrder(reg)
+	for i := len(ordered) - 1; i >= 0; i-- {
+		if err := editor.DropTable(ctx, ordered[i].DBTable, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func managedConcreteModels(reg *Registry) []*ModelMeta {
+	var models []*ModelMeta
+	seenTable := make(map[string]struct{})
+	for _, m := range reg.AllModels() {
+		if m.Abstract || m.Proxy || !m.Managed {
+			continue
+		}
+		if _, ok := seenTable[m.DBTable]; ok {
+			continue
+		}
+		seenTable[m.DBTable] = struct{}{}
+		models = append(models, m)
+	}
+	return models
+}
+
+// topologicalModelOrder returns models ordered so referenced target tables appear before
+// dependent tables, plus a map of back-edge FK column names that broke any cycles.
+func topologicalModelOrder(reg *Registry) ([]*ModelMeta, map[*ModelMeta]map[string]struct{}) {
+	models := managedConcreteModels(reg)
+	modelSet := make(map[*ModelMeta]struct{}, len(models))
+	for _, m := range models {
+		modelSet[m] = struct{}{}
+	}
+
+	deps := make(map[*ModelMeta][]*ModelMeta, len(models))
+	depCols := make(map[*ModelMeta]map[*ModelMeta][]string, len(models))
+	for _, m := range models {
+		depCols[m] = make(map[*ModelMeta][]string)
+		seenDep := make(map[*ModelMeta]struct{})
+		for _, f := range m.LocalConcreteFields {
+			rf, ok := f.(RelatedField)
+			if !ok {
+				continue
+			}
+			target := rf.TargetModelMeta()
+			if target == nil || target == m {
+				continue
+			}
+			target = target.GetConcreteModel()
+			if _, ok := modelSet[target]; !ok || target == m {
+				continue
+			}
+			depCols[m][target] = append(depCols[m][target], f.Column())
+			if _, ok := seenDep[target]; !ok {
+				seenDep[target] = struct{}{}
+				deps[m] = append(deps[m], target)
+			}
+		}
+	}
+
+	// Deterministic Kahn-like DFS with cycle breaking.
+	sortedModels := append([]*ModelMeta(nil), models...)
+	sort.SliceStable(sortedModels, func(i, j int) bool {
+		// Put non-autocreated before autocreated M2M tables, then by DBTable.
+		if sortedModels[i].AutoCreated != sortedModels[j].AutoCreated {
+			return !sortedModels[i].AutoCreated
+		}
+		return sortedModels[i].DBTable < sortedModels[j].DBTable
+	})
+
+	state := make(map[*ModelMeta]int, len(models)) // 0=unvisited, 1=visiting, 2=visited
+	var ordered []*ModelMeta
+	cyclicFKs := make(map[*ModelMeta]map[string]struct{})
+
+	var visit func(m *ModelMeta)
+	visit = func(m *ModelMeta) {
+		if state[m] == 2 {
+			return
+		}
+		state[m] = 1
+		for _, d := range deps[m] {
+			if state[d] == 1 {
+				// Cycle detected: break edge m -> d
+				if cyclicFKs[m] == nil {
+					cyclicFKs[m] = make(map[string]struct{})
+				}
+				for _, col := range depCols[m][d] {
+					cyclicFKs[m][col] = struct{}{}
+				}
+				continue
+			}
+			if state[d] == 0 {
+				visit(d)
+			}
+		}
+		state[m] = 2
+		ordered = append(ordered, m)
+	}
+
+	for _, m := range sortedModels {
+		if state[m] == 0 {
+			visit(m)
+		}
+	}
+	return ordered, cyclicFKs
+}

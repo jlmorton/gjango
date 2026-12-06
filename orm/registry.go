@@ -1,0 +1,496 @@
+package orm
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// DefaultRegistry is the global default model registry.
+var DefaultRegistry = NewRegistry()
+
+// Registry stores registered ModelMeta definitions and resolves cross-model
+// relations, reverse accessors, and auto-created M2M through tables during Finalize.
+type Registry struct {
+	mu           sync.RWMutex
+	models       []*ModelMeta
+	byLabel      map[string]*ModelMeta
+	byLabelLower map[string]*ModelMeta
+	byTable      map[string]*ModelMeta
+	finalized    bool
+	Config       *Config
+}
+
+// NewRegistry creates a new isolated model Registry.
+func NewRegistry() *Registry {
+	return &Registry{
+		byLabel:      make(map[string]*ModelMeta),
+		byLabelLower: make(map[string]*ModelMeta),
+		byTable:      make(map[string]*ModelMeta),
+		Config:       DefaultConfig(),
+	}
+}
+
+// Register adds one or more ModelMeta definitions to the registry.
+func (r *Registry) Register(metas ...*ModelMeta) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for _, meta := range metas {
+		if meta == nil {
+			continue
+		}
+		meta.registry = r
+		meta.Normalize()
+		if meta.AppLabel == "" || meta.ObjectName == "" {
+			return dberr.NewFieldError("ModelMeta must define AppLabel and ObjectName", nil)
+		}
+		label := meta.Label()
+		labelLower := meta.LabelLower()
+		if existing, exists := r.byLabelLower[labelLower]; exists {
+			if existing == meta {
+				continue
+			}
+			return dberr.NewFieldError(fmt.Sprintf("model %q already registered", label), nil)
+		}
+		r.models = append(r.models, meta)
+		r.byLabel[label] = meta
+		r.byLabelLower[labelLower] = meta
+		if !meta.Abstract && !meta.Proxy && meta.DBTable != "" {
+			r.byTable[meta.DBTable] = meta
+		}
+		r.finalized = false
+	}
+	return nil
+}
+
+// GetModel retrieves a ModelMeta by appLabel and modelName (case-insensitive).
+func (r *Registry) GetModel(appLabel, modelName string) (*ModelMeta, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	m, ok := r.byLabelLower[strings.ToLower(appLabel)+"."+strings.ToLower(modelName)]
+	return m, ok
+}
+
+// GetModelByLabel retrieves a ModelMeta by "<app>.<Model>" or "<app>.<model>".
+func (r *Registry) GetModelByLabel(label string) (*ModelMeta, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if m, ok := r.byLabel[label]; ok {
+		return m, true
+	}
+	m, ok := r.byLabelLower[strings.ToLower(label)]
+	return m, ok
+}
+
+// GetModelByTable retrieves a ModelMeta by database table name.
+func (r *Registry) GetModelByTable(table string) (*ModelMeta, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	m, ok := r.byTable[table]
+	return m, ok
+}
+
+// AllModels returns all registered models in deterministic registration order.
+func (r *Registry) AllModels() []*ModelMeta {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]*ModelMeta, len(r.models))
+	copy(out, r.models)
+	return out
+}
+
+// IsFinalized reports whether Finalize has completed since the last Register call.
+func (r *Registry) IsFinalized() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.finalized
+}
+
+// Finalize resolves proxy chains, inheritance parents, foreign keys, reverse
+// relations (RelatedObjects and ReverseManyToMany), and auto-created M2M through models.
+func (r *Registry) Finalize() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.finalized {
+		return nil
+	}
+
+	// Reset reverse relations and rebuild from forward declarations.
+	for _, m := range r.models {
+		m.RelatedObjects = nil
+		m.ReverseManyToMany = nil
+		m.finalized = false
+		m.Normalize()
+	}
+
+	// 1. Resolve proxy concrete models.
+	for _, m := range r.models {
+		if m.Proxy {
+			cur := m
+			seen := map[*ModelMeta]bool{cur: true}
+			for cur != nil && cur.Proxy {
+				if cur.ProxyForModel == nil {
+					// Check Parents if a parent was set without ProxyForModel.
+					for p := range cur.Parents {
+						cur.ProxyForModel = p
+						break
+					}
+				}
+				next := cur.ProxyForModel
+				if next == nil || seen[next] {
+					break
+				}
+				seen[next] = true
+				cur = next
+			}
+			if cur != nil && !cur.Proxy {
+				m.ConcreteModel = cur
+				m.DBTable = cur.DBTable
+			}
+		} else if m.ConcreteModel == nil {
+			m.ConcreteModel = m
+		}
+	}
+
+	// 2. Rebuild field collections after inheritance/proxy resolution.
+	for _, m := range r.models {
+		m.Normalize()
+	}
+
+	// Snapshot initial models before adding auto-created through models.
+	initialModels := make([]*ModelMeta, len(r.models))
+	copy(initialModels, r.models)
+
+	var autoThroughs []*ModelMeta
+
+	// 3. Resolve ForeignKey / OneToOneField / ManyToManyField relations.
+	for _, m := range initialModels {
+		if m.Abstract || m.Proxy {
+			continue
+		}
+		for _, f := range m.LocalFields {
+			switch relField := f.(type) {
+			case *ForeignKey:
+				if err := r.finalizeForeignKey(m, relField, false); err != nil {
+					return err
+				}
+			case *OneToOneField:
+				if err := r.finalizeForeignKey(m, &relField.ForeignKey, true); err != nil {
+					return err
+				}
+			}
+		}
+		for _, m2m := range m.ManyToMany {
+			if m2m.ModelMeta() != nil && m2m.ModelMeta() != m {
+				// Inherited M2M field: reverse relation already attached when parent finalized.
+				continue
+			}
+			through, err := r.finalizeManyToMany(m, m2m)
+			if err != nil {
+				return err
+			}
+			if through != nil {
+				autoThroughs = append(autoThroughs, through)
+			}
+		}
+	}
+
+	// Finalize any newly auto-created M2M through models so their FKs attach reverse relations.
+	for _, tm := range autoThroughs {
+		for _, f := range tm.LocalFields {
+			if fk, ok := f.(*ForeignKey); ok {
+				if err := r.finalizeForeignKey(tm, fk, false); err != nil {
+					return err
+				}
+			}
+		}
+		tm.Normalize()
+		tm.finalized = true
+	}
+
+	// Rebuild lookup maps on all models including newly populated RelatedObjects.
+	for _, m := range r.models {
+		m.rebuildFieldCollections()
+		m.finalized = true
+	}
+
+	r.finalized = true
+	return nil
+}
+
+func (r *Registry) resolveTargetLocked(sourceApp string, self *ModelMeta, target string) (*ModelMeta, error) {
+	if strings.EqualFold(target, "self") {
+		return self, nil
+	}
+	if strings.Contains(target, ".") {
+		if m, ok := r.byLabel[target]; ok {
+			return m, nil
+		}
+		if m, ok := r.byLabelLower[strings.ToLower(target)]; ok {
+			return m, nil
+		}
+		return nil, dberr.NewFieldError(fmt.Sprintf("unknown target model %q", target), nil)
+	}
+	if sourceApp != "" {
+		if m, ok := r.byLabelLower[strings.ToLower(sourceApp)+"."+strings.ToLower(target)]; ok {
+			return m, nil
+		}
+	}
+	// Fallback: search by ObjectName/ModelName across apps if unambiguous.
+	lower := strings.ToLower(target)
+	var matches []*ModelMeta
+	for _, m := range r.models {
+		if m.ModelName == lower || m.ObjectName == target {
+			matches = append(matches, m)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	return nil, dberr.NewFieldError(fmt.Sprintf("unknown target model %q (app %q)", target, sourceApp), nil)
+}
+
+func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O bool) error {
+	var target *ModelMeta
+	if fk.TargetMeta != nil && fk.TargetMeta.registry == r {
+		target = fk.TargetMeta
+	} else {
+		targetName := fk.TargetModel
+		if targetName == "" && fk.TargetMeta != nil {
+			targetName = fk.TargetMeta.Label()
+		}
+		resolved, err := r.resolveTargetLocked(source.AppLabel, source, targetName)
+		if err != nil {
+			return fmt.Errorf("%s.%s: %w", source.Label(), fk.Name(), err)
+		}
+		target = resolved
+		fk.TargetMeta = target
+	}
+
+	var toField Field
+	if fk.ToField != "" {
+		tf, err := target.GetField(fk.ToField)
+		if err != nil {
+			return fmt.Errorf("%s.%s: to_field %q: %w", source.Label(), fk.Name(), fk.ToField, err)
+		}
+		toField = tf
+	} else {
+		toField = target.PK
+	}
+	if toField == nil {
+		return dberr.NewFieldError(fmt.Sprintf("%s.%s: target model %s has no primary key", source.Label(), fk.Name(), target.Label()), nil)
+	}
+	fk.TargetField = toField
+
+	if fk.FieldAttname == "" {
+		fk.FieldAttname = fk.FieldName + "_" + toField.Attname()
+	}
+	if fk.DBColumn == "" {
+		fk.DBColumn = fk.FieldAttname
+	}
+
+	relName := fk.RelatedName
+	hidden := false
+	if strings.HasSuffix(relName, "+") {
+		hidden = true
+	} else if relName == "" {
+		if target.DefaultRelatedName != "" {
+			relName = formatRelatedName(target.DefaultRelatedName, source)
+		} else if isO2O {
+			relName = source.ModelName
+		} else {
+			relName = source.ModelName + "_set"
+		}
+	}
+	relQueryName := fk.RelatedQueryName
+	if relQueryName == "" {
+		if fk.RelatedName != "" && !hidden {
+			relQueryName = fk.RelatedName
+		} else {
+			relQueryName = source.ModelName
+		}
+	}
+
+	if isO2O {
+		rel := &OneToOneRel{
+			ManyToOneRel: ManyToOneRel{
+				FieldRel:         fk,
+				ModelMeta:        target,
+				RelatedModelMeta: source,
+				FieldName:        toField.Name(),
+				RelName:          relName,
+				RelQueryName:     relQueryName,
+				Hidden:           hidden,
+			},
+		}
+		fk.RemoteRel = rel
+		target.RelatedObjects = appendRelUnique(target.RelatedObjects, rel)
+	} else {
+		rel := &ManyToOneRel{
+			FieldRel:         fk,
+			ModelMeta:        target,
+			RelatedModelMeta: source,
+			FieldName:        toField.Name(),
+			RelName:          relName,
+			RelQueryName:     relQueryName,
+			Hidden:           hidden,
+		}
+		fk.RemoteRel = rel
+		target.RelatedObjects = appendRelUnique(target.RelatedObjects, rel)
+	}
+	return nil
+}
+
+func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (*ModelMeta, error) {
+	var target *ModelMeta
+	if m2m.TargetMeta != nil && m2m.TargetMeta.registry == r {
+		target = m2m.TargetMeta
+	} else {
+		targetName := m2m.TargetModel
+		if targetName == "" && m2m.TargetMeta != nil {
+			targetName = m2m.TargetMeta.Label()
+		}
+		resolved, err := r.resolveTargetLocked(source.AppLabel, source, targetName)
+		if err != nil {
+			return nil, fmt.Errorf("%s.%s: %w", source.Label(), m2m.Name(), err)
+		}
+		target = resolved
+		m2m.TargetMeta = target
+	}
+
+	var autoThrough *ModelMeta
+	if m2m.Through != nil && m2m.Through.AutoCreated && m2m.Through.registry != r {
+		m2m.Through = nil
+	}
+	if m2m.Through == nil && m2m.ThroughModel != "" {
+		resolvedThrough, err := r.resolveTargetLocked(source.AppLabel, source, m2m.ThroughModel)
+		if err != nil {
+			return nil, fmt.Errorf("%s.%s: through %q: %w", source.Label(), m2m.Name(), m2m.ThroughModel, err)
+		}
+		m2m.Through = resolvedThrough
+	}
+
+	if m2m.Through == nil {
+		throughTable := m2m.DBTable
+		if throughTable == "" {
+			throughTable = source.DBTable + "_" + m2m.Name()
+		}
+		fromFieldName := source.ModelName
+		toFieldName := target.ModelName
+		if source == target {
+			fromFieldName = "from_" + source.ModelName
+			toFieldName = "to_" + target.ModelName
+		}
+
+		pkField := NewAutoField("id")
+		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE))
+		fkFrom.TargetMeta = source
+		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE))
+		fkTo.TargetMeta = target
+
+		objName := source.ObjectName + "_" + m2m.Name()
+		modelName := strings.ToLower(objName)
+		throughMeta := &ModelMeta{
+			AppLabel:       source.AppLabel,
+			ModelName:      modelName,
+			ObjectName:     objName,
+			DBTable:        throughTable,
+			Managed:        source.Managed,
+			ManagedSet:     true,
+			AutoCreated:    true,
+			PK:             pkField,
+			LocalFields:    []Field{pkField, fkFrom, fkTo},
+			UniqueTogether: [][]string{{fromFieldName, toFieldName}},
+		}
+		throughMeta.New = func() Model {
+			return NewDynamicModel(throughMeta)
+		}
+		throughMeta.registry = r
+		throughMeta.Normalize()
+
+		label := throughMeta.Label()
+		labelLower := throughMeta.LabelLower()
+		if existing, ok := r.byLabelLower[labelLower]; ok {
+			m2m.Through = existing
+		} else {
+			r.models = append(r.models, throughMeta)
+			r.byLabel[label] = throughMeta
+			r.byLabelLower[labelLower] = throughMeta
+			if throughMeta.DBTable != "" {
+				r.byTable[throughMeta.DBTable] = throughMeta
+			}
+			m2m.Through = throughMeta
+			autoThrough = throughMeta
+		}
+		if m2m.ThroughFields[0] == "" {
+			m2m.ThroughFields = [2]string{fromFieldName, toFieldName}
+		}
+	}
+
+	relName := m2m.RelatedName
+	hidden := strings.HasSuffix(relName, "+") || (source == target && m2m.Symmetrical)
+	if !hidden && relName == "" {
+		if target.DefaultRelatedName != "" {
+			relName = formatRelatedName(target.DefaultRelatedName, source)
+		} else {
+			relName = source.ModelName + "_set"
+		}
+	}
+	relQueryName := m2m.RelatedQueryName
+	if relQueryName == "" {
+		if m2m.RelatedName != "" && !strings.HasSuffix(m2m.RelatedName, "+") {
+			relQueryName = m2m.RelatedName
+		} else {
+			relQueryName = source.ModelName
+		}
+	}
+
+	rel := &ManyToManyRel{
+		FieldRel:         m2m,
+		ModelMeta:        target,
+		RelatedModelMeta: source,
+		Through:          m2m.Through,
+		ThroughFields:    m2m.ThroughFields,
+		Symmetrical:      m2m.Symmetrical,
+		RelName:          relName,
+		RelQueryName:     relQueryName,
+		Hidden:           hidden,
+	}
+	m2m.RemoteRel = rel
+	target.RelatedObjects = appendRelUnique(target.RelatedObjects, rel)
+	target.ReverseManyToMany = append(target.ReverseManyToMany, rel)
+	return autoThrough, nil
+}
+
+func appendRelUnique(list []ReverseRelation, rel ReverseRelation) []ReverseRelation {
+	for _, existing := range list {
+		if existing == rel || (existing.Field() == rel.Field() && existing.RelatedModel() == rel.RelatedModel()) {
+			return list
+		}
+	}
+	return append(list, rel)
+}
+
+func formatRelatedName(tmpl string, source *ModelMeta) string {
+	r := strings.NewReplacer(
+		"%(app_label)s", source.AppLabel,
+		"%(class)s", source.ModelName,
+	)
+	return r.Replace(tmpl)
+}
+
+// sortedModelLabels helper for deterministic diagnostics.
+func sortedModelLabels(models []*ModelMeta) []string {
+	labels := make([]string, len(models))
+	for i, m := range models {
+		labels[i] = m.Label()
+	}
+	sort.Strings(labels)
+	return labels
+}

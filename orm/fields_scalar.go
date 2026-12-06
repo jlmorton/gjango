@@ -1,0 +1,1383 @@
+package orm
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// --- Shared scalar helpers ---
+
+func dbTypeForVendor(internalType string, maxLength, maxDigits, decimalPlaces int, b backend.Backend) string {
+	vendor := "sqlite"
+	if b != nil && b.Vendor() != "" {
+		vendor = b.Vendor()
+	}
+	switch vendor {
+	case "postgresql":
+		switch internalType {
+		case "AutoField":
+			return "integer"
+		case "BigAutoField":
+			return "bigint"
+		case "SmallAutoField":
+			return "smallint"
+		case "BinaryField":
+			return "bytea"
+		case "BooleanField":
+			return "boolean"
+		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+			if maxLength > 0 {
+				return fmt.Sprintf("varchar(%d)", maxLength)
+			}
+			return "varchar"
+		case "DateField":
+			return "date"
+		case "DateTimeField":
+			return "timestamp with time zone"
+		case "DecimalField":
+			return fmt.Sprintf("numeric(%d, %d)", maxDigits, decimalPlaces)
+		case "DurationField":
+			return "interval"
+		case "FloatField":
+			return "double precision"
+		case "IntegerField", "PositiveIntegerField", "ForeignKey", "OneToOneField":
+			return "integer"
+		case "BigIntegerField", "PositiveBigIntegerField":
+			return "bigint"
+		case "SmallIntegerField", "PositiveSmallIntegerField":
+			return "smallint"
+		case "GenericIPAddressField":
+			return "inet"
+		case "JSONField":
+			return "jsonb"
+		case "TextField":
+			return "text"
+		case "TimeField":
+			return "time"
+		case "UUIDField":
+			return "uuid"
+		}
+	case "mysql":
+		switch internalType {
+		case "AutoField":
+			return "integer AUTO_INCREMENT"
+		case "BigAutoField":
+			return "bigint AUTO_INCREMENT"
+		case "SmallAutoField":
+			return "smallint AUTO_INCREMENT"
+		case "BinaryField":
+			return "longblob"
+		case "BooleanField":
+			return "bool"
+		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+			if maxLength > 0 {
+				return fmt.Sprintf("varchar(%d)", maxLength)
+			}
+			return "varchar(255)"
+		case "DateField":
+			return "date"
+		case "DateTimeField":
+			return "datetime(6)"
+		case "DecimalField":
+			return fmt.Sprintf("numeric(%d, %d)", maxDigits, decimalPlaces)
+		case "DurationField":
+			return "bigint"
+		case "FloatField":
+			return "double precision"
+		case "IntegerField", "ForeignKey", "OneToOneField":
+			return "integer"
+		case "BigIntegerField":
+			return "bigint"
+		case "SmallIntegerField":
+			return "smallint"
+		case "PositiveIntegerField":
+			return "integer UNSIGNED"
+		case "PositiveBigIntegerField":
+			return "bigint UNSIGNED"
+		case "PositiveSmallIntegerField":
+			return "smallint UNSIGNED"
+		case "GenericIPAddressField":
+			return "char(39)"
+		case "JSONField":
+			return "json"
+		case "TextField":
+			return "longtext"
+		case "TimeField":
+			return "time(6)"
+		case "UUIDField":
+			return "char(32)"
+		}
+	}
+	// SQLite defaults
+	switch internalType {
+	case "AutoField", "BigAutoField", "SmallAutoField", "IntegerField", "ForeignKey", "OneToOneField":
+		return "integer"
+	case "BigIntegerField", "DurationField":
+		return "bigint"
+	case "SmallIntegerField":
+		return "smallint"
+	case "PositiveIntegerField":
+		return "integer unsigned"
+	case "PositiveBigIntegerField":
+		return "bigint unsigned"
+	case "PositiveSmallIntegerField":
+		return "smallint unsigned"
+	case "BinaryField":
+		return "BLOB"
+	case "BooleanField":
+		return "bool"
+	case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+		if maxLength > 0 {
+			return fmt.Sprintf("varchar(%d)", maxLength)
+		}
+		return "varchar"
+	case "DateField":
+		return "date"
+	case "DateTimeField":
+		return "datetime"
+	case "DecimalField":
+		return "decimal"
+	case "FloatField":
+		return "real"
+	case "GenericIPAddressField":
+		return "char(39)"
+	case "JSONField", "TextField":
+		return "text"
+	case "TimeField":
+		return "time"
+	case "UUIDField":
+		return "char(32)"
+	default:
+		return internalType
+	}
+}
+
+func prepInt64(val any, unsigned bool) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	var out int64
+	switch v := u.(type) {
+	case int:
+		out = int64(v)
+	case int8:
+		out = int64(v)
+	case int16:
+		out = int64(v)
+	case int32:
+		out = int64(v)
+	case int64:
+		out = v
+	case uint:
+		out = int64(v)
+	case uint8:
+		out = int64(v)
+	case uint16:
+		out = int64(v)
+	case uint32:
+		out = int64(v)
+	case uint64:
+		out = int64(v)
+	case float32:
+		out = int64(v)
+	case float64:
+		out = int64(v)
+	case bool:
+		if v {
+			out = 1
+		}
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("invalid integer %q", v), "invalid", nil)
+		}
+		out = parsed
+	case []byte:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+		if err != nil {
+			return nil, dberr.NewValidationError(fmt.Sprintf("invalid integer %q", string(v)), "invalid", nil)
+		}
+		out = parsed
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to integer", val), "invalid", nil)
+	}
+	if unsigned && out < 0 {
+		return nil, dberr.NewValidationError(fmt.Sprintf("positive integer cannot be negative (%d)", out), "min_value", nil)
+	}
+	return out, nil
+}
+
+func prepString(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case string:
+		return v, nil
+	case []byte:
+		return string(v), nil
+	default:
+		return fmt.Sprint(v), nil
+	}
+}
+
+func fromDBString(val any) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	switch v := val.(type) {
+	case string:
+		return v, nil
+	case []byte:
+		return string(v), nil
+	default:
+		return fmt.Sprint(v), nil
+	}
+}
+
+// --- Integer & Auto Fields ---
+
+type intField struct {
+	BaseField
+	internalType string
+	isAuto       bool
+	unsigned     bool
+}
+
+func (f *intField) InternalType() string { return f.internalType }
+func (f *intField) IsAutoField() bool    { return f.isAuto }
+func (f *intField) IsEditable() bool {
+	if f.isAuto && !f.EditableSet {
+		return false
+	}
+	return f.BaseField.IsEditable()
+}
+func (f *intField) GetPrepValue(val any) (any, error) { return prepInt64(val, f.unsigned) }
+func (f *intField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
+	if prepared {
+		u, isNil, err := unwrapValue(val)
+		if err != nil || isNil {
+			return nil, err
+		}
+		return u, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *intField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *intField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return prepInt64(val, false)
+}
+func (f *intField) PreSave(model Model, add bool) (any, error) {
+	return f.PreSaveValue(model, add)
+}
+func (f *intField) DBType(b backend.Backend) string {
+	return dbTypeForVendor(f.internalType, 0, 0, 0, b)
+}
+func (f *intField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *intField) GetCol(alias string) *Col {
+	return NewCol(alias, f, f)
+}
+func (f *intField) GetLookup(name string) (LookupConstructor, bool) {
+	return f.defaultLookup(name)
+}
+func (f *intField) GetTransform(name string) (TransformConstructor, bool) {
+	return f.defaultTransform(name)
+}
+func (f *intField) Clone() Field { cp := *f; return &cp }
+
+// AutoField represents Django's AutoField.
+type AutoField struct{ intField }
+
+// NewAutoField constructs an AutoField (automatically PrimaryKey: true, Blank: true, Editable: false).
+func NewAutoField(name string, opts ...FieldOption) *AutoField {
+	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	return &AutoField{intField{BaseField: bf, internalType: "AutoField", isAuto: true}}
+}
+func (f *AutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *AutoField) Clone() Field             { cp := *f; return &cp }
+
+// BigAutoField represents Django's BigAutoField.
+type BigAutoField struct{ intField }
+
+// NewBigAutoField constructs a BigAutoField.
+func NewBigAutoField(name string, opts ...FieldOption) *BigAutoField {
+	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	return &BigAutoField{intField{BaseField: bf, internalType: "BigAutoField", isAuto: true}}
+}
+func (f *BigAutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *BigAutoField) Clone() Field             { cp := *f; return &cp }
+
+// SmallAutoField represents Django's SmallAutoField.
+type SmallAutoField struct{ intField }
+
+// NewSmallAutoField constructs a SmallAutoField.
+func NewSmallAutoField(name string, opts ...FieldOption) *SmallAutoField {
+	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	return &SmallAutoField{intField{BaseField: bf, internalType: "SmallAutoField", isAuto: true}}
+}
+func (f *SmallAutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *SmallAutoField) Clone() Field             { cp := *f; return &cp }
+
+// IntegerField represents Django's IntegerField.
+type IntegerField struct{ intField }
+
+func NewIntegerField(name string, opts ...FieldOption) *IntegerField {
+	return &IntegerField{intField{BaseField: newBaseField(name, opts...), internalType: "IntegerField"}}
+}
+func (f *IntegerField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *IntegerField) Clone() Field             { cp := *f; return &cp }
+
+// BigIntegerField represents Django's BigIntegerField.
+type BigIntegerField struct{ intField }
+
+func NewBigIntegerField(name string, opts ...FieldOption) *BigIntegerField {
+	return &BigIntegerField{intField{BaseField: newBaseField(name, opts...), internalType: "BigIntegerField"}}
+}
+func (f *BigIntegerField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *BigIntegerField) Clone() Field             { cp := *f; return &cp }
+
+// SmallIntegerField represents Django's SmallIntegerField.
+type SmallIntegerField struct{ intField }
+
+func NewSmallIntegerField(name string, opts ...FieldOption) *SmallIntegerField {
+	return &SmallIntegerField{intField{BaseField: newBaseField(name, opts...), internalType: "SmallIntegerField"}}
+}
+func (f *SmallIntegerField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *SmallIntegerField) Clone() Field             { cp := *f; return &cp }
+
+// PositiveIntegerField represents Django's PositiveIntegerField.
+type PositiveIntegerField struct{ intField }
+
+func NewPositiveIntegerField(name string, opts ...FieldOption) *PositiveIntegerField {
+	return &PositiveIntegerField{intField{BaseField: newBaseField(name, opts...), internalType: "PositiveIntegerField", unsigned: true}}
+}
+func (f *PositiveIntegerField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *PositiveIntegerField) Clone() Field             { cp := *f; return &cp }
+
+// PositiveBigIntegerField represents Django's PositiveBigIntegerField.
+type PositiveBigIntegerField struct{ intField }
+
+func NewPositiveBigIntegerField(name string, opts ...FieldOption) *PositiveBigIntegerField {
+	return &PositiveBigIntegerField{intField{BaseField: newBaseField(name, opts...), internalType: "PositiveBigIntegerField", unsigned: true}}
+}
+func (f *PositiveBigIntegerField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *PositiveBigIntegerField) Clone() Field             { cp := *f; return &cp }
+
+// PositiveSmallIntegerField represents Django's PositiveSmallIntegerField.
+type PositiveSmallIntegerField struct{ intField }
+
+func NewPositiveSmallIntegerField(name string, opts ...FieldOption) *PositiveSmallIntegerField {
+	return &PositiveSmallIntegerField{intField{BaseField: newBaseField(name, opts...), internalType: "PositiveSmallIntegerField", unsigned: true}}
+}
+func (f *PositiveSmallIntegerField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *PositiveSmallIntegerField) Clone() Field             { cp := *f; return &cp }
+
+// --- String Fields ---
+
+type stringField struct {
+	BaseField
+	internalType string
+}
+
+func (f *stringField) InternalType() string             { return f.internalType }
+func (f *stringField) GetPrepValue(val any) (any, error) { return prepString(val) }
+func (f *stringField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
+	if prepared {
+		u, isNil, err := unwrapValue(val)
+		if err != nil || isNil {
+			return nil, err
+		}
+		return u, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *stringField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *stringField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	return fromDBString(val)
+}
+func (f *stringField) PreSave(model Model, add bool) (any, error) {
+	return f.PreSaveValue(model, add)
+}
+func (f *stringField) DBType(b backend.Backend) string {
+	return dbTypeForVendor(f.internalType, f.MaxLength, 0, 0, b)
+}
+func (f *stringField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *stringField) GetCol(alias string) *Col {
+	return NewCol(alias, f, f)
+}
+func (f *stringField) GetLookup(name string) (LookupConstructor, bool) {
+	return f.defaultLookup(name)
+}
+func (f *stringField) GetTransform(name string) (TransformConstructor, bool) {
+	return f.defaultTransform(name)
+}
+func (f *stringField) Clone() Field { cp := *f; return &cp }
+
+// CharField represents Django's CharField.
+type CharField struct{ stringField }
+
+func NewCharField(name string, opts ...FieldOption) *CharField {
+	return &CharField{stringField{BaseField: newBaseField(name, opts...), internalType: "CharField"}}
+}
+func (f *CharField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *CharField) Clone() Field             { cp := *f; return &cp }
+
+// TextField represents Django's TextField.
+type TextField struct{ stringField }
+
+func NewTextField(name string, opts ...FieldOption) *TextField {
+	return &TextField{stringField{BaseField: newBaseField(name, opts...), internalType: "TextField"}}
+}
+func (f *TextField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *TextField) Clone() Field             { cp := *f; return &cp }
+
+// SlugField represents Django's SlugField (default MaxLength 50, DBIndex true).
+type SlugField struct{ stringField }
+
+func NewSlugField(name string, opts ...FieldOption) *SlugField {
+	base := []FieldOption{WithMaxLength(50), WithDBIndex()}
+	return &SlugField{stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "SlugField"}}
+}
+func (f *SlugField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *SlugField) Clone() Field             { cp := *f; return &cp }
+
+// EmailField represents Django's EmailField (default MaxLength 254).
+type EmailField struct{ stringField }
+
+func NewEmailField(name string, opts ...FieldOption) *EmailField {
+	base := []FieldOption{WithMaxLength(254)}
+	return &EmailField{stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "EmailField"}}
+}
+func (f *EmailField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *EmailField) Clone() Field             { cp := *f; return &cp }
+
+// URLField represents Django's URLField (default MaxLength 200).
+type URLField struct{ stringField }
+
+func NewURLField(name string, opts ...FieldOption) *URLField {
+	base := []FieldOption{WithMaxLength(200)}
+	return &URLField{stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "URLField"}}
+}
+func (f *URLField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *URLField) Clone() Field             { cp := *f; return &cp }
+
+// FileField represents Django's FileField (default MaxLength 100).
+type FileField struct{ stringField }
+
+func NewFileField(name string, opts ...FieldOption) *FileField {
+	base := []FieldOption{WithMaxLength(100)}
+	return &FileField{stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "FileField"}}
+}
+func (f *FileField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *FileField) Clone() Field             { cp := *f; return &cp }
+
+// FilePathField represents Django's FilePathField (default MaxLength 100).
+type FilePathField struct {
+	stringField
+	Path      string
+	Match     string
+	Recursive bool
+	AllowFiles bool
+	AllowFolders bool
+}
+
+func NewFilePathField(name string, opts ...FieldOption) *FilePathField {
+	base := []FieldOption{WithMaxLength(100)}
+	return &FilePathField{
+		stringField: stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "FilePathField"},
+		AllowFiles:  true,
+	}
+}
+func (f *FilePathField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *FilePathField) Clone() Field             { cp := *f; return &cp }
+
+// --- Float, Decimal, Boolean ---
+
+// FloatField represents Django's FloatField.
+type FloatField struct{ BaseField }
+
+func NewFloatField(name string, opts ...FieldOption) *FloatField {
+	return &FloatField{BaseField: newBaseField(name, opts...)}
+}
+func (f *FloatField) InternalType() string { return "FloatField" }
+func (f *FloatField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case float64:
+		return v, nil
+	case float32:
+		return float64(v), nil
+	case int:
+		return float64(v), nil
+	case int64:
+		return float64(v), nil
+	case string:
+		return strconv.ParseFloat(strings.TrimSpace(v), 64)
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to float64", val), "invalid", nil)
+	}
+}
+func (f *FloatField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
+	if prepared {
+		u, isNil, err := unwrapValue(val)
+		if err != nil || isNil {
+			return nil, err
+		}
+		return u, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *FloatField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *FloatField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *FloatField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+func (f *FloatField) DBType(b backend.Backend) string            { return dbTypeForVendor("FloatField", 0, 0, 0, b) }
+func (f *FloatField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *FloatField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *FloatField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *FloatField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *FloatField) Clone() Field                                      { cp := *f; return &cp }
+
+// DecimalField represents Django's DecimalField.
+type DecimalField struct{ BaseField }
+
+func NewDecimalField(name string, maxDigits, decimalPlaces int, opts ...FieldOption) *DecimalField {
+	base := []FieldOption{WithMaxDigits(maxDigits), WithDecimalPlaces(decimalPlaces)}
+	return &DecimalField{BaseField: newBaseField(name, append(base, opts...)...)}
+}
+func (f *DecimalField) InternalType() string { return "DecimalField" }
+func (f *DecimalField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case types.Decimal:
+		return v, nil
+	case string:
+		return types.ParseDecimal(strings.TrimSpace(v))
+	case []byte:
+		return types.ParseDecimal(strings.TrimSpace(string(v)))
+	case int:
+		return types.NewDecimalFromInt(int64(v), 0), nil
+	case int64:
+		return types.NewDecimalFromInt(v, 0), nil
+	case float64:
+		return types.ParseDecimal(strconv.FormatFloat(v, 'f', -1, 64))
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to Decimal", val), "invalid", nil)
+	}
+}
+func (f *DecimalField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	dec, ok := u.(types.Decimal)
+	if !ok {
+		prepped, err := f.GetPrepValue(u)
+		if err != nil || prepped == nil {
+			return nil, err
+		}
+		dec = prepped.(types.Decimal)
+	}
+	if b != nil {
+		return b.Operations().AdaptDecimalValue(dec, f.MaxDigits, f.DecimalPlaces)
+	}
+	if f.DecimalPlaces >= 0 {
+		return dec.StringFixed(int32(f.DecimalPlaces)), nil
+	}
+	return dec.String(), nil
+}
+func (f *DecimalField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *DecimalField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *DecimalField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+func (f *DecimalField) DBType(b backend.Backend) string {
+	return dbTypeForVendor("DecimalField", 0, f.MaxDigits, f.DecimalPlaces, b)
+}
+func (f *DecimalField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *DecimalField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *DecimalField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *DecimalField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *DecimalField) Clone() Field                                      { cp := *f; return &cp }
+
+// BooleanField represents Django's BooleanField.
+type BooleanField struct{ BaseField }
+
+func NewBooleanField(name string, opts ...FieldOption) *BooleanField {
+	return &BooleanField{BaseField: newBaseField(name, opts...)}
+}
+func (f *BooleanField) InternalType() string { return "BooleanField" }
+func (f *BooleanField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case bool:
+		return v, nil
+	case int:
+		return v != 0, nil
+	case int64:
+		return v != 0, nil
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "t", "1", "yes":
+			return true, nil
+		case "false", "f", "0", "no":
+			return false, nil
+		}
+		return nil, dberr.NewValidationError(fmt.Sprintf("invalid boolean %q", v), "invalid", nil)
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to bool", val), "invalid", nil)
+	}
+}
+func (f *BooleanField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
+	if prepared {
+		u, isNil, err := unwrapValue(val)
+		if err != nil || isNil {
+			return nil, err
+		}
+		return u, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *BooleanField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *BooleanField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *BooleanField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+func (f *BooleanField) DBType(b backend.Backend) string            { return dbTypeForVendor("BooleanField", 0, 0, 0, b) }
+func (f *BooleanField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *BooleanField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *BooleanField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *BooleanField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *BooleanField) Clone() Field                                      { cp := *f; return &cp }
+
+// --- Temporal Fields ---
+
+// DateField represents Django's DateField.
+type DateField struct{ BaseField }
+
+func NewDateField(name string, opts ...FieldOption) *DateField {
+	return &DateField{BaseField: newBaseField(name, opts...)}
+}
+func (f *DateField) InternalType() string { return "DateField" }
+func (f *DateField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case types.Date:
+		if v.IsZero() {
+			return nil, nil
+		}
+		return v, nil
+	case time.Time:
+		if v.IsZero() {
+			return nil, nil
+		}
+		return types.DateFromTime(v), nil
+	case string:
+		if v == "" {
+			return nil, nil
+		}
+		return types.ParseDate(v)
+	case []byte:
+		if len(v) == 0 {
+			return nil, nil
+		}
+		return types.ParseDate(string(v))
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to Date", val), "invalid", nil)
+	}
+}
+func (f *DateField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	prepped, err := f.GetPrepValue(val)
+	if err != nil || prepped == nil {
+		return nil, err
+	}
+	d := prepped.(types.Date)
+	if b != nil {
+		return b.Operations().AdaptDateValue(d)
+	}
+	return d.String(), nil
+}
+func (f *DateField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *DateField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *DateField) PreSave(model Model, add bool) (any, error) {
+	if f.AutoNow || (add && f.AutoNowAdd) {
+		val := types.DateFromTime(time.Now().UTC())
+		if err := model.SetFieldValue(f.Attname(), val); err != nil {
+			return nil, err
+		}
+		return val, nil
+	}
+	return f.PreSaveValue(model, add)
+}
+func (f *DateField) DBType(b backend.Backend) string { return dbTypeForVendor("DateField", 0, 0, 0, b) }
+func (f *DateField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *DateField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *DateField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *DateField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *DateField) Clone() Field                                      { cp := *f; return &cp }
+
+// DateTimeField represents Django's DateTimeField.
+type DateTimeField struct{ BaseField }
+
+func NewDateTimeField(name string, opts ...FieldOption) *DateTimeField {
+	return &DateTimeField{BaseField: newBaseField(name, opts...)}
+}
+func (f *DateTimeField) InternalType() string { return "DateTimeField" }
+func (f *DateTimeField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case time.Time:
+		if v.IsZero() {
+			return nil, nil
+		}
+		return v, nil
+	case types.Date:
+		if v.IsZero() {
+			return nil, nil
+		}
+		return v.Time(), nil
+	case string:
+		if v == "" {
+			return nil, nil
+		}
+		return parseDateTimeString(v)
+	case []byte:
+		if len(v) == 0 {
+			return nil, nil
+		}
+		return parseDateTimeString(string(v))
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to time.Time", val), "invalid", nil)
+	}
+}
+func (f *DateTimeField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	prepped, err := f.GetPrepValue(val)
+	if err != nil || prepped == nil {
+		return nil, err
+	}
+	t := prepped.(time.Time)
+	if b != nil {
+		return b.Operations().AdaptDatetimeValue(t)
+	}
+	return t.UTC(), nil
+}
+func (f *DateTimeField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *DateTimeField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *DateTimeField) PreSave(model Model, add bool) (any, error) {
+	if f.AutoNow || (add && f.AutoNowAdd) {
+		val := time.Now().UTC()
+		if err := model.SetFieldValue(f.Attname(), val); err != nil {
+			return nil, err
+		}
+		return val, nil
+	}
+	return f.PreSaveValue(model, add)
+}
+func (f *DateTimeField) DBType(b backend.Backend) string {
+	return dbTypeForVendor("DateTimeField", 0, 0, 0, b)
+}
+func (f *DateTimeField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *DateTimeField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *DateTimeField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *DateTimeField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *DateTimeField) Clone() Field                                      { cp := *f; return &cp }
+
+func parseDateTimeString(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, dberr.NewValidationError(fmt.Sprintf("invalid datetime %q", s), "invalid", nil)
+}
+
+// TimeField represents Django's TimeField.
+type TimeField struct{ BaseField }
+
+func NewTimeField(name string, opts ...FieldOption) *TimeField {
+	return &TimeField{BaseField: newBaseField(name, opts...)}
+}
+func (f *TimeField) InternalType() string { return "TimeField" }
+func (f *TimeField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case types.Time:
+		return v, nil
+	case time.Time:
+		return types.TimeFromTime(v), nil
+	case string:
+		if v == "" {
+			return nil, nil
+		}
+		return types.ParseTime(v)
+	case []byte:
+		if len(v) == 0 {
+			return nil, nil
+		}
+		return types.ParseTime(string(v))
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to Time", val), "invalid", nil)
+	}
+}
+func (f *TimeField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	prepped, err := f.GetPrepValue(val)
+	if err != nil || prepped == nil {
+		return nil, err
+	}
+	tm := prepped.(types.Time)
+	if b != nil {
+		return b.Operations().AdaptTimeValue(tm)
+	}
+	return tm.String(), nil
+}
+func (f *TimeField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *TimeField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *TimeField) PreSave(model Model, add bool) (any, error) {
+	if f.AutoNow || (add && f.AutoNowAdd) {
+		val := types.TimeFromTime(time.Now().UTC())
+		if err := model.SetFieldValue(f.Attname(), val); err != nil {
+			return nil, err
+		}
+		return val, nil
+	}
+	return f.PreSaveValue(model, add)
+}
+func (f *TimeField) DBType(b backend.Backend) string { return dbTypeForVendor("TimeField", 0, 0, 0, b) }
+func (f *TimeField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *TimeField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *TimeField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *TimeField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *TimeField) Clone() Field                                      { cp := *f; return &cp }
+
+// DurationField represents Django's DurationField.
+type DurationField struct{ BaseField }
+
+func NewDurationField(name string, opts ...FieldOption) *DurationField {
+	return &DurationField{BaseField: newBaseField(name, opts...)}
+}
+func (f *DurationField) InternalType() string { return "DurationField" }
+func (f *DurationField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case types.Duration:
+		return v, nil
+	case time.Duration:
+		return types.Duration(v), nil
+	case int64:
+		return types.DurationFromMicroseconds(v), nil
+	case int:
+		return types.DurationFromMicroseconds(int64(v)), nil
+	case string:
+		var d types.Duration
+		if err := d.Scan(v); err != nil {
+			return nil, err
+		}
+		return d, nil
+	default:
+		var d types.Duration
+		if err := d.Scan(u); err != nil {
+			return nil, err
+		}
+		return d, nil
+	}
+}
+func (f *DurationField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	prepped, err := f.GetPrepValue(val)
+	if err != nil || prepped == nil {
+		return nil, err
+	}
+	d := prepped.(types.Duration)
+	if b != nil {
+		return b.Operations().AdaptDurationValue(d)
+	}
+	return d.Microseconds(), nil
+}
+func (f *DurationField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *DurationField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *DurationField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+func (f *DurationField) DBType(b backend.Backend) string {
+	return dbTypeForVendor("DurationField", 0, 0, 0, b)
+}
+func (f *DurationField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *DurationField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *DurationField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *DurationField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *DurationField) Clone() Field                                      { cp := *f; return &cp }
+
+// --- Binary, UUID, JSON, GenericIPAddress, Generated ---
+
+// BinaryField represents Django's BinaryField (default Editable: false).
+type BinaryField struct{ BaseField }
+
+func NewBinaryField(name string, opts ...FieldOption) *BinaryField {
+	base := []FieldOption{WithEditable(false)}
+	return &BinaryField{BaseField: newBaseField(name, append(base, opts...)...)}
+}
+func (f *BinaryField) InternalType() string { return "BinaryField" }
+func (f *BinaryField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case []byte:
+		return v, nil
+	case string:
+		return []byte(v), nil
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to []byte", val), "invalid", nil)
+	}
+}
+func (f *BinaryField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	return f.GetPrepValue(val)
+}
+func (f *BinaryField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *BinaryField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *BinaryField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+func (f *BinaryField) DBType(b backend.Backend) string            { return dbTypeForVendor("BinaryField", 0, 0, 0, b) }
+func (f *BinaryField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *BinaryField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *BinaryField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *BinaryField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *BinaryField) Clone() Field                                      { cp := *f; return &cp }
+
+// UUIDField represents Django's UUIDField.
+type UUIDField struct{ BaseField }
+
+func NewUUIDField(name string, opts ...FieldOption) *UUIDField {
+	return &UUIDField{BaseField: newBaseField(name, opts...)}
+}
+func (f *UUIDField) InternalType() string { return "UUIDField" }
+func (f *UUIDField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	switch v := u.(type) {
+	case types.UUID:
+		if v == (types.UUID{}) {
+			return nil, nil
+		}
+		return v, nil
+	case string:
+		if v == "" {
+			return nil, nil
+		}
+		return types.ParseUUID(v)
+	case []byte:
+		if len(v) == 16 {
+			var out types.UUID
+			copy(out[:], v)
+			return out, nil
+		}
+		return types.ParseUUID(string(v))
+	default:
+		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to UUID", val), "invalid", nil)
+	}
+}
+func (f *UUIDField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	prepped, err := f.GetPrepValue(val)
+	if err != nil || prepped == nil {
+		return nil, err
+	}
+	id := prepped.(types.UUID)
+	if b != nil {
+		return b.Operations().AdaptUUIDValue(id)
+	}
+	return types.UUIDCompact(id), nil
+}
+func (f *UUIDField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *UUIDField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *UUIDField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+func (f *UUIDField) DBType(b backend.Backend) string            { return dbTypeForVendor("UUIDField", 0, 0, 0, b) }
+func (f *UUIDField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *UUIDField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *UUIDField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *UUIDField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *UUIDField) Clone() Field                                      { cp := *f; return &cp }
+
+// JSONField represents Django's JSONField.
+type JSONField struct{ BaseField }
+
+func NewJSONField(name string, opts ...FieldOption) *JSONField {
+	return &JSONField{BaseField: newBaseField(name, opts...)}
+}
+func (f *JSONField) InternalType() string { return "JSONField" }
+func (f *JSONField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	return u, nil
+}
+func (f *JSONField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	if _, ok := u.(Expression); ok {
+		return u, nil
+	}
+	if raw, ok := u.(json.RawMessage); ok {
+		return string(raw), nil
+	}
+	b, err := json.Marshal(u)
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+func (f *JSONField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *JSONField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	var data []byte
+	switch v := val.(type) {
+	case string:
+		data = []byte(v)
+	case []byte:
+		data = v
+	default:
+		return v, nil
+	}
+	var out any
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+func (f *JSONField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+func (f *JSONField) DBType(b backend.Backend) string            { return dbTypeForVendor("JSONField", 0, 0, 0, b) }
+func (f *JSONField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *JSONField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *JSONField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *JSONField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *JSONField) Clone() Field                                      { cp := *f; return &cp }
+
+// GenericIPAddressField represents Django's GenericIPAddressField.
+type GenericIPAddressField struct {
+	BaseField
+	Protocol   string // "both", "IPv4", "IPv6"
+	UnpackIPv4 bool
+}
+
+func NewGenericIPAddressField(name string, opts ...FieldOption) *GenericIPAddressField {
+	return &GenericIPAddressField{
+		BaseField: newBaseField(name, opts...),
+		Protocol:  "both",
+	}
+}
+func (f *GenericIPAddressField) InternalType() string { return "GenericIPAddressField" }
+func (f *GenericIPAddressField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	s := strings.TrimSpace(fmt.Sprint(u))
+	if s == "" {
+		if f.Null {
+			return nil, nil
+		}
+		return "", nil
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return nil, dberr.NewValidationError(fmt.Sprintf("invalid IP address %q", s), "invalid", nil)
+	}
+	if f.Protocol == "IPv4" && ip.To4() == nil {
+		return nil, dberr.NewValidationError(fmt.Sprintf("expected IPv4 address, got %q", s), "invalid", nil)
+	}
+	if f.Protocol == "IPv6" && ip.To4() != nil {
+		return nil, dberr.NewValidationError(fmt.Sprintf("expected IPv6 address, got %q", s), "invalid", nil)
+	}
+	if f.UnpackIPv4 && ip.To4() != nil {
+		return ip.To4().String(), nil
+	}
+	return ip.String(), nil
+}
+func (f *GenericIPAddressField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
+	if prepared {
+		return val, nil
+	}
+	return f.GetPrepValue(val)
+}
+func (f *GenericIPAddressField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *GenericIPAddressField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	return fromDBString(val)
+}
+func (f *GenericIPAddressField) PreSave(model Model, add bool) (any, error) { return f.PreSaveValue(model, add) }
+func (f *GenericIPAddressField) DBType(b backend.Backend) string {
+	return dbTypeForVendor("GenericIPAddressField", 0, 0, 0, b)
+}
+func (f *GenericIPAddressField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *GenericIPAddressField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *GenericIPAddressField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *GenericIPAddressField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *GenericIPAddressField) Clone() Field                                      { cp := *f; return &cp }
+
+// GeneratedField represents Django 5.2's GeneratedField.
+type GeneratedField struct {
+	BaseField
+	Expression  Expression
+	OutputField Field
+	DBPersist   bool
+	RawSQL      string
+}
+
+func NewGeneratedField(name string, expr Expression, outputField Field, dbPersist bool, opts ...FieldOption) *GeneratedField {
+	base := []FieldOption{WithEditable(false)}
+	return &GeneratedField{
+		BaseField:   newBaseField(name, append(base, opts...)...),
+		Expression:  expr,
+		OutputField: outputField,
+		DBPersist:   dbPersist,
+	}
+}
+func (f *GeneratedField) InternalType() string {
+	if f.OutputField != nil {
+		return f.OutputField.InternalType()
+	}
+	return "GeneratedField"
+}
+func (f *GeneratedField) IsGenerated() bool { return true }
+func (f *GeneratedField) IsEditable() bool  { return false }
+func (f *GeneratedField) GetPrepValue(val any) (any, error) {
+	if f.OutputField != nil {
+		return f.OutputField.GetPrepValue(val)
+	}
+	return val, nil
+}
+func (f *GeneratedField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if f.OutputField != nil {
+		return f.OutputField.GetDBPrepValue(val, b, prepared)
+	}
+	return val, nil
+}
+func (f *GeneratedField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *GeneratedField) FromDBValue(val any, expr Expression, b backend.Backend) (any, error) {
+	if f.OutputField != nil {
+		return f.OutputField.FromDBValue(val, expr, b)
+	}
+	return val, nil
+}
+func (f *GeneratedField) PreSave(model Model, add bool) (any, error) {
+	return f.PreSaveValue(model, add)
+}
+func (f *GeneratedField) DBType(b backend.Backend) string {
+	if f.OutputField != nil {
+		return f.OutputField.DBType(b)
+	}
+	return ""
+}
+func (f *GeneratedField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	spec := f.buildColumnSpec(f, b)
+	if f.OutputField != nil {
+		spec.Type = f.OutputField.InternalType()
+		if outSpec, err := f.OutputField.ColumnSpec(nil, b); err == nil {
+			spec.MaxLength = outSpec.MaxLength
+			spec.MaxDigits = outSpec.MaxDigits
+			spec.DecimalPlaces = outSpec.DecimalPlaces
+		}
+	}
+	genSQL := f.RawSQL
+	if genSQL == "" && f.Expression != nil && f.Meta != nil {
+		q := NewQuery(f.Meta)
+		q.AliasCols = false
+		resolved, err := f.Expression.ResolveExpression(q, false, nil, false, false)
+		if err != nil {
+			return spec, err
+		}
+		compiler := NewSQLCompiler(q, b)
+		sqlStr, _, err := resolved.AsSQL(compiler, b)
+		if err != nil {
+			return spec, err
+		}
+		genSQL = sqlStr
+	}
+	spec.GeneratedSQL = genSQL
+	spec.GeneratedPersisted = f.DBPersist
+	return spec, nil
+}
+func (f *GeneratedField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *GeneratedField) Clone() Field                                      { cp := *f; return &cp }

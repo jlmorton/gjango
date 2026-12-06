@@ -1,0 +1,766 @@
+package orm
+
+import (
+	"fmt"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// RelatedField is implemented by forward relational fields (ForeignKey, OneToOneField, ManyToManyField).
+type RelatedField interface {
+	Field
+	TargetModelMeta() *ModelMeta
+	RemoteFieldRel() ReverseRelation
+	GetJoiningFields(reverseJoin bool) [][2]Field
+	GetPathInfo(filteredRelation *FilteredRelation) []PathInfo
+	GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo
+	ForeignRelatedFields() []Field
+	RelatedFields() [][2]Field
+}
+
+// ReverseRelation is implemented by reverse relation descriptors attached to target ModelMeta.RelatedObjects.
+type ReverseRelation interface {
+	AccessorName() string
+	QueryName() string
+	Field() RelatedField
+	Model() *ModelMeta        // Target model (the model holding this ReverseRelation)
+	RelatedModel() *ModelMeta // Source model that declares the forward field
+	IsOneToOne() bool
+	IsManyToMany() bool
+	IsMultiple() bool
+	IsHidden() bool
+	GetJoiningFields() [][2]Field
+	GetPathInfo(filteredRelation *FilteredRelation) []PathInfo
+	TargetField() Field
+}
+
+// RelationOption configures ForeignKey, OneToOneField, or ManyToManyField.
+type RelationOption func(any)
+
+func WithOnDelete(od types.OnDelete) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.OnDelete = od
+		case *OneToOneField:
+			f.OnDelete = od
+		}
+	}
+}
+
+func WithToField(name string) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.ToField = name
+		case *OneToOneField:
+			f.ToField = name
+		}
+	}
+}
+
+func WithRelatedName(name string) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.RelatedName = name
+		case *OneToOneField:
+			f.RelatedName = name
+		case *ManyToManyField:
+			f.RelatedName = name
+		}
+	}
+}
+
+func WithRelatedQueryName(name string) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.RelatedQueryName = name
+		case *OneToOneField:
+			f.RelatedQueryName = name
+		case *ManyToManyField:
+			f.RelatedQueryName = name
+		}
+	}
+}
+
+func WithDBConstraint(enabled bool) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.DBConstraint = enabled
+		case *OneToOneField:
+			f.DBConstraint = enabled
+		case *ManyToManyField:
+			f.DBConstraint = enabled
+		}
+	}
+}
+
+func WithParentLink() RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.ParentLink = true
+		case *OneToOneField:
+			f.ParentLink = true
+		}
+	}
+}
+
+func WithThrough(through string) RelationOption {
+	return func(v any) {
+		if f, ok := v.(*ManyToManyField); ok {
+			f.ThroughModel = through
+		}
+	}
+}
+
+func WithThroughMeta(meta *ModelMeta) RelationOption {
+	return func(v any) {
+		if f, ok := v.(*ManyToManyField); ok {
+			f.Through = meta
+		}
+	}
+}
+
+func WithThroughFields(fromField, toField string) RelationOption {
+	return func(v any) {
+		if f, ok := v.(*ManyToManyField); ok {
+			f.ThroughFields = [2]string{fromField, toField}
+		}
+	}
+}
+
+func WithSymmetrical(sym bool) RelationOption {
+	return func(v any) {
+		if f, ok := v.(*ManyToManyField); ok {
+			f.Symmetrical = sym
+		}
+	}
+}
+
+func WithM2MDBTable(table string) RelationOption {
+	return func(v any) {
+		if f, ok := v.(*ManyToManyField); ok {
+			f.DBTable = table
+		}
+	}
+}
+
+func WithTargetMeta(meta *ModelMeta) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.TargetMeta = meta
+		case *OneToOneField:
+			f.TargetMeta = meta
+		case *ManyToManyField:
+			f.TargetMeta = meta
+		}
+	}
+}
+
+func WithRelFieldOption(opt FieldOption) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			opt(&f.BaseField)
+		case *OneToOneField:
+			opt(&f.BaseField)
+		case *ManyToManyField:
+			opt(&f.BaseField)
+		}
+	}
+}
+
+// --- ForeignKey ---
+
+// ForeignKey represents Django's ForeignKey (many-to-one relation).
+type ForeignKey struct {
+	BaseField
+	TargetModel      string
+	TargetMeta       *ModelMeta
+	TargetField      Field
+	ToField          string
+	OnDelete         types.OnDelete
+	RelatedName      string
+	RelatedQueryName string
+	DBConstraint     bool
+	ParentLink       bool
+	LimitChoicesTo   *QNode
+	RemoteRel        ReverseRelation
+}
+
+// NewForeignKey constructs a ForeignKey field.
+func NewForeignKey(name, targetModel string, opts ...RelationOption) *ForeignKey {
+	fk := &ForeignKey{
+		BaseField: BaseField{
+			FieldName:    name,
+			FieldAttname: name + "_id",
+			DBColumn:     name + "_id",
+			Editable:     true,
+			DBIndex:      true,
+		},
+		TargetModel:  targetModel,
+		OnDelete:     types.CASCADE,
+		DBConstraint: true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(fk)
+		}
+	}
+	if fk.FieldAttname == "" {
+		fk.FieldAttname = fk.FieldName + "_id"
+	}
+	if fk.DBColumn == "" {
+		fk.DBColumn = fk.FieldAttname
+	}
+	return fk
+}
+
+func (f *ForeignKey) InternalType() string            { return "ForeignKey" }
+func (f *ForeignKey) IsRelation() bool                { return true }
+func (f *ForeignKey) TargetModelMeta() *ModelMeta     { return f.TargetMeta }
+func (f *ForeignKey) RemoteFieldRel() ReverseRelation { return f.RemoteRel }
+
+func (f *ForeignKey) resolveTargetField() Field {
+	if f.TargetField != nil {
+		return f.TargetField
+	}
+	if f.TargetMeta != nil {
+		if f.ToField != "" {
+			if tf, err := f.TargetMeta.GetField(f.ToField); err == nil {
+				return tf
+			}
+		}
+		return f.TargetMeta.PK
+	}
+	return nil
+}
+
+func (f *ForeignKey) relTargetTypeName() string {
+	tf := f.resolveTargetField()
+	if tf == nil {
+		return "IntegerField"
+	}
+	switch tf.InternalType() {
+	case "AutoField":
+		return "IntegerField"
+	case "BigAutoField":
+		return "BigIntegerField"
+	case "SmallAutoField":
+		return "SmallIntegerField"
+	default:
+		return tf.InternalType()
+	}
+}
+
+func (f *ForeignKey) GetPrepValue(val any) (any, error) {
+	if m, ok := val.(Model); ok {
+		if m == nil {
+			return nil, nil
+		}
+		tf := f.resolveTargetField()
+		if tf != nil {
+			v, err := m.GetFieldValue(tf.Attname())
+			if err != nil {
+				return m.PK(), nil
+			}
+			val = v
+		} else {
+			val = m.PK()
+		}
+	}
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	if tf := f.resolveTargetField(); tf != nil {
+		return tf.GetPrepValue(u)
+	}
+	return prepInt64(u, false)
+}
+
+func (f *ForeignKey) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if m, ok := val.(Model); ok {
+		var err error
+		val, err = f.GetPrepValue(m)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if tf := f.resolveTargetField(); tf != nil {
+		return tf.GetDBPrepValue(val, b, prepared)
+	}
+	return f.GetPrepValue(val)
+}
+
+func (f *ForeignKey) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	if _, ok := val.(Expression); ok {
+		return val, nil
+	}
+	return f.GetDBPrepValue(val, b, false)
+}
+
+func (f *ForeignKey) FromDBValue(val any, expr Expression, b backend.Backend) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	if tf := f.resolveTargetField(); tf != nil {
+		return tf.FromDBValue(val, expr, b)
+	}
+	return prepInt64(val, false)
+}
+
+func (f *ForeignKey) PreSave(model Model, add bool) (any, error) {
+	return f.PreSaveValue(model, add)
+}
+
+func (f *ForeignKey) DBType(b backend.Backend) string {
+	tf := f.resolveTargetField()
+	maxLen, maxDig, decPlaces := 0, 0, 0
+	if tf != nil {
+		if spec, err := tf.ColumnSpec(nil, b); err == nil {
+			maxLen = spec.MaxLength
+			maxDig = spec.MaxDigits
+			decPlaces = spec.DecimalPlaces
+		}
+	}
+	return dbTypeForVendor(f.relTargetTypeName(), maxLen, maxDig, decPlaces, b)
+}
+
+func (f *ForeignKey) ColumnSpec(reg *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	spec := f.buildColumnSpec(f, b)
+	tf := f.resolveTargetField()
+	spec.Type = f.relTargetTypeName()
+	if tf != nil {
+		if tfSpec, err := tf.ColumnSpec(reg, b); err == nil {
+			spec.MaxLength = tfSpec.MaxLength
+			spec.MaxDigits = tfSpec.MaxDigits
+			spec.DecimalPlaces = tfSpec.DecimalPlaces
+		}
+	}
+	targetMeta := f.TargetMeta
+	if targetMeta == nil && reg != nil && f.TargetModel != "" && f.Meta != nil {
+		if resolved, err := ResolveModelLabel(reg, f.Meta.AppLabel, f.TargetModel); err == nil {
+			targetMeta = resolved
+		}
+	}
+	if targetMeta != nil && tf != nil {
+		spec.References = &backend.ForeignKeySpec{
+			ToTable:          targetMeta.DBTable,
+			ToColumn:         tf.Column(),
+			OnDelete:         f.OnDelete,
+			CreateConstraint: f.DBConstraint,
+		}
+	}
+	return spec, nil
+}
+
+func (f *ForeignKey) GetCol(alias string) *Col {
+	return NewCol(alias, f, f)
+}
+func (f *ForeignKey) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *ForeignKey) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *ForeignKey) Clone() Field                                      { cp := *f; return &cp }
+
+func (f *ForeignKey) ForeignRelatedFields() []Field {
+	tf := f.resolveTargetField()
+	if tf == nil {
+		return nil
+	}
+	return []Field{tf}
+}
+
+func (f *ForeignKey) RelatedFields() [][2]Field {
+	tf := f.resolveTargetField()
+	if tf == nil {
+		return nil
+	}
+	return [][2]Field{{f, tf}}
+}
+
+func (f *ForeignKey) GetJoiningFields(reverseJoin bool) [][2]Field {
+	tf := f.resolveTargetField()
+	if tf == nil {
+		return nil
+	}
+	if reverseJoin {
+		return [][2]Field{{tf, f}}
+	}
+	return [][2]Field{{f, tf}}
+}
+
+func (f *ForeignKey) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	tf := f.resolveTargetField()
+	var targets []Field
+	if tf != nil {
+		targets = []Field{tf}
+	}
+	return []PathInfo{{
+		FromOpts:         f.Meta,
+		ToOpts:           f.TargetMeta,
+		TargetFields:     targets,
+		JoinField:        f,
+		M2M:              false,
+		Direct:           true,
+		FilteredRelation: filteredRelation,
+	}}
+}
+
+func (f *ForeignKey) GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	if f.Meta == nil {
+		return nil
+	}
+	return []PathInfo{{
+		FromOpts:         f.TargetMeta,
+		ToOpts:           f.Meta,
+		TargetFields:     []Field{f.Meta.PK},
+		JoinField:        f,
+		M2M:              false,
+		Direct:           false,
+		FilteredRelation: filteredRelation,
+	}}
+}
+
+// --- OneToOneField ---
+
+// OneToOneField represents Django's OneToOneField.
+type OneToOneField struct {
+	ForeignKey
+}
+
+// NewOneToOneField constructs a OneToOneField (Unique: true by default).
+func NewOneToOneField(name, targetModel string, opts ...RelationOption) *OneToOneField {
+	fk := NewForeignKey(name, targetModel)
+	fk.Unique = true
+	fk.DBIndex = false
+	o2o := &OneToOneField{ForeignKey: *fk}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(o2o)
+		}
+	}
+	if o2o.FieldAttname == "" {
+		o2o.FieldAttname = o2o.FieldName + "_id"
+	}
+	if o2o.DBColumn == "" {
+		o2o.DBColumn = o2o.FieldAttname
+	}
+	return o2o
+}
+
+func (f *OneToOneField) InternalType() string { return "OneToOneField" }
+func (f *OneToOneField) Clone() Field         { cp := *f; return &cp }
+
+// --- ManyToManyField ---
+
+// ManyToManyField represents Django's ManyToManyField.
+type ManyToManyField struct {
+	BaseField
+	TargetModel      string
+	TargetMeta       *ModelMeta
+	ThroughModel     string
+	Through          *ModelMeta
+	ThroughFields    [2]string
+	Symmetrical      bool
+	RelatedName      string
+	RelatedQueryName string
+	DBTable          string
+	DBConstraint     bool
+	RemoteRel        *ManyToManyRel
+}
+
+// NewManyToManyField constructs a ManyToManyField.
+func NewManyToManyField(name, targetModel string, opts ...RelationOption) *ManyToManyField {
+	m2m := &ManyToManyField{
+		BaseField: BaseField{
+			FieldName:    name,
+			FieldAttname: name,
+			DBColumn:     "",
+			Editable:     true,
+		},
+		TargetModel:  targetModel,
+		DBConstraint: true,
+		Symmetrical:  true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m2m)
+		}
+	}
+	return m2m
+}
+
+func (f *ManyToManyField) InternalType() string            { return "ManyToManyField" }
+func (f *ManyToManyField) IsConcrete() bool                { return false }
+func (f *ManyToManyField) IsRelation() bool                { return true }
+func (f *ManyToManyField) IsManyToMany() bool              { return true }
+func (f *ManyToManyField) TargetModelMeta() *ModelMeta     { return f.TargetMeta }
+func (f *ManyToManyField) RemoteFieldRel() ReverseRelation { return f.RemoteRel }
+
+func (f *ManyToManyField) GetPrepValue(val any) (any, error) {
+	if f.TargetMeta != nil && f.TargetMeta.PK != nil {
+		if m, ok := val.(Model); ok {
+			return m.PK(), nil
+		}
+		return f.TargetMeta.PK.GetPrepValue(val)
+	}
+	return val, nil
+}
+func (f *ManyToManyField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if f.TargetMeta != nil && f.TargetMeta.PK != nil {
+		return f.TargetMeta.PK.GetDBPrepValue(val, b, prepared)
+	}
+	return val, nil
+}
+func (f *ManyToManyField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *ManyToManyField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	return val, nil
+}
+func (f *ManyToManyField) PreSave(model Model, add bool) (any, error) { return nil, nil }
+func (f *ManyToManyField) DBType(b backend.Backend) string            { return "" }
+func (f *ManyToManyField) ColumnSpec(_ *Registry, _ backend.Backend) (backend.ColumnSpec, error) {
+	return backend.ColumnSpec{}, dberr.NewFieldError("ManyToManyField has no direct column", nil)
+}
+func (f *ManyToManyField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *ManyToManyField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *ManyToManyField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *ManyToManyField) Clone() Field                                      { cp := *f; return &cp }
+
+func (f *ManyToManyField) ForeignRelatedFields() []Field {
+	if f.TargetMeta != nil && f.TargetMeta.PK != nil {
+		return []Field{f.TargetMeta.PK}
+	}
+	return nil
+}
+
+func (f *ManyToManyField) RelatedFields() [][2]Field { return nil }
+
+func (f *ManyToManyField) throughLinkFields() (fromFK, toFK *ForeignKey) {
+	if f.Through == nil {
+		return nil, nil
+	}
+	if f.ThroughFields[0] != "" && f.ThroughFields[1] != "" {
+		if ff, err := f.Through.GetField(f.ThroughFields[0]); err == nil {
+			fromFK, _ = asFK(ff)
+		}
+		if tf, err := f.Through.GetField(f.ThroughFields[1]); err == nil {
+			toFK, _ = asFK(tf)
+		}
+		if fromFK != nil && toFK != nil {
+			return fromFK, toFK
+		}
+	}
+	for _, lf := range f.Through.LocalFields {
+		fk, ok := asFK(lf)
+		if !ok {
+			continue
+		}
+		if fromFK == nil && fk.TargetMeta == f.Meta {
+			fromFK = fk
+			continue
+		}
+		if toFK == nil && fk.TargetMeta == f.TargetMeta {
+			toFK = fk
+		}
+	}
+	return fromFK, toFK
+}
+
+func asFK(f Field) (*ForeignKey, bool) {
+	switch v := f.(type) {
+	case *ForeignKey:
+		return v, true
+	case *OneToOneField:
+		return &v.ForeignKey, true
+	default:
+		return nil, false
+	}
+}
+
+func (f *ManyToManyField) GetJoiningFields(reverseJoin bool) [][2]Field {
+	return nil
+}
+
+func (f *ManyToManyField) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	fromFK, toFK := f.throughLinkFields()
+	if fromFK == nil || toFK == nil || f.Through == nil {
+		return nil
+	}
+	// Step 1: source -> through (reverse FK on through pointing to source)
+	// Step 2: through -> target (forward FK on through pointing to target)
+	var targetPK Field
+	if f.TargetMeta != nil {
+		targetPK = f.TargetMeta.PK
+	}
+	return []PathInfo{
+		{
+			FromOpts:         f.Meta,
+			ToOpts:           f.Through,
+			TargetFields:     []Field{fromFK},
+			JoinField:        fromFK,
+			M2M:              true,
+			Direct:           false,
+			FilteredRelation: filteredRelation,
+		},
+		{
+			FromOpts:         f.Through,
+			ToOpts:           f.TargetMeta,
+			TargetFields:     []Field{targetPK},
+			JoinField:        toFK,
+			M2M:              true,
+			Direct:           true,
+			FilteredRelation: filteredRelation,
+		},
+	}
+}
+
+func (f *ManyToManyField) GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	fromFK, toFK := f.throughLinkFields()
+	if fromFK == nil || toFK == nil || f.Through == nil {
+		return nil
+	}
+	var sourcePK Field
+	if f.Meta != nil {
+		sourcePK = f.Meta.PK
+	}
+	return []PathInfo{
+		{
+			FromOpts:         f.TargetMeta,
+			ToOpts:           f.Through,
+			TargetFields:     []Field{toFK},
+			JoinField:        toFK,
+			M2M:              true,
+			Direct:           false,
+			FilteredRelation: filteredRelation,
+		},
+		{
+			FromOpts:         f.Through,
+			ToOpts:           f.Meta,
+			TargetFields:     []Field{sourcePK},
+			JoinField:        fromFK,
+			M2M:              true,
+			Direct:           true,
+			FilteredRelation: filteredRelation,
+		},
+	}
+}
+
+// --- Reverse Relation Descriptors ---
+
+// ManyToOneRel represents the reverse side of a ForeignKey on the target model.
+type ManyToOneRel struct {
+	FieldRel         RelatedField
+	ModelMeta        *ModelMeta // Target model (owning this ReverseRelation)
+	RelatedModelMeta *ModelMeta // Source model (declaring the forward FK)
+	FieldName        string
+	RelName          string
+	RelQueryName     string
+	Hidden           bool
+}
+
+func (r *ManyToOneRel) AccessorName() string {
+	if r.Hidden {
+		return ""
+	}
+	return r.RelName
+}
+func (r *ManyToOneRel) QueryName() string        { return r.RelQueryName }
+func (r *ManyToOneRel) Field() RelatedField      { return r.FieldRel }
+func (r *ManyToOneRel) Model() *ModelMeta        { return r.ModelMeta }
+func (r *ManyToOneRel) RelatedModel() *ModelMeta { return r.RelatedModelMeta }
+func (r *ManyToOneRel) IsOneToOne() bool         { return false }
+func (r *ManyToOneRel) IsManyToMany() bool       { return false }
+func (r *ManyToOneRel) IsMultiple() bool         { return true }
+func (r *ManyToOneRel) IsHidden() bool           { return r.Hidden }
+func (r *ManyToOneRel) TargetField() Field {
+	if r.FieldRel != nil {
+		if ff := r.FieldRel.ForeignRelatedFields(); len(ff) > 0 {
+			return ff[0]
+		}
+	}
+	if r.ModelMeta != nil {
+		return r.ModelMeta.PK
+	}
+	return nil
+}
+func (r *ManyToOneRel) GetJoiningFields() [][2]Field {
+	if r.FieldRel == nil {
+		return nil
+	}
+	return r.FieldRel.GetJoiningFields(true)
+}
+func (r *ManyToOneRel) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	if r.FieldRel == nil {
+		return nil
+	}
+	return r.FieldRel.GetReversePathInfo(filteredRelation)
+}
+
+// OneToOneRel represents the reverse side of a OneToOneField on the target model.
+type OneToOneRel struct {
+	ManyToOneRel
+}
+
+func (r *OneToOneRel) IsOneToOne() bool { return true }
+func (r *OneToOneRel) IsMultiple() bool { return false }
+
+// ManyToManyRel represents the reverse side of a ManyToManyField on the target model.
+type ManyToManyRel struct {
+	FieldRel         *ManyToManyField
+	ModelMeta        *ModelMeta
+	RelatedModelMeta *ModelMeta
+	Through          *ModelMeta
+	ThroughFields    [2]string
+	Symmetrical      bool
+	RelName          string
+	RelQueryName     string
+	Hidden           bool
+}
+
+func (r *ManyToManyRel) AccessorName() string {
+	if r.Hidden {
+		return ""
+	}
+	return r.RelName
+}
+func (r *ManyToManyRel) QueryName() string        { return r.RelQueryName }
+func (r *ManyToManyRel) Field() RelatedField      { return r.FieldRel }
+func (r *ManyToManyRel) Model() *ModelMeta        { return r.ModelMeta }
+func (r *ManyToManyRel) RelatedModel() *ModelMeta { return r.RelatedModelMeta }
+func (r *ManyToManyRel) IsOneToOne() bool         { return false }
+func (r *ManyToManyRel) IsManyToMany() bool       { return true }
+func (r *ManyToManyRel) IsMultiple() bool         { return true }
+func (r *ManyToManyRel) IsHidden() bool           { return r.Hidden }
+func (r *ManyToManyRel) TargetField() Field {
+	if r.ModelMeta != nil {
+		return r.ModelMeta.PK
+	}
+	return nil
+}
+func (r *ManyToManyRel) GetJoiningFields() [][2]Field {
+	return nil
+}
+func (r *ManyToManyRel) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	if r.FieldRel == nil {
+		return nil
+	}
+	return r.FieldRel.GetReversePathInfo(filteredRelation)
+}
+
+// Helper for diagnostics
+func fmtFieldErr(model *ModelMeta, field string) error {
+	modelName := ""
+	if model != nil {
+		modelName = model.ObjectName
+	}
+	return dberr.NewFieldDoesNotExistError(modelName, field, fmt.Sprintf("%s has no field %q", modelName, field), nil)
+}

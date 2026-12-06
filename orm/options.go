@@ -1,0 +1,541 @@
+// Package orm implements the Go Django ORM runtime: model metadata, registries,
+// fields, Q/expression/lookup trees, SQL query builders, compilers, and schema
+// creation bridges modeled on Django 5.2.
+package orm
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/conn"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+)
+
+// Config holds ORM-wide runtime configuration such as timezone behavior.
+type Config struct {
+	UseTZ    bool
+	TimeZone *time.Location
+}
+
+// DefaultConfig returns the default ORM configuration (UseTZ: false, UTC).
+func DefaultConfig() *Config {
+	return &Config{
+		UseTZ:    false,
+		TimeZone: time.UTC,
+	}
+}
+
+// Location returns the configured time.Location, defaulting to time.UTC.
+func (c *Config) Location() *time.Location {
+	if c == nil || c.TimeZone == nil {
+		return time.UTC
+	}
+	return c.TimeZone
+}
+
+// TZName returns the IANA timezone name if UseTZ is enabled, or "" otherwise.
+func (c *Config) TZName() string {
+	if c == nil || !c.UseTZ {
+		return ""
+	}
+	return c.Location().String()
+}
+
+// Choice represents a field choice option.
+type Choice struct {
+	Value any
+	Label string
+	Group string
+}
+
+// IndexDef represents a Django Meta.indexes entry.
+type IndexDef struct {
+	Name         string
+	Fields       []string
+	Expressions  []Expression
+	Condition    *QNode
+	Include      []string
+	OpClasses    []string
+	DBTablespace string
+	Unique       bool
+	Type         string
+}
+
+// ConstraintDef represents a Django Meta.constraints entry.
+type ConstraintDef struct {
+	Kind                  backend.ConstraintType
+	Name                  string
+	Fields                []string
+	Expressions           []Expression
+	Check                 *QNode
+	CheckSQL              string
+	Condition             *QNode
+	Include               []string
+	OpClasses             []string
+	NullsDistinct         *bool
+	Deferrable            backend.DeferrableMode
+	ViolationErrorCode    string
+	ViolationErrorMessage string
+}
+
+// ModelMeta holds model-level metadata matching Django 5.2's Options (_meta).
+type ModelMeta struct {
+	AppLabel           string
+	ModelName          string
+	ObjectName         string
+	DBTable            string
+	Abstract           bool
+	Proxy              bool
+	Managed            bool
+	ManagedSet         bool // Optional explicit override; if false and Managed is false, defaults Managed=true when normalizing unless explicitly set
+	AutoCreated        bool
+	PK                 Field
+	CompositePKFields  []Field
+	Fields             []Field
+	ConcreteFields     []Field
+	LocalFields        []Field
+	LocalConcreteFields []Field
+	ManyToMany         []*ManyToManyField
+	RelatedObjects     []ReverseRelation
+	ReverseManyToMany  []*ManyToManyRel
+	Ordering           []string
+	GetLatestBy        []string
+	OrderWithRespectTo string
+	UniqueTogether     [][]string
+	Parents            map[*ModelMeta]*OneToOneField
+	ParentOrder        []*ModelMeta
+	DefaultRelatedName string
+	SelectOnSave       bool
+	Constraints        []ConstraintDef
+	Indexes            []IndexDef
+	DBTableComment     string
+	DBTablespace       string
+
+	New        func() Model
+	BeforeSave func(ctx context.Context, model Model, adding bool) error
+	AfterSave  func(ctx context.Context, model Model, created bool) error
+	CustomSave func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
+
+	ConcreteModel *ModelMeta
+	ProxyForModel *ModelMeta
+	AutoField     Field
+
+	registry        *Registry
+	forwardFieldMap map[string]Field
+	allFieldMap     map[string]any
+	finalized       bool
+}
+
+// Label returns "<app_label>.<ObjectName>".
+func (m *ModelMeta) Label() string {
+	return m.AppLabel + "." + m.ObjectName
+}
+
+// LabelLower returns "<app_label>.<model_name>".
+func (m *ModelMeta) LabelLower() string {
+	return m.AppLabel + "." + m.ModelName
+}
+
+// IsCompositePK reports whether the model has a composite primary key.
+func (m *ModelMeta) IsCompositePK() bool {
+	return len(m.CompositePKFields) > 1
+}
+
+// PKFields returns the primary key fields (either CompositePKFields or [PK]).
+func (m *ModelMeta) PKFields() []Field {
+	if len(m.CompositePKFields) > 0 {
+		return m.CompositePKFields
+	}
+	if m.PK != nil {
+		return []Field{m.PK}
+	}
+	return nil
+}
+
+// GetConcreteModel returns the concrete ModelMeta (unwrapping proxy chains).
+func (m *ModelMeta) GetConcreteModel() *ModelMeta {
+	if m.ConcreteModel != nil {
+		return m.ConcreteModel
+	}
+	return m
+}
+
+// GetField looks up a forward field by Name or Attname.
+func (m *ModelMeta) GetField(name string) (Field, error) {
+	if m.forwardFieldMap != nil {
+		if f, ok := m.forwardFieldMap[name]; ok {
+			return f, nil
+		}
+	}
+	for _, f := range m.Fields {
+		if f.Name() == name || f.Attname() == name {
+			return f, nil
+		}
+	}
+	for _, f := range m.ManyToMany {
+		if f.Name() == name || f.Attname() == name {
+			return f, nil
+		}
+	}
+	return nil, dberr.NewFieldDoesNotExistError(m.ObjectName, name, "", nil)
+}
+
+// GetAnyField looks up either a forward Field or a ReverseRelation by name/attname/query name.
+func (m *ModelMeta) GetAnyField(name string) (any, error) {
+	if f, err := m.GetField(name); err == nil {
+		return f, nil
+	}
+	if m.allFieldMap != nil {
+		if item, ok := m.allFieldMap[name]; ok {
+			return item, nil
+		}
+	}
+	for _, rel := range m.RelatedObjects {
+		if rel.QueryName() == name || rel.AccessorName() == name {
+			return rel, nil
+		}
+	}
+	return nil, dberr.NewFieldDoesNotExistError(m.ObjectName, name, "", nil)
+}
+
+// DBReturningFields returns fields whose values should be returned on INSERT.
+func (m *ModelMeta) DBReturningFields() []Field {
+	var out []Field
+	seen := make(map[string]struct{})
+	for _, f := range m.LocalConcreteFields {
+		if f.HasDBDefault() {
+			out = append(out, f)
+			seen[f.Attname()] = struct{}{}
+		}
+	}
+	if m.AutoField != nil {
+		if _, ok := seen[m.AutoField.Attname()]; !ok {
+			out = append(out, m.AutoField)
+		}
+	}
+	return out
+}
+
+// GetParentList returns all ancestor models ordered from closest to furthest.
+func (m *ModelMeta) GetParentList() []*ModelMeta {
+	var out []*ModelMeta
+	seen := make(map[*ModelMeta]struct{})
+	var walk func(cur *ModelMeta)
+	walk = func(cur *ModelMeta) {
+		parents := cur.orderedParents()
+		for _, p := range parents {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+				walk(p)
+			}
+		}
+	}
+	walk(m)
+	return out
+}
+
+func (m *ModelMeta) orderedParents() []*ModelMeta {
+	if len(m.ParentOrder) > 0 {
+		return m.ParentOrder
+	}
+	if len(m.Parents) == 0 {
+		return nil
+	}
+	out := make([]*ModelMeta, 0, len(m.Parents))
+	for p := range m.Parents {
+		out = append(out, p)
+	}
+	return out
+}
+
+// GetAncestorLink returns the OneToOneField linking this model (directly or indirectly) to ancestor.
+func (m *ModelMeta) GetAncestorLink(ancestor *ModelMeta) *OneToOneField {
+	if link, ok := m.Parents[ancestor]; ok && link != nil {
+		return link
+	}
+	for _, p := range m.orderedParents() {
+		if p == nil {
+			continue
+		}
+		if link := p.GetAncestorLink(ancestor); link != nil {
+			if direct := m.Parents[p]; direct != nil {
+				return direct
+			}
+			return link
+		}
+	}
+	return nil
+}
+
+// GetPathToParent returns the PathInfo steps from m up to parent.
+func (m *ModelMeta) GetPathToParent(parent *ModelMeta) []PathInfo {
+	if m == parent {
+		return nil
+	}
+	var chain []*ModelMeta
+	var findChain func(cur *ModelMeta) bool
+	findChain = func(cur *ModelMeta) bool {
+		if cur == parent {
+			return true
+		}
+		for _, p := range cur.orderedParents() {
+			if findChain(p) {
+				chain = append([]*ModelMeta{p}, chain...)
+				return true
+			}
+		}
+		return false
+	}
+	if !findChain(m) {
+		return nil
+	}
+	cur := m
+	var path []PathInfo
+	for _, p := range chain {
+		link := cur.Parents[p]
+		if link == nil {
+			continue
+		}
+		targetField := p.PK
+		if link.ToField != "" {
+			if tf, err := p.GetField(link.ToField); err == nil {
+				targetField = tf
+			}
+		}
+		path = append(path, PathInfo{
+			FromOpts:     cur,
+			ToOpts:       p,
+			TargetFields: []Field{targetField},
+			JoinField:    link,
+			Direct:       true,
+		})
+		cur = p
+	}
+	return path
+}
+
+// Normalize populates derived metadata slices, maps, defaults, and backpointers.
+func (m *ModelMeta) Normalize() {
+	if m.ObjectName == "" && m.ModelName != "" {
+		m.ObjectName = strings.ToUpper(m.ModelName[:1]) + m.ModelName[1:]
+	}
+	if m.ModelName == "" && m.ObjectName != "" {
+		m.ModelName = strings.ToLower(m.ObjectName)
+	}
+	if m.DBTable == "" && m.AppLabel != "" && m.ModelName != "" {
+		m.DBTable = m.AppLabel + "_" + m.ModelName
+	}
+	if !m.ManagedSet && !m.Managed {
+		m.Managed = true
+	}
+	if m.ConcreteModel == nil && !m.Proxy {
+		m.ConcreteModel = m
+	}
+
+	if len(m.LocalFields) == 0 && len(m.Fields) > 0 {
+		for _, f := range m.Fields {
+			if !f.IsManyToMany() {
+				m.LocalFields = append(m.LocalFields, f)
+			}
+		}
+	}
+
+	// Ensure fields have backpointer to m if not already owned by an ancestor.
+	for _, f := range m.LocalFields {
+		if f.ModelMeta() == nil {
+			f.SetModelMeta(m)
+		}
+	}
+	for _, f := range m.ManyToMany {
+		if f.ModelMeta() == nil {
+			f.SetModelMeta(m)
+		}
+	}
+
+	m.rebuildFieldCollections()
+}
+
+func (m *ModelMeta) rebuildFieldCollections() {
+	seenForward := make(map[string]struct{})
+	var allFields []Field
+	var concrete []Field
+	var localConcrete []Field
+	var m2mList []*ManyToManyField
+
+	addField := func(f Field, isLocal bool) {
+		if f == nil {
+			return
+		}
+		if _, exists := seenForward[f.Name()]; exists {
+			return
+		}
+		seenForward[f.Name()] = struct{}{}
+		allFields = append(allFields, f)
+		if f.IsManyToMany() {
+			if mf, ok := f.(*ManyToManyField); ok {
+				m2mList = append(m2mList, mf)
+			}
+		} else if f.IsConcrete() {
+			concrete = append(concrete, f)
+			if isLocal {
+				localConcrete = append(localConcrete, f)
+			}
+		}
+	}
+
+	// Inherit parent concrete/m2m fields in ancestor order when not shadowed locally.
+	for _, p := range m.GetParentList() {
+		for _, pf := range p.LocalFields {
+			addField(pf, false)
+		}
+		for _, pm := range p.ManyToMany {
+			addField(pm, false)
+		}
+	}
+
+	for _, f := range m.LocalFields {
+		addField(f, true)
+	}
+	for _, f := range m.Fields {
+		addField(f, f.ModelMeta() == nil || f.ModelMeta() == m)
+	}
+	for _, mf := range m.ManyToMany {
+		addField(mf, mf.ModelMeta() == nil || mf.ModelMeta() == m)
+	}
+
+	m.Fields = allFields
+	m.ConcreteFields = concrete
+	m.LocalConcreteFields = localConcrete
+	m.ManyToMany = m2mList
+
+	// Determine PK and AutoField if not explicitly set.
+	if m.PK == nil {
+		for _, f := range m.LocalConcreteFields {
+			if f.IsPrimaryKey() {
+				m.PK = f
+				break
+			}
+		}
+	}
+	if m.PK == nil && len(m.CompositePKFields) > 0 {
+		m.PK = m.CompositePKFields[0]
+	}
+	if m.PK == nil {
+		for _, f := range m.ConcreteFields {
+			if f.IsPrimaryKey() {
+				m.PK = f
+				break
+			}
+		}
+	}
+	if m.AutoField == nil {
+		for _, f := range m.LocalConcreteFields {
+			if f.IsAutoField() {
+				m.AutoField = f
+				break
+			}
+		}
+	}
+
+	m.forwardFieldMap = make(map[string]Field, len(m.Fields)*2)
+	m.allFieldMap = make(map[string]any, len(m.Fields)*2+len(m.RelatedObjects)*2)
+	for _, f := range m.Fields {
+		m.forwardFieldMap[f.Name()] = f
+		m.allFieldMap[f.Name()] = f
+		if att := f.Attname(); att != "" {
+			m.forwardFieldMap[att] = f
+			m.allFieldMap[att] = f
+		}
+	}
+	for _, rel := range m.RelatedObjects {
+		if qn := rel.QueryName(); qn != "" {
+			m.allFieldMap[qn] = rel
+		}
+		if an := rel.AccessorName(); an != "" {
+			if _, exists := m.allFieldMap[an]; !exists {
+				m.allFieldMap[an] = rel
+			}
+		}
+	}
+}
+
+// NonPKConcreteFieldNames returns the allowed Name and Attname values for update_fields.
+func (m *ModelMeta) NonPKConcreteFieldNames() map[string]struct{} {
+	pkSet := make(map[string]struct{})
+	for _, pkf := range m.PKFields() {
+		pkSet[pkf.Name()] = struct{}{}
+		pkSet[pkf.Attname()] = struct{}{}
+	}
+	allowed := make(map[string]struct{})
+	for _, f := range m.ConcreteFields {
+		if _, isPK := pkSet[f.Name()]; isPK {
+			continue
+		}
+		allowed[f.Name()] = struct{}{}
+		if f.Attname() != "" {
+			allowed[f.Attname()] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+// --- Registered Callable Defaults ---
+
+var (
+	defaultCallbacksMu sync.RWMutex
+	defaultCallbacks   = make(map[string]func() any)
+)
+
+func defaultCallbackKey(modelLabel, fieldName string) string {
+	return strings.ToLower(strings.TrimSpace(modelLabel)) + "::" + strings.TrimSpace(fieldName)
+}
+
+// RegisterDefault registers a callable default value factory for a model field.
+func RegisterDefault(modelLabel, fieldName string, fn func() any) {
+	defaultCallbacksMu.Lock()
+	defer defaultCallbacksMu.Unlock()
+	if fn == nil {
+		delete(defaultCallbacks, defaultCallbackKey(modelLabel, fieldName))
+		return
+	}
+	defaultCallbacks[defaultCallbackKey(modelLabel, fieldName)] = fn
+}
+
+// GetRegisteredDefault retrieves a callable default registered via RegisterDefault.
+func GetRegisteredDefault(modelLabel, fieldName string) (func() any, bool) {
+	defaultCallbacksMu.RLock()
+	defer defaultCallbacksMu.RUnlock()
+	fn, ok := defaultCallbacks[defaultCallbackKey(modelLabel, fieldName)]
+	return fn, ok
+}
+
+// ResolveModelLabel resolves a target model name ("self", "app.Model", or "Model")
+// relative to sourceApp inside reg.
+func ResolveModelLabel(reg *Registry, sourceApp, target string) (*ModelMeta, error) {
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	if target == "" {
+		return nil, dberr.NewFieldError("empty target model", nil)
+	}
+	if strings.Contains(target, ".") {
+		if m, ok := reg.GetModelByLabel(target); ok {
+			return m, nil
+		}
+		return nil, dberr.NewFieldError(fmt.Sprintf("unknown target model %q", target), nil)
+	}
+	if sourceApp != "" {
+		if m, ok := reg.GetModel(sourceApp, target); ok {
+			return m, nil
+		}
+	}
+	if m, ok := reg.GetModelByLabel(target); ok {
+		return m, nil
+	}
+	return nil, dberr.NewFieldError(fmt.Sprintf("unknown target model %q (app %q)", target, sourceApp), nil)
+}
