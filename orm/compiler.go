@@ -1334,8 +1334,13 @@ func (c *SQLCompiler) getDistinct() ([]string, []any, error) {
 	var result []string
 	var params []any
 	for _, name := range q.DistinctFields {
-		if _, inAnnSelect := c.Annotations[name]; inAnnSelect || (q.ValuesMode && containsString(q.ValuesSelect, name)) {
-			result = append(result, c.Backend.Operations().QuoteName(name))
+		if ann, ok := q.Annotations[name]; ok {
+			sqlStr, p, err := c.Compile(ann)
+			if err != nil {
+				return nil, nil, err
+			}
+			result = append(result, sqlStr)
+			params = append(params, p...)
 			continue
 		}
 		if opts == nil {
@@ -1436,6 +1441,14 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	var distinctSQLs []string
 	var distinctParams []any
 	if q.Distinct && len(q.DistinctFields) > 0 && c.Backend != nil && c.Backend.Features().CanDistinctOnFields() {
+		if len(groupBy) > 0 {
+			return "", nil, dberr.NewNotSupportedError("annotate() + distinct(fields) is not implemented.", nil)
+		}
+		for _, ann := range q.Annotations {
+			if ann != nil && ann.ContainsAggregate() {
+				return "", nil, dberr.NewNotSupportedError("annotate() + distinct(fields) is not implemented.", nil)
+			}
+		}
 		var err error
 		distinctSQLs, distinctParams, err = c.getDistinct()
 		if err != nil {
