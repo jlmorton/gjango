@@ -460,6 +460,16 @@ func NewM2MManager(db *conn.DB, instance Model, name string) (*ManyRelatedManage
 			return NewReverseManyRelatedManager(db, instance, r)
 		}
 	}
+	for _, p := range meta.GetParentList() {
+		if p == nil {
+			continue
+		}
+		for _, r := range p.ReverseManyToMany {
+			if r.AccessorName() == name || r.QueryName() == name {
+				return NewReverseManyRelatedManager(db, instance, r)
+			}
+		}
+	}
 	return nil, dberr.NewFieldDoesNotExistError(meta.ObjectName, name, "", nil)
 }
 

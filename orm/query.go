@@ -816,7 +816,10 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 				return path, finalField, targets, rest, nil
 			}
 		case ReverseRelation:
-			stepPath = v.GetPathInfo(nil)
+			if v.Model() != nil && v.Model().GetConcreteModel() != nil && v.Model().GetConcreteModel() != curOpts.GetConcreteModel() {
+				stepPath = append(stepPath, curOpts.GetConcreteModel().GetPathToParent(v.Model().GetConcreteModel())...)
+			}
+			stepPath = append(stepPath, v.GetPathInfo(nil)...)
 			finalField = v.Field()
 			if len(stepPath) > 0 {
 				targets = stepPath[len(stepPath)-1].TargetFields

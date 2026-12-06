@@ -824,6 +824,7 @@ func saveParents(
 	}
 	for _, parent := range parents {
 		link := meta.Parents[parent]
+		_, alreadySavedParent := updatedParents[parent]
 		if link != nil && parent.PK != nil {
 			parentPK, _ := model.GetFieldValue(parent.PK.Attname())
 			linkVal, _ := model.GetFieldValue(link.Attname())
@@ -831,9 +832,9 @@ func saveParents(
 				if err := model.SetFieldValue(parent.PK.Attname(), linkVal); err != nil {
 					return false, err
 				}
-			} else if isValueSetForPK(parent.PK, parentPK) && !isValueSetForPK(link, linkVal) && model.State().Adding {
+			} else if isValueSetForPK(parent.PK, parentPK) && !isValueSetForPK(link, linkVal) && model.State().Adding && !alreadySavedParent && isAutoFieldOrParentLink(parent.PK) {
 				// When creating a new MTI instance by clearing pk / parent link (pk=None),
-				// clear the inherited parent PK so saveTable inserts a fresh parent row.
+				// clear stale auto/parent-link PK on the parent so saveTable inserts a fresh parent row.
 				if err := model.SetFieldValue(parent.PK.Attname(), nil); err != nil {
 					return false, err
 				}
@@ -1465,4 +1466,50 @@ func GetNextOrPreviousByField[T Model](ctx context.Context, db *conn.DB, instanc
 		return zero, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s matching query does not exist.", meta.ObjectName), nil)
 	}
 	return items[0], nil
+}
+
+// GetCachedAncestorField walks cached MTI parent links on m to find a cached
+// related object for fieldName whose FK value (if attname is provided) matches m's.
+func GetCachedAncestorField(m Model, fieldName, attname string) (any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	meta := m.ModelMeta()
+	if meta == nil || len(meta.Parents) == 0 {
+		return nil, false
+	}
+	var childFKVal any
+	hasChildFK := false
+	if attname != "" {
+		if v, err := m.GetFieldValue(attname); err == nil {
+			childFKVal = v
+			hasChildFK = true
+		}
+	}
+	state := m.State()
+	for _, link := range meta.Parents {
+		if link == nil {
+			continue
+		}
+		cachedParent, ok := state.GetCachedField(link.Name())
+		if !ok || cachedParent == nil {
+			continue
+		}
+		pm, ok := cachedParent.(Model)
+		if !ok {
+			continue
+		}
+		if hasChildFK {
+			if parentFKVal, err := pm.GetFieldValue(attname); err == nil && !reflect.DeepEqual(childFKVal, parentFKVal) {
+				continue
+			}
+		}
+		if val, found := pm.State().GetCachedField(fieldName); found {
+			return val, true
+		}
+		if val, found := GetCachedAncestorField(pm, fieldName, attname); found {
+			return val, true
+		}
+	}
+	return nil, false
 }

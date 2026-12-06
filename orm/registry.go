@@ -178,9 +178,55 @@ func (r *Registry) Finalize() error {
 		}
 	}
 
-	// 2. Rebuild field collections after inheritance/proxy resolution.
+	// 2. Rebuild field collections after inheritance/proxy resolution (abstract bases first).
 	for _, m := range r.models {
-		m.Normalize()
+		if m.Abstract {
+			m.Normalize()
+		}
+	}
+	for _, m := range r.models {
+		if !m.Abstract {
+			m.Normalize()
+		}
+	}
+
+	// Validate concrete inheritance field/parent_link clashes.
+	for _, m := range r.models {
+		if m.Abstract || m.Proxy {
+			continue
+		}
+		for p, link := range m.Parents {
+			if p == nil || p.Abstract {
+				continue
+			}
+			if link == nil {
+				autoName := p.ModelName + "_ptr"
+				for _, lf := range m.LocalFields {
+					if lf.Name() == autoName {
+						return dberr.NewFieldError(fmt.Sprintf(
+							"Auto-generated field '%s' in class '%s' for parent_link to base class '%s' clashes with declared field of the same name.",
+							autoName, m.ObjectName, p.ObjectName,
+						), nil)
+					}
+				}
+			}
+			for _, lf := range m.LocalFields {
+				if lf == link {
+					continue
+				}
+				if o2o, ok := lf.(*OneToOneField); ok && o2o.ParentLink {
+					continue
+				}
+				for _, pf := range p.LocalConcreteFields {
+					if pf.Name() == lf.Name() {
+						return dberr.NewFieldError(fmt.Sprintf(
+							"Local field '%s' in class '%s' clashes with field of the same name from base class '%s'.",
+							lf.Name(), m.ObjectName, p.ObjectName,
+						), nil)
+					}
+				}
+			}
+		}
 	}
 
 	// Snapshot initial models before adding auto-created through models.
@@ -378,22 +424,22 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 	hidden := false
 	if strings.HasSuffix(relName, "+") {
 		hidden = true
-	} else if relName == "" {
-		if target.DefaultRelatedName != "" {
-			relName = formatRelatedName(target.DefaultRelatedName, source)
-		} else if isO2O {
-			relName = source.ModelName
-		} else {
-			relName = source.ModelName + "_set"
-		}
+	} else if relName != "" {
+		relName = formatRelatedName(relName, source)
+	} else if target.DefaultRelatedName != "" {
+		relName = formatRelatedName(target.DefaultRelatedName, source)
+	} else if isO2O {
+		relName = source.ModelName
+	} else {
+		relName = source.ModelName + "_set"
 	}
 	relQueryName := fk.RelatedQueryName
-	if relQueryName == "" {
-		if fk.RelatedName != "" && !hidden {
-			relQueryName = fk.RelatedName
-		} else {
-			relQueryName = source.ModelName
-		}
+	if relQueryName != "" {
+		relQueryName = formatRelatedName(relQueryName, source)
+	} else if fk.RelatedName != "" && !hidden {
+		relQueryName = formatRelatedName(fk.RelatedName, source)
+	} else {
+		relQueryName = source.ModelName
 	}
 
 	concreteTarget := target.GetConcreteModel()
@@ -519,7 +565,9 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 
 	relName := m2m.RelatedName
 	hidden := strings.HasSuffix(relName, "+") || (source == target && m2m.Symmetrical)
-	if !hidden && relName == "" {
+	if !hidden && relName != "" {
+		relName = formatRelatedName(relName, source)
+	} else if !hidden && relName == "" {
 		if target.DefaultRelatedName != "" {
 			relName = formatRelatedName(target.DefaultRelatedName, source)
 		} else {
@@ -527,12 +575,12 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 		}
 	}
 	relQueryName := m2m.RelatedQueryName
-	if relQueryName == "" {
-		if m2m.RelatedName != "" && !strings.HasSuffix(m2m.RelatedName, "+") {
-			relQueryName = m2m.RelatedName
-		} else {
-			relQueryName = source.ModelName
-		}
+	if relQueryName != "" {
+		relQueryName = formatRelatedName(relQueryName, source)
+	} else if m2m.RelatedName != "" && !strings.HasSuffix(m2m.RelatedName, "+") {
+		relQueryName = formatRelatedName(m2m.RelatedName, source)
+	} else {
+		relQueryName = source.ModelName
 	}
 
 	rel := &ManyToManyRel{
@@ -577,4 +625,140 @@ func sortedModelLabels(models []*ModelMeta) []string {
 	}
 	sort.Strings(labels)
 	return labels
+}
+
+// CheckError represents a Django-style system check error on a model or field.
+type CheckError struct {
+	ID  string
+	Msg string
+	Obj any
+}
+
+// CheckModel runs Django-style model and relation checks (models.E006, fields.E302, fields.E303) on m.
+func (r *Registry) CheckModel(m *ModelMeta) []CheckError {
+	if m == nil {
+		return nil
+	}
+	var errs []CheckError
+
+	// 1. Check abstract ancestor fields vs concrete ancestor fields (models.E006).
+	concreteAncestors := make([]*ModelMeta, 0)
+	directConcrete := make(map[*ModelMeta]struct{})
+	for p := range m.Parents {
+		if p != nil && !p.Abstract {
+			directConcrete[p] = struct{}{}
+		}
+	}
+	for _, p := range m.GetParentList() {
+		if p != nil && !p.Abstract {
+			concreteAncestors = append(concreteAncestors, p)
+		}
+	}
+
+	// Map field name -> concrete ancestor owning it.
+	concreteFields := make(map[string]*ModelMeta)
+	for _, cp := range concreteAncestors {
+		for _, cf := range cp.LocalConcreteFields {
+			if _, exists := concreteFields[cf.Name()]; !exists {
+				concreteFields[cf.Name()] = cp
+			}
+		}
+	}
+
+	// Check local fields clashing with indirect concrete ancestors (via abstract intermediate).
+	for _, lf := range m.LocalFields {
+		if cp, ok := concreteFields[lf.Name()]; ok {
+			if _, isDirect := directConcrete[cp]; !isDirect {
+				errs = append(errs, CheckError{
+					ID:  "models.E006",
+					Msg: fmt.Sprintf("The field '%s' clashes with the field '%s' from model '%s'.", lf.Name(), lf.Name(), cp.LabelLower()),
+					Obj: lf,
+				})
+			}
+		}
+	}
+
+	// Check direct/inherited abstract parent fields overridden/shadowing concrete parent fields (e.g. AnotherChild(AbstractParent, ConcreteParent)).
+	for _, p := range m.GetParentList() {
+		if p == nil || !p.Abstract {
+			continue
+		}
+		for _, af := range p.LocalFields {
+			if _, removed := m.RemovedFields[af.Name()]; removed {
+				continue
+			}
+			// Only report if a direct local field on m did not push down or resolve this, OR if p came before a concrete ancestor.
+			if cp, ok := concreteFields[af.Name()]; ok {
+				// Find order of p vs cp in ParentOrder.
+				pIdx, cpIdx := -1, -1
+				for i, po := range m.orderedParents() {
+					if po == p {
+						pIdx = i
+					}
+					if po == cp {
+						cpIdx = i
+					}
+				}
+				if pIdx != -1 && cpIdx != -1 && pIdx < cpIdx {
+					errs = append(errs, CheckError{
+						ID:  "models.E006",
+						Msg: fmt.Sprintf("The field '%s' clashes with the field '%s' from model '%s'.", af.Name(), af.Name(), cp.LabelLower()),
+						Obj: af,
+					})
+				}
+			}
+		}
+	}
+
+	// 2. Check attname clashes among fields on m (e.g., FK 'foo' vs integer 'foo_id').
+	for _, f1 := range m.ConcreteFields {
+		for _, f2 := range m.ConcreteFields {
+			if f1 == f2 {
+				continue
+			}
+			if f1.Name() == f2.Attname() && f1.Name() != f2.Name() {
+				errs = append(errs, CheckError{
+					ID:  "models.E006",
+					Msg: fmt.Sprintf("The field '%s' clashes with the field '%s' from model '%s'.", f1.Name(), f2.Name(), m.LabelLower()),
+					Obj: f1,
+				})
+			}
+		}
+	}
+
+	// 3. Check reverse accessor / query name clashes (fields.E302 / fields.E303).
+	for _, f := range m.LocalFields {
+		var fk *ForeignKey
+		switch v := f.(type) {
+		case *ForeignKey:
+			fk = v
+		case *OneToOneField:
+			fk = &v.ForeignKey
+		}
+		if fk == nil || fk.TargetMeta == nil || fk.RemoteRel == nil || fk.RemoteRel.IsHidden() {
+			continue
+		}
+		target := fk.TargetMeta.GetConcreteModel()
+		if target == nil {
+			target = fk.TargetMeta
+		}
+		acc := fk.RemoteRel.AccessorName()
+		qname := fk.RemoteRel.QueryName()
+		if _, err := target.GetField(acc); err == nil {
+			errs = append(errs, CheckError{
+				ID:  "fields.E302",
+				Msg: fmt.Sprintf("Reverse accessor '%s.%s' for '%s.%s' clashes with field name '%s.%s'.", target.ObjectName, acc, m.LabelLower(), fk.Name(), target.LabelLower(), acc),
+				Obj: f,
+			})
+		}
+		if _, err := target.GetField(qname); err == nil {
+			errs = append(errs, CheckError{
+				ID:  "fields.E303",
+				Msg: fmt.Sprintf("Reverse query name for '%s.%s' clashes with field name '%s.%s'.", m.LabelLower(), fk.Name(), target.LabelLower(), qname),
+				Obj: f,
+			})
+		}
+	}
+
+	return errs
 }

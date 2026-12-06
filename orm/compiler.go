@@ -410,6 +410,110 @@ func (c *SQLCompiler) appendSelectRelated(
 		}
 	}
 
+	// Support explicitly requested reverse OneToOne relations in select_related().
+	if !selectAll && relMap != nil {
+		concreteMeta := meta.GetConcreteModel()
+		var o2oRels []*OneToOneRel
+		seenAcc := make(map[string]struct{})
+		collectO2O := func(m *ModelMeta, skipParentLinks bool) {
+			for _, rel := range m.RelatedObjects {
+				o2oRel, ok := rel.(*OneToOneRel)
+				if !ok || o2oRel.IsHidden() || o2oRel.FieldRel == nil || o2oRel.FieldRel.ModelMeta() == nil {
+					continue
+				}
+				o2oFK, ok := asFK(o2oRel.FieldRel)
+				if !ok {
+					continue
+				}
+				if skipParentLinks && o2oFK.ParentLink {
+					continue
+				}
+				acc := o2oRel.AccessorName()
+				if _, ok := relMap[acc]; !ok {
+					continue
+				}
+				if _, dup := seenAcc[acc]; dup {
+					continue
+				}
+				seenAcc[acc] = struct{}{}
+				o2oRels = append(o2oRels, o2oRel)
+			}
+		}
+		collectO2O(concreteMeta, false)
+		for _, p := range concreteMeta.GetParentList() {
+			if p != nil && !p.Abstract {
+				collectO2O(p, true)
+			}
+		}
+		for i := 0; i < len(o2oRels); i++ {
+			for j := i + 1; j < len(o2oRels); j++ {
+				if o2oRels[j].AccessorName() < o2oRels[i].AccessorName() {
+					o2oRels[i], o2oRels[j] = o2oRels[j], o2oRels[i]
+				}
+			}
+		}
+		for _, o2oRel := range o2oRels {
+			acc := o2oRel.AccessorName()
+			rawSub := relMap[acc]
+			o2oFK, _ := asFK(o2oRel.FieldRel)
+			joinParentAlias := parentAlias
+			if o2oRel.ModelMeta != nil && o2oRel.ModelMeta != concreteMeta {
+				path := concreteMeta.GetPathToParent(o2oRel.ModelMeta)
+				for _, step := range path {
+					pJoin := &Join{
+						TableName:   step.ToOpts.DBTable,
+						ParentAlias: joinParentAlias,
+						JoinType:    types.INNER,
+						JoinField:   step.JoinField,
+						JoinFields:  step.JoinField.GetJoiningFields(false),
+						Direct:      true,
+						Nullable:    false,
+					}
+					joinParentAlias = c.Query.Join(pJoin, nil)
+				}
+			}
+			childMeta := o2oFK.ModelMeta().GetConcreteModel()
+			join := &Join{
+				TableName:   childMeta.DBTable,
+				ParentAlias: joinParentAlias,
+				JoinType:    types.LOUTER,
+				JoinField:   o2oFK,
+				JoinFields:  o2oFK.GetJoiningFields(true),
+				Direct:      false,
+				Nullable:    true,
+			}
+			targetAlias := c.Query.Join(join, nil)
+			startIdx := len(*items)
+			nextPrefix := prefix + acc + LookupSep
+			cols, childKI := c.getDefaultCols(childMeta, targetAlias, nextPrefix)
+			childKI.Field = o2oFK
+			childKI.RemoteName = acc
+			childKI.SelectFields = make([]int, len(cols))
+			for i, col := range cols {
+				childKI.SelectFields[i] = startIdx + i
+				var colAlias string
+				if seenColNames != nil && col.Target != nil {
+					cn := col.Target.Column()
+					if _, dup := seenColNames[cn]; dup {
+						colAlias = fmt.Sprintf("col%d", len(*items)+1)
+					} else {
+						seenColNames[cn] = struct{}{}
+					}
+				}
+				*items = append(*items, SelectItem{
+					Expr:     col,
+					Target:   col.Target,
+					ColAlias: colAlias,
+				})
+			}
+			parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
+			subMap, _ := rawSub.(map[string]any)
+			if len(subMap) > 0 {
+				c.appendSelectRelated(childMeta, targetAlias, subMap, false, depth+1, nextPrefix, items, childKI, seenColNames)
+			}
+		}
+	}
+
 	// Support FilteredRelations at the topmost level of select_related.
 	if depth == 0 && !selectAll && relMap != nil && len(c.Query.FilteredRelations) > 0 {
 		frNames := make([]string, 0, len(relMap))

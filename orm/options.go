@@ -110,6 +110,7 @@ type ModelMeta struct {
 	UniqueTogether     [][]string
 	Parents            map[*ModelMeta]*OneToOneField
 	ParentOrder        []*ModelMeta
+	RemovedFields      map[string]struct{}
 	DefaultRelatedName string
 	SelectOnSave       bool
 	Constraints        []ConstraintDef
@@ -129,10 +130,11 @@ type ModelMeta struct {
 	ProxyForModel *ModelMeta
 	AutoField     Field
 
-	registry        *Registry
-	forwardFieldMap map[string]Field
-	allFieldMap     map[string]any
-	finalized       bool
+	registry            *Registry
+	forwardFieldMap     map[string]Field
+	allFieldMap         map[string]any
+	finalized           bool
+	localFieldsResolved bool
 }
 
 // Label returns "<app_label>.<ObjectName>".
@@ -200,7 +202,7 @@ func (m *ModelMeta) GetAnyField(name string) (any, error) {
 		}
 	}
 	for _, rel := range m.RelatedObjects {
-		if name != "" && (rel.QueryName() == name || rel.AccessorName() == name) {
+		if name != "" && rel.QueryName() == name {
 			return rel, nil
 		}
 	}
@@ -209,7 +211,10 @@ func (m *ModelMeta) GetAnyField(name string) (any, error) {
 			continue
 		}
 		for _, rel := range p.RelatedObjects {
-			if name != "" && (rel.QueryName() == name || rel.AccessorName() == name) {
+			if fk, ok := asFK(rel.Field()); ok && fk.ParentLink {
+				continue
+			}
+			if name != "" && rel.QueryName() == name {
 				return rel, nil
 			}
 		}
@@ -434,10 +439,13 @@ func (m *ModelMeta) Normalize() {
 		m.ConcreteModel = m
 	}
 
-	if !m.Proxy && len(m.LocalFields) == 0 && len(m.Fields) > 0 {
-		for _, f := range m.Fields {
-			if !f.IsManyToMany() {
-				m.LocalFields = append(m.LocalFields, f)
+	if !m.localFieldsResolved {
+		m.localFieldsResolved = true
+		if !m.Proxy && len(m.LocalFields) == 0 && len(m.Fields) > 0 {
+			for _, f := range m.Fields {
+				if !f.IsManyToMany() {
+					m.LocalFields = append(m.LocalFields, f)
+				}
 			}
 		}
 	}
@@ -485,12 +493,30 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		}
 	}
 
-	// Inherit parent concrete/m2m fields in ancestor order when not shadowed locally.
-	for _, p := range m.GetParentList() {
+	grShadowed := make(map[string]struct{}, len(m.GenericRelations))
+	for _, gr := range m.GenericRelations {
+		if gr != nil && gr.Name != "" {
+			grShadowed[gr.Name] = struct{}{}
+		}
+	}
+
+	parentList := m.GetParentList()
+	// 1. Concrete ancestors first (furthest-to-closest order so ancestor fields precede child fields).
+	for i := len(parentList) - 1; i >= 0; i-- {
+		p := parentList[i]
+		if p == nil || p.Abstract {
+			continue
+		}
 		for _, pf := range p.LocalFields {
+			if _, removed := m.RemovedFields[pf.Name()]; removed {
+				continue
+			}
 			addField(pf, false)
 		}
 		for _, pm := range p.ManyToMany {
+			if _, removed := m.RemovedFields[pm.Name()]; removed {
+				continue
+			}
 			addField(pm, false)
 		}
 	}
@@ -503,13 +529,46 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		}
 	}
 
+	// 2. Local fields (take precedence over abstract ancestors).
 	for _, f := range m.LocalFields {
 		addField(f, true)
 	}
+
+	// 3. Abstract ancestors (depth-first via ParentOrder, overridden by local fields or RemovedFields/GenericRelations).
+	for _, p := range parentList {
+		if p == nil || !p.Abstract {
+			continue
+		}
+		for _, pf := range p.LocalFields {
+			if _, removed := m.RemovedFields[pf.Name()]; removed {
+				continue
+			}
+			if _, shadowed := grShadowed[pf.Name()]; shadowed {
+				continue
+			}
+			addField(pf, true)
+		}
+		for _, pm := range p.ManyToMany {
+			if _, removed := m.RemovedFields[pm.Name()]; removed {
+				continue
+			}
+			if _, shadowed := grShadowed[pm.Name()]; shadowed {
+				continue
+			}
+			addField(pm, true)
+		}
+	}
+
 	for _, f := range m.Fields {
+		if _, removed := m.RemovedFields[f.Name()]; removed {
+			continue
+		}
 		addField(f, f.ModelMeta() == nil || f.ModelMeta() == m)
 	}
 	for _, mf := range m.ManyToMany {
+		if _, removed := m.RemovedFields[mf.Name()]; removed {
+			continue
+		}
 		addField(mf, mf.ModelMeta() == nil || mf.ModelMeta() == m)
 	}
 
@@ -560,11 +619,6 @@ func (m *ModelMeta) rebuildFieldCollections() {
 	for _, rel := range m.RelatedObjects {
 		if qn := rel.QueryName(); qn != "" {
 			m.allFieldMap[qn] = rel
-		}
-		if an := rel.AccessorName(); an != "" {
-			if _, exists := m.allFieldMap[an]; !exists {
-				m.allFieldMap[an] = rel
-			}
 		}
 	}
 }

@@ -191,6 +191,7 @@ type parentLinkSyncField struct {
 
 type fkHelperData struct {
 	FieldName         string
+	Attname           string
 	CachedMethod      string
 	SetMethod         string
 	GetMethod         string
@@ -1146,6 +1147,7 @@ func buildForwardRelHelpers(
 
 		md.FKHelpers = append(md.FKHelpers, fkHelperData{
 			FieldName:         f.Name,
+			Attname:           att,
 			CachedMethod:      cachedMethod,
 			SetMethod:         setMethod,
 			GetMethod:         getMethod,

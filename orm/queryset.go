@@ -1717,7 +1717,7 @@ func assignFieldOrRelatedModel(inst Model, f Field, val any) error {
 			}
 			if fk.TargetMeta != nil {
 				rmMeta := relModel.ModelMeta()
-				if rmMeta == nil || rmMeta.GetConcreteModel() != fk.TargetMeta.GetConcreteModel() {
+				if rmMeta == nil || !rmMeta.IsSubclass(fk.TargetMeta) {
 					return dberr.NewFieldError(fmt.Sprintf("Cannot assign %v: \"%s.%s\" must be a %q instance.", relModel, inst.ModelMeta().ObjectName, fk.Name(), fk.TargetMeta.ObjectName), nil)
 				}
 			}

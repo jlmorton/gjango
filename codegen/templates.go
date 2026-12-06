@@ -350,6 +350,20 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 	{{- else }}
 	idVal := m.{{ .IDFieldGoName }}
 	{{- end }}
+	if cached, ok := orm.GetCachedAncestorField(m, {{ printf "%q" .FieldName }}, {{ printf "%q" .Attname }}); ok {
+		if cached == nil {
+			m.State().SetCachedField({{ printf "%q" .FieldName }}, nil)
+			return nil, nil
+		}
+		if typed, ok := cached.(*{{ .TargetType }}); ok {
+			m.State().SetCachedField({{ printf "%q" .FieldName }}, typed)
+			m.State().SetCachedFKVal({{ printf "%q" .FieldName }}, m.{{ .IDFieldGoName }})
+			{{- if and .IsO2O .ReverseAccessor }}
+			typed.State().SetCachedField({{ printf "%q" .ReverseAccessor }}, m)
+			{{- end }}
+			return typed, nil
+		}
+	}
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
