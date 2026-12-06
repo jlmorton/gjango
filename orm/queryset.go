@@ -1528,9 +1528,12 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 		}
 		res, err := expr.ResolveExpression(q, true, nil, true, false)
 		if err != nil {
-			deferredKeys = append(deferredKeys, k)
-			deferredErrs[k] = err
-			continue
+			if errors.Is(err, dberr.ErrFieldDoesNotExist) {
+				deferredKeys = append(deferredKeys, k)
+				deferredErrs[k] = err
+				continue
+			}
+			return nil, err
 		}
 		if !res.ContainsAggregate() {
 			return nil, dberr.NewFieldError(fmt.Sprintf("%s is not an aggregate expression", k), nil)

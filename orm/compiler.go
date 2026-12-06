@@ -956,6 +956,12 @@ func collectGroupByExprs(e Expression, outer *Query, explicit bool) []Expression
 		return nil
 	case *OrderBy:
 		return collectGroupByExprs(v.Expr, outer, explicit)
+	case *When:
+		var out []Expression
+		for _, src := range v.GetSourceExpressions() {
+			out = append(out, collectGroupByExprs(src, outer, explicit)...)
+		}
+		return out
 	case *Ref:
 		return collectGroupByExprs(v.Source, outer, explicit)
 	case *Window:
