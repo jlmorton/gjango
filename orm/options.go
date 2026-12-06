@@ -96,6 +96,7 @@ type ModelMeta struct {
 	ManagedSet         bool // Optional explicit override; if false and Managed is false, defaults Managed=true when normalizing unless explicitly set
 	AutoCreated        bool
 	PK                 Field
+	CompositePKField   *CompositePrimaryKey
 	CompositePKFields  []Field
 	Fields             []Field
 	ConcreteFields     []Field
@@ -732,8 +733,42 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		if m.ConcreteModel.PK != nil {
 			m.PK = m.ConcreteModel.PK
 		}
+		if len(m.ConcreteModel.CompositePKFields) > 0 {
+			m.CompositePKFields = append([]Field(nil), m.ConcreteModel.CompositePKFields...)
+		}
+		if m.ConcreteModel.CompositePKField != nil {
+			m.CompositePKField = m.ConcreteModel.CompositePKField
+		}
 		if m.ConcreteModel.AutoField != nil {
 			m.AutoField = m.ConcreteModel.AutoField
+		}
+	}
+	for _, f := range m.LocalFields {
+		if cpk, ok := f.(*CompositePrimaryKey); ok {
+			m.CompositePKField = cpk
+			if len(m.CompositePKFields) == 0 && len(cpk.FieldNames) > 0 {
+				localMap := make(map[string]Field, len(m.LocalFields)*2)
+				for _, lf := range m.LocalFields {
+					if lf == cpk {
+						continue
+					}
+					localMap[lf.Name()] = lf
+					if lf.Attname() != "" {
+						localMap[lf.Attname()] = lf
+					}
+				}
+				var resolved []Field
+				for _, fn := range cpk.FieldNames {
+					if rf, ok := localMap[fn]; ok {
+						resolved = append(resolved, rf)
+					}
+				}
+				if len(resolved) == len(cpk.FieldNames) {
+					m.CompositePKFields = resolved
+					cpk.Fields = resolved
+				}
+			}
+			break
 		}
 	}
 	if m.PK == nil {
@@ -746,6 +781,35 @@ func (m *ModelMeta) rebuildFieldCollections() {
 	}
 	if m.PK == nil && len(m.CompositePKFields) > 0 {
 		m.PK = m.CompositePKFields[0]
+	}
+	if len(m.CompositePKFields) > 1 {
+		if m.CompositePKField == nil {
+			names := make([]string, len(m.CompositePKFields))
+			for i, cf := range m.CompositePKFields {
+				names[i] = cf.Name()
+			}
+			cpk := &CompositePrimaryKey{
+				BaseField: BaseField{
+					FieldName:    "pk",
+					FieldAttname: "pk",
+					Blank:        true,
+					Editable:     false,
+					PrimaryKey:   true,
+					Unique:       true,
+					Meta:         m,
+				},
+				FieldNames: names,
+				Fields:     append([]Field(nil), m.CompositePKFields...),
+			}
+			m.CompositePKField = cpk
+		} else {
+			m.CompositePKField.Meta = m
+			m.CompositePKField.Fields = append([]Field(nil), m.CompositePKFields...)
+		}
+		if _, exists := seenForward["pk"]; !exists {
+			seenForward["pk"] = struct{}{}
+			m.Fields = append(m.Fields, m.CompositePKField)
+		}
 	}
 	if m.PK == nil {
 		for _, f := range m.ConcreteFields {
@@ -764,8 +828,8 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		}
 	}
 
-	m.forwardFieldMap = make(map[string]Field, len(m.Fields)*2)
-	m.allFieldMap = make(map[string]any, len(m.Fields)*2+len(m.RelatedObjects)*2)
+	m.forwardFieldMap = make(map[string]Field, len(m.Fields)*2+1)
+	m.allFieldMap = make(map[string]any, len(m.Fields)*2+len(m.RelatedObjects)*2+1)
 	for _, f := range m.Fields {
 		m.forwardFieldMap[f.Name()] = f
 		m.allFieldMap[f.Name()] = f
@@ -773,6 +837,10 @@ func (m *ModelMeta) rebuildFieldCollections() {
 			m.forwardFieldMap[att] = f
 			m.allFieldMap[att] = f
 		}
+	}
+	if m.CompositePKField != nil {
+		m.forwardFieldMap["pk"] = m.CompositePKField
+		m.allFieldMap["pk"] = m.CompositePKField
 	}
 	for _, rel := range m.RelatedObjects {
 		if qn := rel.QueryName(); qn != "" {

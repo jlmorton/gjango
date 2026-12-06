@@ -169,19 +169,29 @@ const GetIteratorChunkSize = 100
 
 // DeleteBatch deletes rows in pkList in chunks of GetIteratorChunkSize.
 func (dq *DeleteQuery) DeleteBatch(ctx context.Context, exec backend.Executor, b backend.Backend, pkList []any) (int64, error) {
-	const chunkSize = GetIteratorChunkSize
+	chunkSize := GetIteratorChunkSize
+	meta := dq.GetMeta()
+	if nPK := len(meta.PKFields()); nPK > 1 {
+		chunkSize = chunkSize / nPK
+		if chunkSize < 1 {
+			chunkSize = 1
+		}
+	}
 	var numDeleted int64
-	pkField := dq.GetMeta().PK
+	filterPath := "pk__in"
+	if !meta.IsCompositePK() && meta.PK != nil {
+		filterPath = meta.PK.Attname() + "__in"
+	}
 	for offset := 0; offset < len(pkList); offset += chunkSize {
 		end := offset + chunkSize
 		if end > len(pkList) {
 			end = len(pkList)
 		}
 		dq.Where = NewWhereNode()
-		if err := dq.AddFilter(pkField.Attname()+"__in", pkList[offset:end]); err != nil {
+		if err := dq.AddFilter(filterPath, pkList[offset:end]); err != nil {
 			return numDeleted, err
 		}
-		n, err := dq.DoQuery(ctx, exec, b, dq.GetMeta().DBTable, dq.Where)
+		n, err := dq.DoQuery(ctx, exec, b, meta.DBTable, dq.Where)
 		if err != nil {
 			return numDeleted, err
 		}

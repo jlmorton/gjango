@@ -155,9 +155,20 @@ func (m *{{ .StructName }}) PK() any {
 // SetPK sets the primary key value of {{ .StructName }}.
 func (m *{{ .StructName }}) SetPK(val any) error {
 {{- if .IsCompositePK }}
-	vals, ok := val.([]any)
-	if !ok || len(vals) != {{ len .PKGoFields }} {
-		return dberr.NewFieldError("composite primary key requires slice matching CompositePKFields length", nil)
+	if val == nil {
+		{{- range $pk := .PKGoFields }}
+		if err := m.SetFieldValue({{ printf "%q" $pk.Attname }}, nil); err != nil {
+			return err
+		}
+		{{- end }}
+		return nil
+	}
+	vals, ok := orm.ToTupleAnySlice(val)
+	if !ok {
+		return dberr.NewFieldError("'pk' must be a list or a tuple.", nil)
+	}
+	if len(vals) != {{ len .PKGoFields }} {
+		return dberr.NewFieldError("'pk' must have {{ len .PKGoFields }} elements.", nil)
 	}
 	{{- range $i, $pk := .PKGoFields }}
 	if err := m.SetFieldValue({{ printf "%q" $pk.Attname }}, vals[{{ $i }}]); err != nil {

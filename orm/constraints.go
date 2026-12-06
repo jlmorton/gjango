@@ -1245,6 +1245,7 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 	modelsToCheck := append([]*ModelMeta{meta}, meta.GetParentList()...)
 	seenModels := make(map[*ModelMeta]struct{}, len(modelsToCheck))
 
+	var errs []*dberr.ValidationError
 	for _, m := range modelsToCheck {
 		if m == nil || m.Abstract {
 			continue
@@ -1254,12 +1255,58 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 		}
 		seenModels[m] = struct{}{}
 
+		// 0. Composite primary key uniqueness check on insert.
+		if m.IsCompositePK() && instance.State().Adding {
+			if _, excludedPK := exclSet["pk"]; !excludedPK {
+				pkFields := m.PKFields()
+				filters := make(KV, len(pkFields))
+				fieldLabels := make([]string, 0, len(pkFields))
+				skip := false
+				for _, pf := range pkFields {
+					if _, exName := exclSet[pf.Name()]; exName {
+						skip = true
+						break
+					}
+					if _, exAtt := exclSet[pf.Attname()]; exAtt {
+						skip = true
+						break
+					}
+					val, err := instance.GetFieldValue(pf.Attname())
+					if err != nil || isEmptyValueForUnique(val, db) {
+						skip = true
+						break
+					}
+					filters[pf.Name()] = val
+					fieldLabels = append(fieldLabels, humanizeFieldName(pf.Name()))
+				}
+				if !skip && len(filters) == len(pkFields) {
+					exists, err := NewQuerySet[Model](db, m).Filter(filters).Exists(ctx)
+					if err != nil {
+						return err
+					}
+					if exists {
+						errs = append(errs, dberr.NewValidationError(
+							fmt.Sprintf("%s with this %s already exists.", humanizeModelName(m), strings.Join(fieldLabels, " and ")),
+							"unique_together",
+							nil,
+						))
+					}
+				}
+			}
+		}
+
 		// 1. Single-field unique checks.
 		for _, f := range m.LocalConcreteFields {
 			if !f.IsUnique() || f.IsPrimaryKey() {
 				continue
 			}
 			if _, excluded := exclSet[f.Name()]; excluded {
+				continue
+			}
+			if _, excluded := exclSet[f.Attname()]; excluded {
+				continue
+			}
+			if !instance.State().Adding && isModelPKField(m, f) {
 				continue
 			}
 			val, err := instance.GetFieldValue(f.Attname())
@@ -1271,20 +1318,18 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 			}
 			qs := NewQuerySet[Model](db, m).Filter(KV{f.Name(): val})
 			if !instance.State().Adding && isModelPKSet(instance, m) {
-				if pkVal, pkErr := instance.GetFieldValue(m.PK.Attname()); pkErr == nil {
-					qs = qs.Exclude(KV{"pk": pkVal})
-				}
+				qs = qs.Exclude(KV{"pk": instance.PK()})
 			}
 			exists, err := qs.Exists(ctx)
 			if err != nil {
 				return err
 			}
 			if exists {
-				return dberr.NewValidationError(
+				errs = append(errs, dberr.NewValidationError(
 					fmt.Sprintf("%s with this %s already exists.", humanizeModelName(m), humanizeFieldName(f.Name())),
 					"unique",
 					nil,
-				)
+				))
 			}
 		}
 
@@ -1306,6 +1351,14 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 					skip = true
 					break
 				}
+				if _, excluded := exclSet[f.Name()]; excluded {
+					skip = true
+					break
+				}
+				if _, excluded := exclSet[f.Attname()]; excluded {
+					skip = true
+					break
+				}
 				val, err := instance.GetFieldValue(f.Attname())
 				if err != nil || isEmptyValueForUnique(val, db) {
 					skip = true
@@ -1319,22 +1372,26 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 			}
 			qs := NewQuerySet[Model](db, m).Filter(filters)
 			if !instance.State().Adding && isModelPKSet(instance, m) {
-				if pkVal, pkErr := instance.GetFieldValue(m.PK.Attname()); pkErr == nil {
-					qs = qs.Exclude(KV{"pk": pkVal})
-				}
+				qs = qs.Exclude(KV{"pk": instance.PK()})
 			}
 			exists, err := qs.Exists(ctx)
 			if err != nil {
 				return err
 			}
 			if exists {
-				return dberr.NewValidationError(
+				errs = append(errs, dberr.NewValidationError(
 					fmt.Sprintf("%s with this %s already exists.", humanizeModelName(m), strings.Join(fieldLabels, " and ")),
 					"unique_together",
 					nil,
-				)
+				))
 			}
 		}
+	}
+	if len(errs) == 1 {
+		return errs[0]
+	}
+	if len(errs) > 1 {
+		return dberr.NewValidationErrorList(errs...)
 	}
 	return nil
 }
@@ -1384,12 +1441,64 @@ func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...stri
 		}
 	}
 	if db != nil {
+		for _, f := range meta.ConcreteFields {
+			fk, ok := asFK(f)
+			if !ok || fk.ParentLink || fk.TargetMeta == nil {
+				continue
+			}
+			if _, excluded := exclSet[f.Name()]; excluded {
+				continue
+			}
+			if _, excluded := exclSet[f.Attname()]; excluded {
+				continue
+			}
+			val, err := instance.GetFieldValue(f.Attname())
+			if err != nil || isEmptyFieldVal(val) {
+				continue
+			}
+			if u, isNil, uErr := unwrapValue(val); uErr == nil {
+				if isNil {
+					continue
+				}
+				val = u
+			}
+			targetFieldName := "pk"
+			if fk.ToField != "" {
+				targetFieldName = fk.ToField
+			}
+			exists, err := NewQuerySet[Model](db, fk.TargetMeta).Filter(KV{targetFieldName: val}).Exists(ctx)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return dberr.NewValidationError(
+					fmt.Sprintf("%s instance with %s %v does not exist.", fk.TargetMeta.ObjectName, targetFieldName, val),
+					"invalid",
+					nil,
+				)
+			}
+		}
 		if err := ValidateUnique(ctx, db, instance, exclude...); err != nil {
 			return err
 		}
 		return ValidateConstraints(ctx, db, instance, exclude...)
 	}
 	return nil
+}
+
+func isModelPKField(m *ModelMeta, f Field) bool {
+	if f == nil || m == nil {
+		return false
+	}
+	if f.IsPrimaryKey() {
+		return true
+	}
+	for _, pf := range m.PKFields() {
+		if pf == f || (pf.Attname() != "" && pf.Attname() == f.Attname()) {
+			return true
+		}
+	}
+	return false
 }
 
 func isEmptyFieldVal(val any) bool {

@@ -262,6 +262,19 @@ func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 		if err != nil {
 			return nil, err
 		}
+		if colPairs, isCP := res.(*ColPairs); isCP {
+			if a.Function == "COUNT" {
+				if a.Distinct {
+					return nil, dberr.NewFieldError("COUNT(DISTINCT) doesn't support composite primary keys", nil)
+				}
+				cols := colPairs.GetCols()
+				if len(cols) > 0 {
+					res = cols[0]
+				}
+			} else {
+				return nil, dberr.NewFieldError(fmt.Sprintf("%s expression does not support composite primary keys.", aggFuncTitle(a.Function)), nil)
+			}
+		}
 		if res.ContainsAggregate() {
 			lbl := exprLabel(e)
 			return nil, dberr.NewFieldError(fmt.Sprintf("Cannot compute %s('%s'): '%s' is an aggregate", aggFuncTitle(a.Function), lbl, lbl), nil)

@@ -2439,10 +2439,18 @@ func applyModelAttrsWithDB(ctx context.Context, db *conn.DB, inst Model, meta *M
 		return dberr.NewFieldError(fmt.Sprintf("Direct assignment to the reverse side of a related set is prohibited. Use %s.Set() instead.", acc), nil)
 	}
 	keys := make([]string, 0, len(attrs))
+	hasPK := false
 	for k := range attrs {
+		if k == "pk" {
+			hasPK = true
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	if hasPK {
+		keys = append(keys, "pk")
+	}
 
 	for _, k := range keys {
 		val := attrs[k]
@@ -2450,11 +2458,11 @@ func applyModelAttrsWithDB(ctx context.Context, db *conn.DB, inst Model, meta *M
 			val = fn()
 		}
 		if k == "pk" {
-			if meta.PK != nil {
-				inst.State().ClearFieldUnset(meta.PK.Attname())
+			for _, pf := range meta.PKFields() {
+				inst.State().ClearFieldUnset(pf.Attname())
 			}
 			if expr, ok := val.(Expression); ok {
-				if meta.PK != nil {
+				if meta.PK != nil && !meta.IsCompositePK() {
 					inst.State().SetPendingExpr(meta.PK.Attname(), expr)
 				}
 				continue
@@ -3401,6 +3409,7 @@ func (qs *QuerySet[T]) InBulk(ctx context.Context, idList []any, fieldName ...st
 		if u, isNil, err := unwrapValue(key); err == nil && !isNil {
 			key = u
 		}
+		key = PKKey(key)
 		out[key] = item
 	}
 	return out, nil
@@ -4061,10 +4070,55 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 			}
 			visibleRow = append(visibleRow, vals[i])
 		}
-		result = append(result, visibleRow)
+		if groups := v.base.query.ValuesFieldGroups; len(groups) > 0 {
+			groupedRow := make([]any, 0, len(groups))
+			pos := 0
+			for _, g := range groups {
+				w := g.Width
+				if w <= 1 {
+					if pos < len(visibleRow) {
+						groupedRow = append(groupedRow, visibleRow[pos])
+					}
+					pos++
+				} else {
+					end := pos + w
+					if end > len(visibleRow) {
+						end = len(visibleRow)
+					}
+					tup := make([]any, end-pos)
+					copy(tup, visibleRow[pos:end])
+					groupedRow = append(groupedRow, tup)
+					pos = end
+				}
+			}
+			for pos < len(visibleRow) {
+				groupedRow = append(groupedRow, visibleRow[pos])
+				pos++
+			}
+			result = append(result, groupedRow)
+		} else {
+			result = append(result, visibleRow)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, db.TranslateError(err)
+	}
+	if groups := v.base.query.ValuesFieldGroups; len(groups) > 0 {
+		groupedNames := make([]string, 0, len(groups))
+		pos := 0
+		for _, g := range groups {
+			groupedNames = append(groupedNames, g.Name)
+			if g.Width <= 1 {
+				pos++
+			} else {
+				pos += g.Width
+			}
+		}
+		for pos < len(names) {
+			groupedNames = append(groupedNames, names[pos])
+			pos++
+		}
+		names = groupedNames
 	}
 	return names, result, nil
 }

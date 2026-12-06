@@ -820,6 +820,10 @@ func bumpOuterRefLevel(expr Expression) Expression {
 		return nil
 	}
 	switch v := expr.(type) {
+	case *ColPairs:
+		cp := v.Clone().(*ColPairs)
+		cp.OuterLevel++
+		return cp
 	case *ResolvedOuterRef:
 		cp := *v
 		cp.Level++
@@ -1110,6 +1114,12 @@ func (c *CombinedExpression) ResolveExpression(q *Query, allowJoins bool, reuse 
 	rhs, err := c.RHS.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 	if err != nil {
 		return nil, err
+	}
+	if _, isCP := lhs.(*ColPairs); isCP {
+		return nil, dberr.NewFieldError("CombinedExpression expression does not support composite primary keys.", nil)
+	}
+	if _, isCP := rhs.(*ColPairs); isCP {
+		return nil, dberr.NewFieldError("CombinedExpression expression does not support composite primary keys.", nil)
 	}
 	cp := *c
 	cp.LHS = lhs
@@ -1475,6 +1485,13 @@ func (f *Func) ResolveExpression(q *Query, allowJoins bool, reuse map[string]str
 		if err != nil {
 			return nil, err
 		}
+		if _, isCP := res.(*ColPairs); isCP {
+			name := f.Function
+			if strings.EqualFold(name, "CAST") {
+				name = "Cast"
+			}
+			return nil, dberr.NewFieldError(fmt.Sprintf("%s expression does not support composite primary keys.", name), nil)
+		}
 		cp.Expressions[i] = res
 	}
 	return &cp, nil
@@ -1710,6 +1727,9 @@ func (w *When) ResolveExpression(q *Query, allowJoins bool, reuse map[string]str
 		if err != nil {
 			return nil, err
 		}
+		if _, isCP := resThen.(*ColPairs); isCP {
+			return nil, dberr.NewFieldError("When expression does not support composite primary keys.", nil)
+		}
 		cp.Then = resThen
 	}
 	return &cp, nil
@@ -1859,6 +1879,9 @@ func (c *Case) ResolveExpression(q *Query, allowJoins bool, reuse map[string]str
 		resDef, err := c.Default.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 		if err != nil {
 			return nil, err
+		}
+		if _, isCP := resDef.(*ColPairs); isCP {
+			return nil, dberr.NewFieldError("Case expression does not support composite primary keys.", nil)
 		}
 		cp.Default = resDef
 	}

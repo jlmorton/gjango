@@ -371,9 +371,18 @@ func (d *DynamicModel) SetPK(val any) error {
 		d.Values = make(map[string]any)
 	}
 	if d.Meta.IsCompositePK() {
-		vals, ok := val.([]any)
-		if !ok || len(vals) != len(d.Meta.CompositePKFields) {
-			return dberr.NewFieldError("composite primary key requires slice matching CompositePKFields length", nil)
+		if val == nil {
+			for _, pkf := range d.Meta.CompositePKFields {
+				d.Values[pkf.Attname()] = nil
+			}
+			return nil
+		}
+		vals, ok := toTupleAnySlice(val)
+		if !ok {
+			return dberr.NewFieldError("'pk' must be a list or a tuple.", nil)
+		}
+		if len(vals) != len(d.Meta.CompositePKFields) {
+			return dberr.NewFieldError(fmt.Sprintf("'pk' must have %d elements.", len(d.Meta.CompositePKFields)), nil)
 		}
 		for i, pkf := range d.Meta.CompositePKFields {
 			d.Values[pkf.Attname()] = vals[i]
@@ -1629,6 +1638,13 @@ func normalizePKForCompare(v any) any {
 			return nil
 		}
 		v = u
+	}
+	if slice, ok := v.([]any); ok {
+		out := make([]any, len(slice))
+		for i, item := range slice {
+			out[i] = normalizePKForCompare(item)
+		}
+		return out
 	}
 	switch x := v.(type) {
 	case int:

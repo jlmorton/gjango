@@ -715,9 +715,10 @@ func sortedModelLabels(models []*ModelMeta) []string {
 
 // CheckError represents a Django-style system check error on a model or field.
 type CheckError struct {
-	ID  string
-	Msg string
-	Obj any
+	ID   string
+	Msg  string
+	Hint string
+	Obj  any
 }
 
 // CheckModel runs Django-style model and relation checks (models.E006, fields.E302, fields.E303) on m.
