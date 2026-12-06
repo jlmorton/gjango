@@ -248,6 +248,25 @@ func GetRegisteredOnDeleteSet(name string) (func() any, bool) {
 	return fn, ok
 }
 
+// IsCallableOnDeleteSet reports whether OnDelete == types.SET has a callable factory
+// without invoking the callable.
+func (f *ForeignKey) IsCallableOnDeleteSet() bool {
+	if f.OnDeleteSetFunc != nil {
+		return true
+	}
+	if s, ok := f.OnDeleteSetVal.(string); ok && s != "" {
+		if _, found := GetRegisteredOnDeleteSet(s); found {
+			return true
+		}
+	}
+	if f.Meta != nil {
+		if _, found := GetRegisteredOnDeleteSet(f.Meta.Label() + "::" + f.FieldName); found {
+			return true
+		}
+	}
+	return false
+}
+
 // EvalOnDeleteSet evaluates the value to assign for OnDelete == types.SET,
 // returning (val, isCallable).
 func (f *ForeignKey) EvalOnDeleteSet() (any, bool) {

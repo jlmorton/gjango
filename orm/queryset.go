@@ -2718,6 +2718,12 @@ func (v *ValuesQuerySet) Alias(aliases map[string]Expression) *ValuesQuerySet {
 }
 func (v *ValuesQuerySet) Count(ctx context.Context) (int64, error)  { return v.base.Count(ctx) }
 func (v *ValuesQuerySet) Exists(ctx context.Context) (bool, error)  { return v.base.Exists(ctx) }
+func (v *ValuesQuerySet) Delete(ctx context.Context) (int64, map[string]int64, error) {
+	if v.base != nil && v.base.err != nil {
+		return 0, nil, v.base.err
+	}
+	return 0, nil, dberr.NewFieldError("Cannot call delete() after .values() or .values_list().", nil)
+}
 func (v *ValuesQuerySet) Aggregate(ctx context.Context, aggs map[string]Expression) (map[string]any, error) {
 	return v.base.Aggregate(ctx, aggs)
 }

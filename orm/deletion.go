@@ -689,7 +689,7 @@ func (c *Collector) collect(ctx context.Context, objs []Model, opts collectOptio
 			}
 
 			// Lazy path for SET_NULL and static SET(val) when no signal listeners are present.
-			_, isCallableSet := fk.EvalOnDeleteSet()
+			isCallableSet := fk.IsCallableOnDeleteSet()
 			isLazy := (fk.OnDelete == types.SET_NULL || (fk.OnDelete == types.SET && !isCallableSet)) && !c.hasSignalListeners(relMeta)
 			if isLazy {
 				switch fk.OnDelete {
