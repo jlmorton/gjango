@@ -178,8 +178,8 @@ func (c *Col) Clone() Expression {
 // Value represents a literal SQL parameter value.
 type Value struct {
 	BaseExpression
-	Val        any
-	ForSave    bool
+	Val     any
+	ForSave bool
 }
 
 // NewValue constructs a Value expression wrapping val and optional outputField.
@@ -389,6 +389,7 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 					}
 				}
 			}
+		}
 	}
 	if castSuffix != "" && compiler != nil {
 		if _, isBytes := val.([]byte); !isBytes {
@@ -473,18 +474,40 @@ func (v *Value) ResolveOutputField() (Field, error) {
 
 func (v *Value) AllowedDefault() bool { return true }
 
-func (v *Value) Add(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "+", asExpression(rhs)) }
-func (v *Value) Sub(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "-", asExpression(rhs)) }
-func (v *Value) Mul(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "*", asExpression(rhs)) }
-func (v *Value) Div(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "/", asExpression(rhs)) }
-func (v *Value) Mod(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "%%", asExpression(rhs)) }
-func (v *Value) Pow(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "**", asExpression(rhs)) }
-func (v *Value) BitAnd(rhs any) *CombinedExpression         { return NewCombinedExpression(v, "&", asExpression(rhs)) }
-func (v *Value) BitOr(rhs any) *CombinedExpression          { return NewCombinedExpression(v, "|", asExpression(rhs)) }
-func (v *Value) BitXor(rhs any) *CombinedExpression         { return NewCombinedExpression(v, "^", asExpression(rhs)) }
-func (v *Value) BitLeftShift(rhs any) *CombinedExpression   { return NewCombinedExpression(v, "<<", asExpression(rhs)) }
-func (v *Value) BitRightShift(rhs any) *CombinedExpression  { return NewCombinedExpression(v, ">>", asExpression(rhs)) }
-func (v *Value) Negate() *NegatedExpression                 { return NotExpr(v) }
+func (v *Value) Add(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "+", asExpression(rhs))
+}
+func (v *Value) Sub(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "-", asExpression(rhs))
+}
+func (v *Value) Mul(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "*", asExpression(rhs))
+}
+func (v *Value) Div(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "/", asExpression(rhs))
+}
+func (v *Value) Mod(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "%%", asExpression(rhs))
+}
+func (v *Value) Pow(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "**", asExpression(rhs))
+}
+func (v *Value) BitAnd(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "&", asExpression(rhs))
+}
+func (v *Value) BitOr(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "|", asExpression(rhs))
+}
+func (v *Value) BitXor(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "^", asExpression(rhs))
+}
+func (v *Value) BitLeftShift(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, "<<", asExpression(rhs))
+}
+func (v *Value) BitRightShift(rhs any) *CombinedExpression {
+	return NewCombinedExpression(v, ">>", asExpression(rhs))
+}
+func (v *Value) Negate() *NegatedExpression { return NotExpr(v) }
 
 func formatExprValueRepr(val any) string {
 	switch x := val.(type) {
@@ -528,21 +551,43 @@ func (f *FExpr) Clone() Expression {
 	return &cp
 }
 
-func (f *FExpr) Add(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "+", asExpression(rhs)) }
-func (f *FExpr) Sub(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "-", asExpression(rhs)) }
-func (f *FExpr) Mul(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "*", asExpression(rhs)) }
-func (f *FExpr) Div(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "/", asExpression(rhs)) }
-func (f *FExpr) Mod(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "%%", asExpression(rhs)) }
-func (f *FExpr) Pow(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "**", asExpression(rhs)) }
-func (f *FExpr) BitAnd(rhs any) *CombinedExpression        { return NewCombinedExpression(f, "&", asExpression(rhs)) }
-func (f *FExpr) BitOr(rhs any) *CombinedExpression         { return NewCombinedExpression(f, "|", asExpression(rhs)) }
-func (f *FExpr) BitXor(rhs any) *CombinedExpression        { return NewCombinedExpression(f, "^", asExpression(rhs)) }
-func (f *FExpr) BitLeftShift(rhs any) *CombinedExpression  { return NewCombinedExpression(f, "<<", asExpression(rhs)) }
-func (f *FExpr) BitRightShift(rhs any) *CombinedExpression { return NewCombinedExpression(f, ">>", asExpression(rhs)) }
-func (f *FExpr) Asc(opts ...OrderOption) *OrderBy          { return NewOrderBy(f, false, opts...) }
-func (f *FExpr) Desc(opts ...OrderOption) *OrderBy         { return NewOrderBy(f, true, opts...) }
-func (f *FExpr) Negate() *NegatedExpression                { return NotExpr(f) }
-func (f *FExpr) String() string                            { return fmt.Sprintf("F(%s)", f.Name) }
+func (f *FExpr) Add(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "+", asExpression(rhs))
+}
+func (f *FExpr) Sub(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "-", asExpression(rhs))
+}
+func (f *FExpr) Mul(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "*", asExpression(rhs))
+}
+func (f *FExpr) Div(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "/", asExpression(rhs))
+}
+func (f *FExpr) Mod(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "%%", asExpression(rhs))
+}
+func (f *FExpr) Pow(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "**", asExpression(rhs))
+}
+func (f *FExpr) BitAnd(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "&", asExpression(rhs))
+}
+func (f *FExpr) BitOr(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "|", asExpression(rhs))
+}
+func (f *FExpr) BitXor(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "^", asExpression(rhs))
+}
+func (f *FExpr) BitLeftShift(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "<<", asExpression(rhs))
+}
+func (f *FExpr) BitRightShift(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, ">>", asExpression(rhs))
+}
+func (f *FExpr) Asc(opts ...OrderOption) *OrderBy  { return NewOrderBy(f, false, opts...) }
+func (f *FExpr) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, opts...) }
+func (f *FExpr) Negate() *NegatedExpression        { return NotExpr(f) }
+func (f *FExpr) String() string                    { return fmt.Sprintf("F(%s)", f.Name) }
 
 func (f *FExpr) Equal(other any) bool {
 	o, ok := other.(*FExpr)
@@ -636,7 +681,7 @@ func newSliceRangeExpr(lhs Expression, start, stop, step *int) *SliceExpr {
 	return &SliceExpr{LHS: lhs, Start: sVal, HasStop: false}
 }
 
-func (s *SliceExpr) Index(idx int) *SliceExpr         { return newSliceIndexExpr(s, idx) }
+func (s *SliceExpr) Index(idx int) *SliceExpr { return newSliceIndexExpr(s, idx) }
 func (s *SliceExpr) Slice(start, stop int) *SliceExpr {
 	var ePtr *int
 	st := start
@@ -661,10 +706,12 @@ func (s *SliceExpr) SetSourceExpressions(exprs []Expression) {
 		s.LHS = exprs[0]
 	}
 }
-func (s *SliceExpr) ContainsAggregate() bool        { return s.LHS != nil && s.LHS.ContainsAggregate() }
-func (s *SliceExpr) ContainsOverClause() bool       { return s.LHS != nil && s.LHS.ContainsOverClause() }
-func (s *SliceExpr) ContainsColumnReferences() bool { return s.LHS != nil && s.LHS.ContainsColumnReferences() }
-func (s *SliceExpr) IsSummary() bool                { return s.LHS != nil && s.LHS.IsSummary() }
+func (s *SliceExpr) ContainsAggregate() bool  { return s.LHS != nil && s.LHS.ContainsAggregate() }
+func (s *SliceExpr) ContainsOverClause() bool { return s.LHS != nil && s.LHS.ContainsOverClause() }
+func (s *SliceExpr) ContainsColumnReferences() bool {
+	return s.LHS != nil && s.LHS.ContainsColumnReferences()
+}
+func (s *SliceExpr) IsSummary() bool { return s.LHS != nil && s.LHS.IsSummary() }
 func (s *SliceExpr) GetGroupByCols() []*Col {
 	if s.LHS == nil {
 		return nil
@@ -863,7 +910,7 @@ func (o *OuterRefExpr) AsSQL(*SQLCompiler, backend.Backend) (string, []any, erro
 	return "", nil, dberr.NewFieldError(fmt.Sprintf("OuterRef(%q) can only be used inside a Subquery", o.Name), nil)
 }
 func (o *OuterRefExpr) RelabeledClone(map[string]string) Expression { return o.Clone() }
-func (o *OuterRefExpr) Clone() Expression                          { cp := *o; return &cp }
+func (o *OuterRefExpr) Clone() Expression                           { cp := *o; return &cp }
 
 // ResolvedOuterRef is an OuterRef bound to a subquery pending resolution against the outer query.
 type ResolvedOuterRef struct {
@@ -896,7 +943,7 @@ func (r *ResolvedOuterRef) AsSQL(*SQLCompiler, backend.Backend) (string, []any, 
 	return "", nil, dberr.NewFieldError("This queryset contains a reference to an outer query and may only be used in a subquery.", nil)
 }
 func (r *ResolvedOuterRef) RelabeledClone(map[string]string) Expression { return r.Clone() }
-func (r *ResolvedOuterRef) Clone() Expression                          { cp := *r; return &cp }
+func (r *ResolvedOuterRef) Clone() Expression                           { cp := *r; return &cp }
 
 // --- CombinedExpression ---
 
@@ -938,9 +985,13 @@ func (c *CombinedExpression) ContainsOverClause() bool {
 func (c *CombinedExpression) ContainsColumnReferences() bool {
 	return anySourceContainsCols(c.GetSourceExpressions())
 }
-func (c *CombinedExpression) IsSummary() bool        { return anySourceIsSummary(c.GetSourceExpressions()) }
-func (c *CombinedExpression) GetGroupByCols() []*Col { return collectGroupByCols(c.GetSourceExpressions()) }
-func (c *CombinedExpression) AllowedDefault() bool   { return allSourcesAllowedDefault(c.GetSourceExpressions()) }
+func (c *CombinedExpression) IsSummary() bool { return anySourceIsSummary(c.GetSourceExpressions()) }
+func (c *CombinedExpression) GetGroupByCols() []*Col {
+	return collectGroupByCols(c.GetSourceExpressions())
+}
+func (c *CombinedExpression) AllowedDefault() bool {
+	return allSourcesAllowedDefault(c.GetSourceExpressions())
+}
 
 func (c *CombinedExpression) GetOutputField() (Field, error) {
 	if c.OutputField != nil {
@@ -1246,11 +1297,17 @@ func (e *ExpressionWrapper) Conditional() bool {
 	}
 	return e.OutputField != nil && e.OutputField.InternalType() == "BooleanField"
 }
-func (e *ExpressionWrapper) ContainsAggregate() bool        { return e.Expr != nil && e.Expr.ContainsAggregate() }
-func (e *ExpressionWrapper) ContainsOverClause() bool       { return e.Expr != nil && e.Expr.ContainsOverClause() }
-func (e *ExpressionWrapper) ContainsColumnReferences() bool { return e.Expr != nil && e.Expr.ContainsColumnReferences() }
-func (e *ExpressionWrapper) IsSummary() bool                { return e.Expr != nil && e.Expr.IsSummary() }
-func (e *ExpressionWrapper) AllowedDefault() bool           { return IsAllowedDefault(e.Expr) }
+func (e *ExpressionWrapper) ContainsAggregate() bool {
+	return e.Expr != nil && e.Expr.ContainsAggregate()
+}
+func (e *ExpressionWrapper) ContainsOverClause() bool {
+	return e.Expr != nil && e.Expr.ContainsOverClause()
+}
+func (e *ExpressionWrapper) ContainsColumnReferences() bool {
+	return e.Expr != nil && e.Expr.ContainsColumnReferences()
+}
+func (e *ExpressionWrapper) IsSummary() bool      { return e.Expr != nil && e.Expr.IsSummary() }
+func (e *ExpressionWrapper) AllowedDefault() bool { return IsAllowedDefault(e.Expr) }
 func (e *ExpressionWrapper) GetGroupByCols() []*Col {
 	if e.Expr == nil {
 		return nil
@@ -1333,11 +1390,11 @@ func (e *ExpressionWrapper) Clone() Expression {
 // Func represents a SQL function call (Django's Func).
 type Func struct {
 	BaseExpression
-	Function         string
-	Template         string // default "%(function)s(%(expressions)s)"
-	ArgJoiner        string // default ", "
-	Expressions      []Expression
-	Extra            map[string]string
+	Function           string
+	Template           string // default "%(function)s(%(expressions)s)"
+	ArgJoiner          string // default ", "
+	Expressions        []Expression
+	Extra              map[string]string
 	WindowCompatible   bool
 	ForceAggregate     bool
 	DisallowedDefault  bool
@@ -1366,19 +1423,31 @@ func NewFunc(function string, args ...any) *Func {
 
 func (f *Func) Asc(opts ...OrderOption) *OrderBy  { return NewOrderBy(f, false, opts...) }
 func (f *Func) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, opts...) }
-func (f *Func) Add(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "+", asExpression(rhs)) }
-func (f *Func) Sub(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "-", asExpression(rhs)) }
-func (f *Func) Mul(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "*", asExpression(rhs)) }
-func (f *Func) Div(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "/", asExpression(rhs)) }
-func (f *Func) Mod(rhs any) *CombinedExpression   { return NewCombinedExpression(f, "%%", asExpression(rhs)) }
+func (f *Func) Add(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "+", asExpression(rhs))
+}
+func (f *Func) Sub(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "-", asExpression(rhs))
+}
+func (f *Func) Mul(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "*", asExpression(rhs))
+}
+func (f *Func) Div(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "/", asExpression(rhs))
+}
+func (f *Func) Mod(rhs any) *CombinedExpression {
+	return NewCombinedExpression(f, "%%", asExpression(rhs))
+}
 
-func (f *Func) GetSourceExpressions() []Expression        { return f.Expressions }
-func (f *Func) SetSourceExpressions(exprs []Expression)   { f.Expressions = exprs }
-func (f *Func) ContainsAggregate() bool                   { return f.ForceAggregate || anySourceContainsAggregate(f.Expressions) }
-func (f *Func) ContainsOverClause() bool                  { return anySourceContainsOver(f.Expressions) }
-func (f *Func) ContainsColumnReferences() bool            { return anySourceContainsCols(f.Expressions) }
-func (f *Func) IsSummary() bool                           { return anySourceIsSummary(f.Expressions) }
-func (f *Func) GetGroupByCols() []*Col                    { return collectGroupByCols(f.Expressions) }
+func (f *Func) GetSourceExpressions() []Expression      { return f.Expressions }
+func (f *Func) SetSourceExpressions(exprs []Expression) { f.Expressions = exprs }
+func (f *Func) ContainsAggregate() bool {
+	return f.ForceAggregate || anySourceContainsAggregate(f.Expressions)
+}
+func (f *Func) ContainsOverClause() bool       { return anySourceContainsOver(f.Expressions) }
+func (f *Func) ContainsColumnReferences() bool { return anySourceContainsCols(f.Expressions) }
+func (f *Func) IsSummary() bool                { return anySourceIsSummary(f.Expressions) }
+func (f *Func) GetGroupByCols() []*Col         { return collectGroupByCols(f.Expressions) }
 func (f *Func) AllowedDefault() bool {
 	return !f.DisallowedDefault && allSourcesAllowedDefault(f.Expressions)
 }
@@ -1553,11 +1622,13 @@ func (w *When) SetSourceExpressions(exprs []Expression) {
 		w.Then = exprs[1]
 	}
 }
-func (w *When) ContainsAggregate() bool        { return anySourceContainsAggregate(w.GetSourceExpressions()) }
-func (w *When) ContainsOverClause() bool       { return anySourceContainsOver(w.GetSourceExpressions()) }
-func (w *When) ContainsColumnReferences() bool { return anySourceContainsCols(w.GetSourceExpressions()) }
-func (w *When) IsSummary() bool                { return anySourceIsSummary(w.GetSourceExpressions()) }
-func (w *When) GetGroupByCols() []*Col         { return collectGroupByCols(w.GetSourceExpressions()) }
+func (w *When) ContainsAggregate() bool  { return anySourceContainsAggregate(w.GetSourceExpressions()) }
+func (w *When) ContainsOverClause() bool { return anySourceContainsOver(w.GetSourceExpressions()) }
+func (w *When) ContainsColumnReferences() bool {
+	return anySourceContainsCols(w.GetSourceExpressions())
+}
+func (w *When) IsSummary() bool        { return anySourceIsSummary(w.GetSourceExpressions()) }
+func (w *When) GetGroupByCols() []*Col { return collectGroupByCols(w.GetSourceExpressions()) }
 func (w *When) AllowedDefault() bool {
 	if !IsAllowedDefault(w.Then) {
 		return false
@@ -1733,11 +1804,13 @@ func (c *Case) SetSourceExpressions(exprs []Expression) {
 	c.Default = def
 }
 
-func (c *Case) ContainsAggregate() bool        { return anySourceContainsAggregate(c.GetSourceExpressions()) }
-func (c *Case) ContainsOverClause() bool       { return anySourceContainsOver(c.GetSourceExpressions()) }
-func (c *Case) ContainsColumnReferences() bool { return anySourceContainsCols(c.GetSourceExpressions()) }
-func (c *Case) AllowedDefault() bool           { return allSourcesAllowedDefault(c.GetSourceExpressions()) }
-func (c *Case) IsSummary() bool                { return anySourceIsSummary(c.GetSourceExpressions()) }
+func (c *Case) ContainsAggregate() bool  { return anySourceContainsAggregate(c.GetSourceExpressions()) }
+func (c *Case) ContainsOverClause() bool { return anySourceContainsOver(c.GetSourceExpressions()) }
+func (c *Case) ContainsColumnReferences() bool {
+	return anySourceContainsCols(c.GetSourceExpressions())
+}
+func (c *Case) AllowedDefault() bool { return allSourcesAllowedDefault(c.GetSourceExpressions()) }
+func (c *Case) IsSummary() bool      { return anySourceIsSummary(c.GetSourceExpressions()) }
 func (c *Case) GetGroupByCols() []*Col {
 	if len(c.Cases) == 0 {
 		if c.Default == nil {
@@ -1882,11 +1955,21 @@ func (c *Case) Clone() Expression {
 	return &cp
 }
 
-func (c *Case) Add(rhs any) *CombinedExpression { return NewCombinedExpression(c, "+", asExpression(rhs)) }
-func (c *Case) Sub(rhs any) *CombinedExpression { return NewCombinedExpression(c, "-", asExpression(rhs)) }
-func (c *Case) Mul(rhs any) *CombinedExpression { return NewCombinedExpression(c, "*", asExpression(rhs)) }
-func (c *Case) Div(rhs any) *CombinedExpression { return NewCombinedExpression(c, "/", asExpression(rhs)) }
-func (c *Case) Mod(rhs any) *CombinedExpression { return NewCombinedExpression(c, "%%", asExpression(rhs)) }
+func (c *Case) Add(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "+", asExpression(rhs))
+}
+func (c *Case) Sub(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "-", asExpression(rhs))
+}
+func (c *Case) Mul(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "*", asExpression(rhs))
+}
+func (c *Case) Div(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "/", asExpression(rhs))
+}
+func (c *Case) Mod(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "%%", asExpression(rhs))
+}
 
 func hashQItem(h io.Writer, item QItem) {
 	switch v := item.(type) {
@@ -2120,10 +2203,18 @@ func (s *Subquery) Clone() Expression {
 	return &cp
 }
 
-func (s *Subquery) Add(rhs any) *CombinedExpression { return NewCombinedExpression(s, "+", asExpression(rhs)) }
-func (s *Subquery) Sub(rhs any) *CombinedExpression { return NewCombinedExpression(s, "-", asExpression(rhs)) }
-func (s *Subquery) Mul(rhs any) *CombinedExpression { return NewCombinedExpression(s, "*", asExpression(rhs)) }
-func (s *Subquery) Div(rhs any) *CombinedExpression { return NewCombinedExpression(s, "/", asExpression(rhs)) }
+func (s *Subquery) Add(rhs any) *CombinedExpression {
+	return NewCombinedExpression(s, "+", asExpression(rhs))
+}
+func (s *Subquery) Sub(rhs any) *CombinedExpression {
+	return NewCombinedExpression(s, "-", asExpression(rhs))
+}
+func (s *Subquery) Mul(rhs any) *CombinedExpression {
+	return NewCombinedExpression(s, "*", asExpression(rhs))
+}
+func (s *Subquery) Div(rhs any) *CombinedExpression {
+	return NewCombinedExpression(s, "/", asExpression(rhs))
+}
 
 func (s *Subquery) Equal(other any) bool {
 	o, ok := other.(*Subquery)
@@ -2336,9 +2427,11 @@ func (o *OrderBy) SetSourceExpressions(exprs []Expression) {
 		o.Expr = exprs[0]
 	}
 }
-func (o *OrderBy) ContainsAggregate() bool        { return o.Expr != nil && o.Expr.ContainsAggregate() }
-func (o *OrderBy) ContainsOverClause() bool       { return o.Expr != nil && o.Expr.ContainsOverClause() }
-func (o *OrderBy) ContainsColumnReferences() bool { return o.Expr != nil && o.Expr.ContainsColumnReferences() }
+func (o *OrderBy) ContainsAggregate() bool  { return o.Expr != nil && o.Expr.ContainsAggregate() }
+func (o *OrderBy) ContainsOverClause() bool { return o.Expr != nil && o.Expr.ContainsOverClause() }
+func (o *OrderBy) ContainsColumnReferences() bool {
+	return o.Expr != nil && o.Expr.ContainsColumnReferences()
+}
 func (o *OrderBy) GetGroupByCols() []*Col {
 	if o.Expr == nil {
 		return nil
@@ -2546,7 +2639,7 @@ func (s *Star) AsSQL(_ *SQLCompiler, _ backend.Backend) (string, []any, error) {
 	return "*", nil, nil
 }
 func (s *Star) RelabeledClone(map[string]string) Expression { return s }
-func (s *Star) Clone() Expression                          { return &Star{} }
+func (s *Star) Clone() Expression                           { return &Star{} }
 
 // --- DatabaseDefault ---
 
@@ -2572,7 +2665,9 @@ func (d *DatabaseDefault) ResolveExpression(q *Query, allowJoins bool, reuse map
 }
 func (d *DatabaseDefault) AsSQL(_ *SQLCompiler, b backend.Backend) (string, []any, error) {
 	if b != nil && !b.Features().SupportsDefaultKeywordInInsert() && d.Field != nil && d.Field.HasDBDefault() {
-		if resolver, ok := d.Field.(interface{ DBDefaultSQLForBackend(backend.Backend) (string, error) }); ok {
+		if resolver, ok := d.Field.(interface {
+			DBDefaultSQLForBackend(backend.Backend) (string, error)
+		}); ok {
 			sqlStr, err := resolver.DBDefaultSQLForBackend(b)
 			if err != nil {
 				return "", nil, err
@@ -2615,10 +2710,16 @@ func (n *NegatedExpression) SetSourceExpressions(exprs []Expression) {
 		n.Inner = exprs[0]
 	}
 }
-func (n *NegatedExpression) ContainsAggregate() bool        { return n.Inner != nil && n.Inner.ContainsAggregate() }
-func (n *NegatedExpression) ContainsOverClause() bool       { return n.Inner != nil && n.Inner.ContainsOverClause() }
-func (n *NegatedExpression) ContainsColumnReferences() bool { return n.Inner != nil && n.Inner.ContainsColumnReferences() }
-func (n *NegatedExpression) IsSummary() bool                { return n.Inner != nil && n.Inner.IsSummary() }
+func (n *NegatedExpression) ContainsAggregate() bool {
+	return n.Inner != nil && n.Inner.ContainsAggregate()
+}
+func (n *NegatedExpression) ContainsOverClause() bool {
+	return n.Inner != nil && n.Inner.ContainsOverClause()
+}
+func (n *NegatedExpression) ContainsColumnReferences() bool {
+	return n.Inner != nil && n.Inner.ContainsColumnReferences()
+}
+func (n *NegatedExpression) IsSummary() bool { return n.Inner != nil && n.Inner.IsSummary() }
 func (n *NegatedExpression) GetGroupByCols() []*Col {
 	if n.Inner == nil {
 		return nil
@@ -2723,10 +2824,12 @@ func (el *ExpressionList) GetSourceExpressions() []Expression      { return el.E
 func (el *ExpressionList) SetSourceExpressions(exprs []Expression) { el.Expressions = exprs }
 func (el *ExpressionList) ContainsAggregate() bool                 { return anySourceContainsAggregate(el.Expressions) }
 func (el *ExpressionList) ContainsOverClause() bool                { return anySourceContainsOver(el.Expressions) }
-func (el *ExpressionList) ContainsColumnReferences() bool          { return anySourceContainsCols(el.Expressions) }
-func (el *ExpressionList) IsSummary() bool                         { return anySourceIsSummary(el.Expressions) }
-func (el *ExpressionList) GetGroupByCols() []*Col                  { return collectGroupByCols(el.Expressions) }
-func (el *ExpressionList) AllowedDefault() bool                    { return allSourcesAllowedDefault(el.Expressions) }
+func (el *ExpressionList) ContainsColumnReferences() bool {
+	return anySourceContainsCols(el.Expressions)
+}
+func (el *ExpressionList) IsSummary() bool        { return anySourceIsSummary(el.Expressions) }
+func (el *ExpressionList) GetGroupByCols() []*Col { return collectGroupByCols(el.Expressions) }
+func (el *ExpressionList) AllowedDefault() bool   { return allSourcesAllowedDefault(el.Expressions) }
 
 func (el *ExpressionList) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	resolved := make([]Expression, len(el.Expressions))
