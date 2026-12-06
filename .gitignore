@@ -6,3 +6,4 @@ python/.venv/
 *.sqlite3
 bin/
 .DS_Store
+.worktrees/
