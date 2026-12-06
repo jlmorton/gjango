@@ -1163,7 +1163,12 @@ func collectAncestorFields(rm *resolvedModel, allByLabel map[string]*resolvedMod
 
 func isInheritedField(rm *resolvedModel, f *ir.FieldIR) bool {
 	if f.Relation != nil && f.Relation.ParentLink {
-		return false
+		// Direct parent links belong to this model; ancestor parent links are inherited.
+		for _, linkName := range rm.IR.Parents {
+			if linkName == f.Name {
+				return false
+			}
+		}
 	}
 	_, ok := rm.AncestorFields[f.Name]
 	return ok
