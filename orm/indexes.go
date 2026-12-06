@@ -206,16 +206,24 @@ func (idx IndexDef) Clone() IndexDef {
 
 // Equal reports whether idx and other define the same index specification.
 func (idx IndexDef) Equal(other IndexDef) bool {
-	return idx.Name == other.Name &&
-		idx.DBTablespace == other.DBTablespace &&
-		idx.Unique == other.Unique &&
-		idx.Type == other.Type &&
-		idx.EffectiveSuffix() == other.EffectiveSuffix() &&
-		reflect.DeepEqual(idx.Fields, other.Fields) &&
-		reflect.DeepEqual(idx.Include, other.Include) &&
-		reflect.DeepEqual(idx.OpClasses, other.OpClasses) &&
-		reflect.DeepEqual(idx.Condition, other.Condition) &&
-		reflect.DeepEqual(idx.Expressions, other.Expressions)
+	if idx.Name != other.Name ||
+		idx.DBTablespace != other.DBTablespace ||
+		idx.Unique != other.Unique ||
+		idx.Type != other.Type ||
+		idx.EffectiveSuffix() != other.EffectiveSuffix() ||
+		!reflect.DeepEqual(idx.Fields, other.Fields) ||
+		!reflect.DeepEqual(idx.Include, other.Include) ||
+		!reflect.DeepEqual(idx.OpClasses, other.OpClasses) ||
+		!reflect.DeepEqual(idx.Condition, other.Condition) ||
+		len(idx.Expressions) != len(other.Expressions) {
+		return false
+	}
+	for i := range idx.Expressions {
+		if !lookupArgEqual(idx.Expressions[i], other.Expressions[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // Deconstruct returns ("django.db.models.Index", args, kwargs) matching Django's Index.deconstruct.

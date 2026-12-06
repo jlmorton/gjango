@@ -1084,7 +1084,7 @@ func (q *Query) SetupJoins(names []string, opts *ModelMeta, alias string, canReu
 			GenericSourceMeta: step.GenericSourceMeta,
 		}
 		var reuseSet map[string]struct{}
-		if (step.M2M || !step.Direct) && step.FilteredRelation == nil {
+		if (step.M2M || (!step.Direct && !step.SingleValued)) && step.FilteredRelation == nil {
 			reuseSet = canReuse
 		}
 		curAlias = q.Join(conn, reuseSet)

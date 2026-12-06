@@ -145,7 +145,11 @@ func (c *SQLCompiler) PreSQLSetup(withColAliases bool) ([]SelectItem, []OrderByI
 	if c.Query.Distinct && len(c.Query.DistinctFields) == 0 && len(orderBy) > 0 && c.Query.Combinator == "" && !c.Query.IsSummaryOnly {
 		probe := NewSQLCompiler(c.Query, c.Backend)
 		seenSel := make(map[string]struct{}, len(sel))
+		seenAliases := make(map[string]struct{}, len(sel))
 		for _, item := range sel {
+			if item.ColAlias != "" {
+				seenAliases[item.ColAlias] = struct{}{}
+			}
 			if item.Expr != nil {
 				if fp, ok := c.exprFingerprint(item.Expr); ok {
 					seenSel[fp] = struct{}{}
@@ -153,6 +157,10 @@ func (c *SQLCompiler) PreSQLSetup(withColAliases bool) ([]SelectItem, []OrderByI
 					seenSel[s+"|"+fmt.Sprintf("%#v", p)] = struct{}{}
 				}
 			}
+		}
+		qn := func(s string) string { return `"` + s + `"` }
+		if c.Backend != nil {
+			qn = c.Backend.Operations().QuoteName
 		}
 		for _, ob := range orderBy {
 			if ob.Expr == nil {
@@ -170,6 +178,27 @@ func (c *SQLCompiler) PreSQLSetup(withColAliases bool) ([]SelectItem, []OrderByI
 			}
 			if _, isVal := inner.(*Value); isVal {
 				continue
+			}
+			if raw, isRaw := inner.(*RawSQL); isRaw && len(c.Query.ExtraSelect) > 0 {
+				matchedExtra := ""
+				for _, k := range c.Query.ExtraSelectOrder {
+					if raw.SQL == qn(k) || raw.SQL == k {
+						matchedExtra = k
+						break
+					}
+				}
+				if matchedExtra != "" {
+					if _, exists := seenAliases[matchedExtra]; !exists {
+						seenAliases[matchedExtra] = struct{}{}
+						es := c.Query.ExtraSelect[matchedExtra]
+						sel = append(sel, SelectItem{
+							Expr:     NewRawSQL(es.SQL, es.Params),
+							ColAlias: matchedExtra,
+							Hidden:   true,
+						})
+					}
+					continue
+				}
 			}
 			var key string
 			if fp, ok := c.exprFingerprint(inner); ok {
@@ -1440,7 +1469,7 @@ func (c *SQLCompiler) getDistinct() ([]string, []any, error) {
 	var result []string
 	var params []any
 	for _, name := range q.DistinctFields {
-		if ann, ok := q.Annotations[name]; ok {
+		if ann, ok := q.Annotations[name]; ok && (q.AnnotationMask == nil || q.AnnotationMask[name]) {
 			sqlStr, p, err := c.Compile(ann)
 			if err != nil {
 				return nil, nil, err
@@ -1623,32 +1652,6 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		params = append(params, exprParams...)
 	}
 	c.recordSelectParams = false
-	if q.Distinct && len(q.DistinctFields) == 0 && q.ValuesMode && len(q.ExtraSelect) > 0 && len(orderBy) > 0 {
-		qn := c.Backend.Operations().QuoteName
-		selectedNames := make(map[string]struct{}, len(q.ValuesSelect))
-		for _, vs := range q.ValuesSelect {
-			selectedNames[vs] = struct{}{}
-		}
-		for _, rawOrd := range q.OrderBy {
-			s, ok := rawOrd.(string)
-			if !ok {
-				continue
-			}
-			name := strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
-			if _, already := selectedNames[name]; already {
-				continue
-			}
-			if es, ok := q.ExtraSelect[name]; ok {
-				esSQL, esParams, err := c.Compile(NewRawSQL(es.SQL, es.Params))
-				if err != nil {
-					return "", nil, err
-				}
-				selectSQLs = append(selectSQLs, fmt.Sprintf("%s AS %s", esSQL, qn(name)))
-				params = append(params, esParams...)
-				selectedNames[name] = struct{}{}
-			}
-		}
-	}
 
 	var result []string
 	result = append(result, "SELECT")

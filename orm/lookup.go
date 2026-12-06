@@ -254,13 +254,6 @@ func IsNull(lhs Expression, rhs any) *IsNullLookup {
 	return newIsNullLookup(lhs, rhs)
 }
 
-// StartsWith constructs a StartsWith(lhs, rhs) lookup expression.
-func StartsWith(lhs, rhs any) *BuiltinLookup {
-	l := newBuiltinLookup("startswith", wrapLookupLHS(lhs), rhs)
-	l.TypeTag = "StartsWith"
-	return l
-}
-
 // YearLookupExpr represents Django's base YearLookup class.
 type YearLookupExpr struct {
 	BuiltinLookup
@@ -387,11 +380,18 @@ func (l *BuiltinLookup) GetGroupByCols() []*Col {
 	return cols
 }
 
+func effectiveDBAlias(q *Query) string {
+	if q == nil || q.UsingAlias == "" {
+		return "default"
+	}
+	return q.UsingAlias
+}
+
 func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Subquery, error) {
 	if subq == nil {
 		return nil, dberr.NewFieldError("Subquery has nil Query", nil)
 	}
-	if outer != nil && subq.UsingAlias != "" && subq.UsingAlias != outer.UsingAlias {
+	if outer != nil && effectiveDBAlias(subq) != effectiveDBAlias(outer) {
 		return nil, dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
 	}
 	if lookupName == "exact" && subq.IsSliced() {
@@ -560,6 +560,14 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 		return nil, nil
 	}
 	if l.Lhs != nil {
+		if col, isCol := l.Lhs.(*Col); isCol && col.Target != nil {
+			if fk, ok := col.Target.(*ForeignKey); ok {
+				return fk.GetDBPrepValue(val, b, false)
+			}
+			if o2o, ok := col.Target.(*OneToOneField); ok {
+				return o2o.GetDBPrepValue(val, b, false)
+			}
+		}
 		outField, err := l.Lhs.GetOutputField()
 		if err == nil && outField != nil {
 			if fk, ok := outField.(*ForeignKey); ok {
@@ -2547,7 +2555,7 @@ func (l *TupleLookup) validateAndPrep(outer *Query) {
 			l.err = dberr.NewFieldError("Subquery has nil Query", nil)
 			return
 		}
-		if outer != nil && subq.UsingAlias != "" && subq.UsingAlias != outer.UsingAlias {
+		if outer != nil && effectiveDBAlias(subq) != effectiveDBAlias(outer) {
 			l.err = dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
 			return
 		}

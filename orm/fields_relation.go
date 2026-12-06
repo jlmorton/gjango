@@ -1106,6 +1106,13 @@ func (f *OneToOneField) GetTransform(name string) (TransformConstructor, bool) {
 	return f.defaultTransformFor("OneToOneField", name)
 }
 func (f *OneToOneField) Clone() Field         { cp := *f; return &cp }
+func (f *OneToOneField) GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	paths := f.ForeignKey.GetReversePathInfo(filteredRelation)
+	for i := range paths {
+		paths[i].SingleValued = true
+	}
+	return paths
+}
 
 // --- ManyToManyField ---
 
@@ -1446,6 +1453,16 @@ type OneToOneRel struct {
 
 func (r *OneToOneRel) IsOneToOne() bool { return true }
 func (r *OneToOneRel) IsMultiple() bool { return false }
+func (r *OneToOneRel) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	if r.FieldRel == nil {
+		return nil
+	}
+	paths := r.FieldRel.GetReversePathInfo(filteredRelation)
+	for i := range paths {
+		paths[i].SingleValued = true
+	}
+	return paths
+}
 
 // ManyToManyRel represents the reverse side of a ManyToManyField on the target model.
 type ManyToManyRel struct {
