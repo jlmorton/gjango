@@ -494,7 +494,13 @@ func (c *CombinedExpression) AsSQL(compiler *SQLCompiler, b backend.Backend) (st
 	if conn == "%%" {
 		conn = "%"
 	}
-	return fmt.Sprintf("(%s %s %s)", lhsSQL, conn, rhsSQL), params, nil
+	sqlStr := fmt.Sprintf("(%s %s %s)", lhsSQL, conn, rhsSQL)
+	if b != nil && b.Vendor() == "sqlite" {
+		if outF, err := c.GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DecimalField" {
+			sqlStr = fmt.Sprintf("CAST(%s AS NUMERIC)", sqlStr)
+		}
+	}
+	return sqlStr, params, nil
 }
 
 func (c *CombinedExpression) RelabeledClone(changeMap map[string]string) Expression {
