@@ -250,8 +250,15 @@ func Now() *Func {
 		Function:       "CURRENT_TIMESTAMP",
 	}
 	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-		if b != nil && b.Vendor() == "postgresql" {
-			return "STATEMENT_TIMESTAMP()", nil, nil
+		if b != nil {
+			switch b.Vendor() {
+			case "postgresql":
+				return "STATEMENT_TIMESTAMP()", nil, nil
+			case "sqlite":
+				return "STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')", nil, nil
+			case "mysql":
+				return "CURRENT_TIMESTAMP(6)", nil, nil
+			}
 		}
 		return "CURRENT_TIMESTAMP", nil, nil
 	}

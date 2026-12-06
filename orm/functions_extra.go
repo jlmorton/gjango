@@ -682,13 +682,20 @@ func Extract(expr any, lookupName string, tz ...*time.Location) *Func {
 			if explicitTZ != nil {
 				return "", nil, dberr.NewFieldError("tzinfo can only be used with DateTimeField.", nil)
 			}
-			sqlStr, params, err = ops.TimeExtractSQL(lookup, lhsSQL, lhsParams)
+			targetSQL := lhsSQL
+			if b.Vendor() == "postgresql" && lookup == "day" {
+				targetSQL = fmt.Sprintf("JUSTIFY_HOURS(%s)", lhsSQL)
+			}
+			sqlStr, params, err = ops.TimeExtractSQL(lookup, targetSQL, lhsParams)
 		default:
 			tzName := extractTZName(tz, compiler)
 			sqlStr, params, err = ops.DatetimeExtractSQL(lookup, lhsSQL, lhsParams, tzName)
 		}
 		if err != nil {
 			return "", nil, err
+		}
+		if b != nil && b.Vendor() == "postgresql" && lookup == "second" {
+			sqlStr = fmt.Sprintf("(%s)::integer", sqlStr)
 		}
 		sqlStr = compiler.RewriteOperationPlaceholders(sqlStr, len(params)-len(lhsParams))
 		return sqlStr, params, nil
