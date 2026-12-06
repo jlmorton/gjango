@@ -50,6 +50,29 @@ func WithOnDelete(od types.OnDelete) RelationOption {
 	}
 }
 
+// WithOnDeleteSet configures ON DELETE SET(valOrFn), accepting either a static
+// value or a func() any factory.
+func WithOnDeleteSet(valOrFn any) RelationOption {
+	return func(v any) {
+		apply := func(fk *ForeignKey) {
+			fk.OnDelete = types.SET
+			if fn, ok := valOrFn.(func() any); ok {
+				fk.OnDeleteSetFunc = fn
+				fk.OnDeleteSetVal = nil
+			} else {
+				fk.OnDeleteSetVal = valOrFn
+				fk.OnDeleteSetFunc = nil
+			}
+		}
+		switch f := v.(type) {
+		case *ForeignKey:
+			apply(f)
+		case *OneToOneField:
+			apply(&f.ForeignKey)
+		}
+	}
+}
+
 func WithToField(name string) RelationOption {
 	return func(v any) {
 		switch f := v.(type) {
@@ -187,12 +210,23 @@ type ForeignKey struct {
 	TargetField      Field
 	ToField          string
 	OnDelete         types.OnDelete
+	OnDeleteSetVal   any
+	OnDeleteSetFunc  func() any
 	RelatedName      string
 	RelatedQueryName string
 	DBConstraint     bool
 	ParentLink       bool
 	LimitChoicesTo   *QNode
 	RemoteRel        ReverseRelation
+}
+
+// EvalOnDeleteSet evaluates the value to assign for OnDelete == types.SET,
+// returning (val, isCallable).
+func (f *ForeignKey) EvalOnDeleteSet() (any, bool) {
+	if f.OnDeleteSetFunc != nil {
+		return f.OnDeleteSetFunc(), true
+	}
+	return f.OnDeleteSetVal, false
 }
 
 // NewForeignKey constructs a ForeignKey field.

@@ -388,6 +388,9 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			} else if strings.HasPrefix(fieldPath, "+") {
 				fieldPath = fieldPath[1:]
 			}
+			if q.Reversed {
+				desc = !desc
+			}
 			var resolved Expression
 			if ann, ok := q.Annotations[fieldPath]; ok {
 				resolved = NewRef(fieldPath, ann)
@@ -414,30 +417,35 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if err != nil {
 				return nil, err
 			}
-			sqlStr, params, err := c.Compile(res)
+			obRes := res.(*OrderBy)
+			if q.Reversed {
+				obRes = obRes.ReverseOrdering()
+			}
+			sqlStr, params, err := c.Compile(obRes)
 			if err != nil {
 				return nil, err
 			}
 			result = append(result, OrderByItem{
-				Expr:       res,
+				Expr:       obRes,
 				SQL:        sqlStr,
 				Params:     params,
-				Descending: res.(*OrderBy).Descending,
+				Descending: obRes.Descending,
 			})
 		case Expression:
 			res, err := v.ResolveExpression(q, true, nil, false, false)
 			if err != nil {
 				return nil, err
 			}
-			ob := NewOrderBy(res, false)
+			ob := NewOrderBy(res, q.Reversed)
 			sqlStr, params, err := c.Compile(ob)
 			if err != nil {
 				return nil, err
 			}
 			result = append(result, OrderByItem{
-				Expr:   ob,
-				SQL:    sqlStr,
-				Params: params,
+				Expr:       ob,
+				SQL:        sqlStr,
+				Params:     params,
+				Descending: q.Reversed,
 			})
 		default:
 			return nil, dberr.NewFieldError(fmt.Sprintf("unsupported OrderBy item %T", item), nil)
@@ -715,21 +723,38 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 	}
 	var parts []string
 	var params []any
+	var firstCompiler *SQLCompiler
 	useParens := c.Backend != nil && c.Backend.Features().SupportsParenthesesInCompound()
-	for _, sub := range q.CombinedQueries {
-		sc := NewSQLCompiler(sub, c.Backend)
+	for idx, sub := range q.CombinedQueries {
+		subQ := sub.Clone()
+		supportsSliceOrder := c.Backend != nil && c.Backend.Features().SupportsSlicingOrderingInCompound()
+		if !subQ.IsSliced() && !supportsSliceOrder {
+			subQ.ClearOrdering(true, true)
+		}
+		sc := NewSQLCompiler(subQ, c.Backend)
 		sc.ParamOffset = c.ParamCount
 		sc.ParamCount = c.ParamCount
-		sqlStr, p, err := sc.AsSQL(true, false)
+		sqlStr, p, err := sc.AsSQL(true, idx == 0)
 		if err == dberr.ErrEmptyResultSet {
+			if op == "INTERSECT" || op == "INTERSECT ALL" {
+				return "", nil, dberr.ErrEmptyResultSet
+			}
+			if (op == "EXCEPT" || op == "EXCEPT ALL") && idx == 0 {
+				return "", nil, dberr.ErrEmptyResultSet
+			}
 			continue
 		}
 		if err != nil {
 			return "", nil, err
 		}
+		if firstCompiler == nil {
+			firstCompiler = sc
+		}
 		c.ParamCount = sc.ParamCount
 		if useParens {
 			parts = append(parts, "("+sqlStr+")")
+		} else if subQ.IsSliced() && !supportsSliceOrder {
+			parts = append(parts, "SELECT * FROM ("+sqlStr+")")
 		} else {
 			parts = append(parts, sqlStr)
 		}
@@ -738,11 +763,32 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 	if len(parts) == 0 {
 		return "", nil, dberr.ErrEmptyResultSet
 	}
+	if firstCompiler != nil {
+		c.Select = firstCompiler.Select
+		c.KlassInfo = firstCompiler.KlassInfo
+		c.Annotations = firstCompiler.Annotations
+		c.ColCount = firstCompiler.ColCount
+	}
 	combined := strings.Join(parts, " "+op+" ")
-	if ob, err := c.GetOrderBy(); err == nil && len(ob) > 0 {
+	if ob, err := c.GetOrderBy(); err != nil {
+		return "", nil, err
+	} else if len(ob) > 0 {
 		obSQLs := make([]string, 0, len(ob))
 		for _, o := range ob {
-			obSQLs = append(obSQLs, o.SQL)
+			s := o.SQL
+			// Compound queries cannot reference table-qualified columns in trailing ORDER BY on SQLite/standard SQL.
+			if c.Backend == nil || c.Backend.Vendor() == "sqlite" {
+				if obExpr, ok := o.Expr.(*OrderBy); ok {
+					if col, ok := obExpr.Expr.(*Col); ok && col.Target != nil {
+						dir := "ASC"
+						if obExpr.Descending {
+							dir = "DESC"
+						}
+						s = c.Backend.Operations().QuoteName(col.Target.Column()) + " " + dir
+					}
+				}
+			}
+			obSQLs = append(obSQLs, s)
 			params = append(params, o.Params...)
 		}
 		combined += " ORDER BY " + strings.Join(obSQLs, ", ")
@@ -751,6 +797,9 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 		limit := int64(-1)
 		if q.HighMark != nil {
 			limit = *q.HighMark - q.LowMark
+			if limit < 0 {
+				limit = 0
+			}
 		}
 		if lo := c.Backend.Operations().LimitOffsetSQL(limit, q.LowMark); lo != "" {
 			combined += " " + lo
@@ -834,7 +883,11 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 	for i, f := range fields {
 		colNames[i] = qn(f.Column())
 	}
-	header := fmt.Sprintf("INSERT INTO %s (%s)", qn(meta.GetConcreteModel().DBTable), strings.Join(colNames, ", "))
+	insertVerb := "INSERT"
+	if iq.OnConflict == "ignore" && c.Backend != nil && c.Backend.Vendor() == "mysql" {
+		insertVerb = "INSERT IGNORE"
+	}
+	header := fmt.Sprintf("%s INTO %s (%s)", insertVerb, qn(meta.GetConcreteModel().DBTable), strings.Join(colNames, ", "))
 
 	var placeholderRows [][]string
 	var paramRows [][]any
@@ -877,6 +930,38 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 		}
 	}
 
+	var conflictSQL string
+	switch iq.OnConflict {
+	case "ignore":
+		if c.Backend == nil || c.Backend.Vendor() != "mysql" {
+			conflictSQL = " ON CONFLICT DO NOTHING"
+		}
+	case "update":
+		if c.Backend != nil && c.Backend.Vendor() == "mysql" {
+			sets := make([]string, 0, len(iq.UpdateFields))
+			for _, uf := range iq.UpdateFields {
+				col := qn(uf.Column())
+				sets = append(sets, fmt.Sprintf("%s = VALUES(%s)", col, col))
+			}
+			if len(sets) > 0 {
+				conflictSQL = " ON DUPLICATE KEY UPDATE " + strings.Join(sets, ", ")
+			}
+		} else {
+			uniqCols := make([]string, 0, len(iq.UniqueFields))
+			for _, uf := range iq.UniqueFields {
+				uniqCols = append(uniqCols, qn(uf.Column()))
+			}
+			sets := make([]string, 0, len(iq.UpdateFields))
+			for _, uf := range iq.UpdateFields {
+				col := qn(uf.Column())
+				sets = append(sets, fmt.Sprintf("%s = EXCLUDED.%s", col, col))
+			}
+			if len(uniqCols) > 0 && len(sets) > 0 {
+				conflictSQL = fmt.Sprintf(" ON CONFLICT (%s) DO UPDATE SET %s", strings.Join(uniqCols, ", "), strings.Join(sets, ", "))
+			}
+		}
+	}
+
 	var returningSQL string
 	if len(returningFields) > 0 && c.Backend.Features().CanReturnColumnsFromInsert() {
 		retCols := make([]string, len(returningFields))
@@ -896,13 +981,13 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 			valueTuples = append(valueTuples, fmt.Sprintf("(%s)", strings.Join(phRow, ", ")))
 			allParams = append(allParams, paramRows[i]...)
 		}
-		sqlStr := fmt.Sprintf("%s VALUES %s%s", header, strings.Join(valueTuples, ", "), returningSQL)
+		sqlStr := fmt.Sprintf("%s VALUES %s%s%s", header, strings.Join(valueTuples, ", "), conflictSQL, returningSQL)
 		return []backend.SQLFragment{{SQL: sqlStr, Args: allParams}}, nil
 	}
 
 	fragments := make([]backend.SQLFragment, len(placeholderRows))
 	for i, phRow := range placeholderRows {
-		sqlStr := fmt.Sprintf("%s VALUES (%s)%s", header, strings.Join(phRow, ", "), returningSQL)
+		sqlStr := fmt.Sprintf("%s VALUES (%s)%s%s", header, strings.Join(phRow, ", "), conflictSQL, returningSQL)
 		fragments[i] = backend.SQLFragment{SQL: sqlStr, Args: paramRows[i]}
 	}
 	return fragments, nil

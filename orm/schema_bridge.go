@@ -150,6 +150,15 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 			}
 			is.Where = compiled
 		}
+		for _, expr := range idx.Expressions {
+			compiled, err := compileDDLExpr(b, meta, expr)
+			if err != nil {
+				return spec, err
+			}
+			if compiled != "" {
+				is.Expressions = append(is.Expressions, compiled)
+			}
+		}
 		if is.Name == "" {
 			is.Name = fmt.Sprintf("%s_%s_idx", meta.DBTable, backend.NamesDigestLen(8, append([]string{meta.DBTable}, is.Columns...)...))
 		}
@@ -157,6 +166,24 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 	}
 
 	return spec, nil
+}
+
+func compileDDLExpr(b backend.Backend, meta *ModelMeta, expr Expression) (string, error) {
+	if expr == nil {
+		return "", nil
+	}
+	q := NewQuery(meta)
+	q.AliasCols = false
+	res, err := expr.ResolveExpression(q, false, nil, false, false)
+	if err != nil {
+		return "", err
+	}
+	compiler := NewSQLCompiler(q, b)
+	sqlStr, params, err := compiler.Compile(res)
+	if err != nil {
+		return "", err
+	}
+	return substituteDDLParams(b, sqlStr, params)
 }
 
 func compileDDLWhere(b backend.Backend, meta *ModelMeta, qNode *QNode) (string, error) {
@@ -173,20 +200,24 @@ func compileDDLWhere(b backend.Backend, meta *ModelMeta, qNode *QNode) (string, 
 	if err != nil {
 		return "", err
 	}
+	return substituteDDLParams(b, whereSQL, params)
+}
+
+func substituteDDLParams(b backend.Backend, sqlStr string, params []any) (string, error) {
 	if len(params) == 0 || b == nil {
-		return whereSQL, nil
+		return sqlStr, nil
 	}
 	editor := b.SchemaEditor(nil)
 	if editor == nil {
-		return whereSQL, nil
+		return sqlStr, nil
 	}
 	// Substitute placeholders sequentially with quoted SQL literals (DDL forbids bound parameters).
 	var sb strings.Builder
 	inQuote := false
 	paramIdx := 0
 	ph := b.Operations().Placeholder(1)
-	for i := 0; i < len(whereSQL); i++ {
-		ch := whereSQL[i]
+	for i := 0; i < len(sqlStr); i++ {
+		ch := sqlStr[i]
 		if ch == '\'' {
 			inQuote = !inQuote
 			sb.WriteByte(ch)
@@ -204,7 +235,7 @@ func compileDDLWhere(b backend.Backend, meta *ModelMeta, qNode *QNode) (string, 
 			}
 			if ph != "?" {
 				curPH := b.Operations().Placeholder(paramIdx + 1)
-				if strings.HasPrefix(whereSQL[i:], curPH) {
+				if strings.HasPrefix(sqlStr[i:], curPH) {
 					quoted, qErr := editor.QuoteValue(params[paramIdx])
 					if qErr != nil {
 						return "", qErr

@@ -48,6 +48,7 @@ type Query struct {
 	DistinctFields     []string
 	OrderBy            []any // string or Expression (*OrderBy, *RawSQL, etc.)
 	DefaultOrdering    bool
+	Reversed           bool
 	LowMark            int64
 	HighMark           *int64
 	GroupBy            []Expression
@@ -827,6 +828,9 @@ func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct
 		return nil, err
 	}
 	targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+	if len(joinList) > 1 {
+		q.PromoteJoins(joinList[1:])
+	}
 	if !allowJoins && len(joinList) > 1 {
 		return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
 	}
@@ -1275,6 +1279,52 @@ func (q *Query) ClearOrdering(force bool, clearDefault bool) {
 	}
 }
 
+// ClearLimits resets LowMark and HighMark.
+func (q *Query) ClearLimits() {
+	q.LowMark = 0
+	q.HighMark = nil
+}
+
+// IsSliced reports whether LowMark > 0 or HighMark != nil.
+func (q *Query) IsSliced() bool {
+	return q.LowMark > 0 || q.HighMark != nil
+}
+
+// CanFilter reports whether filters can still be added (not sliced).
+func (q *Query) CanFilter() bool {
+	return !q.IsSliced()
+}
+
+// HasFilters reports whether the query has any WHERE conditions.
+func (q *Query) HasFilters() bool {
+	return q.Where != nil && len(q.Where.Children) > 0
+}
+
+// HasOrdering reports whether the query has explicit or default ordering.
+func (q *Query) HasOrdering() bool {
+	if q.IsEmpty() {
+		return true
+	}
+	if len(q.OrderBy) > 0 {
+		return true
+	}
+	if q.DefaultOrdering && q.Model != nil && len(q.Model.Ordering) > 0 && !q.GroupByAll && len(q.GroupBy) == 0 {
+		return true
+	}
+	return false
+}
+
+// ClearDeferredLoading removes any defer()/only() field restrictions.
+func (q *Query) ClearDeferredLoading() {
+	q.DeferredLoading = DeferredLoadingState{}
+}
+
+// ClearSelectRelated clears select_related joins.
+func (q *Query) ClearSelectRelated() {
+	q.SelectRelated = nil
+	q.SelectRelatedAll = false
+}
+
 // SetLimits sets SQL OFFSET (low) and LIMIT (high - low) bounds, clamping to existing bounds.
 func (q *Query) SetLimits(low *int64, high *int64) {
 	if high != nil {
@@ -1366,7 +1416,10 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 				}
 			}
 		}
-		targets, finalAlias, _ := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+		targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+		if len(joinList) > 1 {
+			q.PromoteJoins(joinList[1:])
+		}
 		for _, t := range targets {
 			expr, err := joinInfo.TransformFunc(t, finalAlias)
 			if err != nil {
@@ -1503,6 +1556,9 @@ func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *t
 	}
 
 	if err := dq.AddAnnotation("datefield", truncFunc); err != nil {
+		return nil, err
+	}
+	if err := dq.AddFilter(fieldName+LookupSep+"isnull", false); err != nil {
 		return nil, err
 	}
 	dq.ValuesSelect = []string{"datefield"}

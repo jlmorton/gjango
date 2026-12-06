@@ -1,0 +1,2956 @@
+package orm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"iter"
+	"reflect"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/go-django-orm/go-django-orm/db/conn"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+const maxGetResults = 21
+
+// AnyQuerySet is the non-generic interface implemented by every QuerySet[T] so
+// Prefetch, subqueries, and related managers can operate uniformly across model types.
+type AnyQuerySet interface {
+	ModelMeta() *ModelMeta
+	RawQuery() *Query
+	DB() *conn.DB
+	PrefetchLookups() []*PrefetchSpec
+	CloneAny() AnyQuerySet
+	FetchModels(ctx context.Context) ([]Model, error)
+	FilterAny(args ...any) AnyQuerySet
+	OrderByAny(fields ...any) AnyQuerySet
+	UsingAny(aliasOrDB any) AnyQuerySet
+}
+
+// PrefetchSpec describes a prefetch_related lookup (with optional custom QuerySet and ToAttr).
+type PrefetchSpec struct {
+	PrefetchThrough string
+	PrefetchTo      string
+	Queryset        AnyQuerySet
+	ToAttr          string
+}
+
+// WithToAttr stores prefetched results in ToAttr (via ModelState.SetPrefetched / SetCachedField)
+// instead of the default relation cache name.
+func (p *PrefetchSpec) WithToAttr(toAttr string) *PrefetchSpec {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.ToAttr = toAttr
+	if toAttr != "" {
+		parts := strings.Split(cp.PrefetchThrough, LookupSep)
+		parts[len(parts)-1] = toAttr
+		cp.PrefetchTo = strings.Join(parts, LookupSep)
+	}
+	return &cp
+}
+
+func (p *PrefetchSpec) clone() *PrefetchSpec {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Queryset != nil {
+		cp.Queryset = p.Queryset.CloneAny()
+	}
+	return &cp
+}
+
+// prefetchRunner is initialized by prefetch.go to avoid circular dependencies across commits.
+var prefetchRunner = func(ctx context.Context, db *conn.DB, instances []Model, lookups ...any) error {
+	return nil
+}
+
+// QuerySetOption configures a QuerySet at construction time.
+type QuerySetOption[T Model] func(*QuerySet[T])
+
+// WithQuerySetConnections attaches a *conn.Connections registry for Using(alias) lookups.
+func WithQuerySetConnections[T Model](conns *conn.Connections) QuerySetOption[T] {
+	return func(qs *QuerySet[T]) {
+		qs.conns = conns
+	}
+}
+
+// WithQuery initializes a QuerySet with an existing *Query.
+func WithQuery[T Model](q *Query) QuerySetOption[T] {
+	return func(qs *QuerySet[T]) {
+		if q != nil {
+			qs.query = q.Clone()
+		}
+	}
+}
+
+// GetOrCreateOption configures GetOrCreate and UpdateOrCreate.
+type GetOrCreateOption func(*getOrCreateConfig)
+
+type getOrCreateConfig struct {
+	defaults          KV
+	createDefaults    KV
+	hasCreateDefaults bool
+	throughDefaults   KV
+}
+
+// WithDefaults specifies field values used when creating (in GetOrCreate) or updating (in UpdateOrCreate).
+func WithDefaults(defaults KV) GetOrCreateOption {
+	return func(c *getOrCreateConfig) {
+		c.defaults = defaults
+	}
+}
+
+// WithCreateDefaults specifies field values used only when creating a new row in UpdateOrCreate.
+func WithCreateDefaults(defaults KV) GetOrCreateOption {
+	return func(c *getOrCreateConfig) {
+		c.createDefaults = defaults
+		c.hasCreateDefaults = true
+	}
+}
+
+// WithThroughDefaults specifies extra column values for the M2M through table during Add/Set/Create/GetOrCreate/UpdateOrCreate.
+func WithThroughDefaults(defaults KV) GetOrCreateOption {
+	return func(c *getOrCreateConfig) {
+		c.throughDefaults = defaults
+	}
+}
+
+// BulkCreateOption configures QuerySet.BulkCreate.
+type BulkCreateOption func(*bulkCreateConfig)
+
+type bulkCreateConfig struct {
+	batchSize       int
+	ignoreConflicts bool
+	updateConflicts bool
+	updateFields    []string
+	uniqueFields    []string
+}
+
+// WithBatchSize sets the maximum number of rows inserted per SQL statement.
+func WithBatchSize(n int) BulkCreateOption {
+	return func(c *bulkCreateConfig) {
+		c.batchSize = n
+	}
+}
+
+// WithIgnoreConflicts enables ON CONFLICT DO NOTHING / INSERT IGNORE.
+func WithIgnoreConflicts() BulkCreateOption {
+	return func(c *bulkCreateConfig) {
+		c.ignoreConflicts = true
+	}
+}
+
+// WithUpdateConflicts enables ON CONFLICT (...) DO UPDATE SET ... upsert behavior.
+func WithUpdateConflicts(updateFields []string, uniqueFields ...string) BulkCreateOption {
+	return func(c *bulkCreateConfig) {
+		c.updateConflicts = true
+		c.updateFields = append([]string(nil), updateFields...)
+		c.uniqueFields = append([]string(nil), uniqueFields...)
+	}
+}
+
+// ForUpdateOption configures SelectForUpdate.
+type ForUpdateOption func(*forUpdateConfig)
+
+type forUpdateConfig struct {
+	nowait     bool
+	skipLocked bool
+	of         []string
+	noKey      bool
+}
+
+// WithNowait sets FOR UPDATE NOWAIT.
+func WithNowait() ForUpdateOption {
+	return func(c *forUpdateConfig) { c.nowait = true }
+}
+
+// WithSkipLocked sets FOR UPDATE SKIP LOCKED.
+func WithSkipLocked() ForUpdateOption {
+	return func(c *forUpdateConfig) { c.skipLocked = true }
+}
+
+// WithOf restricts FOR UPDATE to specific table/relation names.
+func WithOf(tables ...string) ForUpdateOption {
+	return func(c *forUpdateConfig) { c.of = append(c.of, tables...) }
+}
+
+// WithNoKey uses FOR NO KEY UPDATE when supported by the backend.
+func WithNoKey() ForUpdateOption {
+	return func(c *forUpdateConfig) { c.noKey = true }
+}
+
+// ExplainOption configures QuerySet.Explain.
+type ExplainOption func(*explainConfig)
+
+type explainConfig struct {
+	format  string
+	analyze bool
+	verbose bool
+}
+
+// WithExplainFormat specifies the EXPLAIN output format (e.g. "JSON", "TEXT").
+func WithExplainFormat(format string) ExplainOption {
+	return func(c *explainConfig) { c.format = format }
+}
+
+// WithExplainAnalyze enables EXPLAIN ANALYZE where supported.
+func WithExplainAnalyze() ExplainOption {
+	return func(c *explainConfig) { c.analyze = true }
+}
+
+// QuerySet is a lazy, immutable, typed database query builder modeled on Django 5.2's QuerySet.
+type QuerySet[T Model] struct {
+	meta                *ModelMeta
+	db                  *conn.DB
+	conns               *conn.Connections
+	usingAlias          string
+	query               *Query
+	resultCache         []T
+	hasResultCache      bool
+	prefetchLookups     []*PrefetchSpec
+	prefetchDone        bool
+	knownRelatedObjects map[Field]map[any]Model
+	forWrite            bool
+	err                 error
+}
+
+// NewQuerySet constructs a new QuerySet rooted at meta using db.
+func NewQuerySet[T Model](db *conn.DB, meta *ModelMeta, opts ...QuerySetOption[T]) *QuerySet[T] {
+	qs := &QuerySet[T]{
+		meta:  meta,
+		db:    db,
+		query: NewQuery(meta),
+	}
+	if db != nil {
+		qs.usingAlias = db.Alias()
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(qs)
+		}
+	}
+	return qs
+}
+
+func (qs *QuerySet[T]) clone() *QuerySet[T] {
+	if qs == nil {
+		return &QuerySet[T]{}
+	}
+	cp := &QuerySet[T]{
+		meta:       qs.meta,
+		db:         qs.db,
+		conns:      qs.conns,
+		usingAlias: qs.usingAlias,
+		query:      qs.query.Clone(),
+		forWrite:   qs.forWrite,
+		err:        qs.err,
+	}
+	if len(qs.prefetchLookups) > 0 {
+		cp.prefetchLookups = make([]*PrefetchSpec, len(qs.prefetchLookups))
+		for i, p := range qs.prefetchLookups {
+			cp.prefetchLookups[i] = p.clone()
+		}
+	}
+	if len(qs.knownRelatedObjects) > 0 {
+		cp.knownRelatedObjects = make(map[Field]map[any]Model, len(qs.knownRelatedObjects))
+		for k, v := range qs.knownRelatedObjects {
+			sub := make(map[any]Model, len(v))
+			for pk, m := range v {
+				sub[pk] = m
+			}
+			cp.knownRelatedObjects[k] = sub
+		}
+	}
+	return cp
+}
+
+func (qs *QuerySet[T]) resolveDB() (*conn.DB, error) {
+	if qs.err != nil {
+		return nil, qs.err
+	}
+	if qs.usingAlias != "" && qs.conns != nil {
+		db, err := qs.conns.Get(qs.usingAlias)
+		if err != nil {
+			return nil, err
+		}
+		return db, nil
+	}
+	if qs.db != nil {
+		if qs.usingAlias != "" && qs.db.Alias() != qs.usingAlias && qs.conns == nil {
+			return nil, dberr.NewInterfaceError(fmt.Sprintf("The connection %q doesn't exist.", qs.usingAlias), nil)
+		}
+		return qs.db, nil
+	}
+	return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+}
+
+func (qs *QuerySet[T]) ModelMeta() *ModelMeta        { return qs.meta }
+func (qs *QuerySet[T]) RawQuery() *Query             { return qs.query }
+func (qs *QuerySet[T]) DB() *conn.DB                 { db, _ := qs.resolveDB(); return db }
+func (qs *QuerySet[T]) Err() error                   { return qs.err }
+func (qs *QuerySet[T]) PrefetchLookups() []*PrefetchSpec { return qs.prefetchLookups }
+func (qs *QuerySet[T]) CloneAny() AnyQuerySet        { return qs.clone() }
+func (qs *QuerySet[T]) FilterAny(args ...any) AnyQuerySet {
+	return qs.Filter(args...)
+}
+func (qs *QuerySet[T]) OrderByAny(fields ...any) AnyQuerySet {
+	return qs.OrderBy(fields...)
+}
+func (qs *QuerySet[T]) UsingAny(aliasOrDB any) AnyQuerySet {
+	switch v := aliasOrDB.(type) {
+	case string:
+		if v == "" {
+			return qs.clone()
+		}
+		return qs.Using(v)
+	case *conn.DB:
+		return qs.UsingDB(v)
+	default:
+		return qs.clone()
+	}
+}
+func (qs *QuerySet[T]) FetchModels(ctx context.Context) ([]Model, error) {
+	items, err := qs.Fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Model, len(items))
+	for i, item := range items {
+		out[i] = item
+	}
+	return out, nil
+}
+
+// All returns a cloned QuerySet (matching Django's QuerySet.all()).
+func (qs *QuerySet[T]) All() *QuerySet[T] {
+	cp := qs.clone()
+	if qs.hasResultCache {
+		cp.resultCache = append([]T(nil), qs.resultCache...)
+		cp.hasResultCache = true
+		cp.prefetchDone = qs.prefetchDone
+	}
+	return cp
+}
+
+// None returns an empty QuerySet guaranteed to match 0 rows.
+func (qs *QuerySet[T]) None() *QuerySet[T] {
+	cp := qs.clone()
+	cp.query.SetEmpty()
+	return cp
+}
+
+func (qs *QuerySet[T]) checkNotCombined(op string) error {
+	if qs.query != nil && qs.query.Combinator != "" {
+		return dberr.NewNotSupportedError(fmt.Sprintf("Calling QuerySet.%s() after %s() is not supported.", op, qs.query.Combinator), nil)
+	}
+	return nil
+}
+
+func parseFilterArgs(args ...any) (*QNode, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	if len(args) == 2 {
+		if key, ok := args[0].(string); ok {
+			return Q(Predicate{Path: key, Value: args[1]}), nil
+		}
+	}
+	var items []QItem
+	for _, arg := range args {
+		if arg == nil {
+			continue
+		}
+		qi, ok := arg.(QItem)
+		if !ok {
+			return nil, dberr.NewFieldError(fmt.Sprintf("filter argument must be QItem (KV, *QNode, Predicate, Expression), got %T", arg), nil)
+		}
+		items = append(items, qi)
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	return Q(items...), nil
+}
+
+// Filter returns a new QuerySet with the given predicates ANDed onto WHERE.
+func (qs *QuerySet[T]) Filter(args ...any) *QuerySet[T] {
+	return qs.filterOrExclude(false, args...)
+}
+
+// Exclude returns a new QuerySet with NOT(predicates) ANDed onto WHERE.
+func (qs *QuerySet[T]) Exclude(args ...any) *QuerySet[T] {
+	return qs.filterOrExclude(true, args...)
+}
+
+func (qs *QuerySet[T]) filterOrExclude(negate bool, args ...any) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	op := "filter"
+	if negate {
+		op = "exclude"
+	}
+	if err := cp.checkNotCombined(op); err != nil {
+		cp.err = err
+		return cp
+	}
+	qNode, err := parseFilterArgs(args...)
+	if err != nil {
+		cp.err = err
+		return cp
+	}
+	if qNode == nil {
+		return cp
+	}
+	if cp.query.IsSliced() {
+		cp.err = dberr.NewFieldError("Cannot filter a query once a slice has been taken.", nil)
+		return cp
+	}
+	if negate {
+		qNode = qNode.Not()
+	}
+	if err := cp.query.AddQ(qNode); err != nil {
+		cp.err = err
+	}
+	return cp
+}
+
+// OrderBy returns a new QuerySet with explicit ordering. Passing no arguments clears ordering.
+func (qs *QuerySet[T]) OrderBy(fields ...any) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if cp.query.IsSliced() {
+		cp.err = dberr.NewFieldError("Cannot reorder a query once a slice has been taken.", nil)
+		return cp
+	}
+	cp.query.ClearOrdering(true, len(fields) == 0)
+	cp.query.Reversed = false
+	if len(fields) > 0 {
+		if err := cp.query.AddOrdering(fields...); err != nil {
+			cp.err = err
+		}
+	}
+	return cp
+}
+
+// Reverse reverses the ordering of the QuerySet.
+func (qs *QuerySet[T]) Reverse() *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if cp.query.IsSliced() {
+		cp.err = dberr.NewFieldError("Cannot reverse a query once a slice has been taken.", nil)
+		return cp
+	}
+	cp.query.Reversed = !cp.query.Reversed
+	return cp
+}
+
+// Distinct returns a new QuerySet with SELECT DISTINCT (or DISTINCT ON (fields...)).
+func (qs *QuerySet[T]) Distinct(fields ...string) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if err := cp.checkNotCombined("distinct"); err != nil {
+		cp.err = err
+		return cp
+	}
+	if cp.query.IsSliced() {
+		cp.err = dberr.NewFieldError("Cannot create distinct fields once a slice has been taken.", nil)
+		return cp
+	}
+	cp.query.Distinct = true
+	cp.query.DistinctFields = append([]string(nil), fields...)
+	return cp
+}
+
+// Only restricts loaded concrete fields to the specified names.
+func (qs *QuerySet[T]) Only(fields ...string) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if err := cp.checkNotCombined("only"); err != nil {
+		cp.err = err
+		return cp
+	}
+	if len(fields) == 0 {
+		cp.err = dberr.NewFieldError("only() requires at least one field name", nil)
+		return cp
+	}
+	for _, f := range fields {
+		head := strings.SplitN(f, LookupSep, 2)[0]
+		if _, ok := cp.query.FilteredRelations[head]; ok {
+			cp.err = dberr.NewFieldError("only() is not supported with FilteredRelation.", nil)
+			return cp
+		}
+	}
+	cp.query.AddDeferredLoading(fields, false)
+	return cp
+}
+
+// Defer defers loading of the specified fields. Calling Defer() with no arguments clears deferrals.
+func (qs *QuerySet[T]) Defer(fields ...string) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if err := cp.checkNotCombined("defer"); err != nil {
+		cp.err = err
+		return cp
+	}
+	if len(fields) == 0 {
+		cp.query.ClearDeferredLoading()
+		return cp
+	}
+	cp.query.AddDeferredLoading(fields, true)
+	return cp
+}
+
+// SelectRelated eagerly joins the specified ForeignKey / OneToOneField relations (or all if no args).
+func (qs *QuerySet[T]) SelectRelated(fields ...string) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if err := cp.checkNotCombined("select_related"); err != nil {
+		cp.err = err
+		return cp
+	}
+	if len(fields) == 1 && fields[0] == "" {
+		cp.query.ClearSelectRelated()
+		return cp
+	}
+	cp.query.AddSelectRelated(fields...)
+	return cp
+}
+
+// PrefetchRelated registers relation lookups or *PrefetchSpec objects to fetch in batches after evaluation.
+func (qs *QuerySet[T]) PrefetchRelated(lookups ...any) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if err := cp.checkNotCombined("prefetch_related"); err != nil {
+		cp.err = err
+		return cp
+	}
+	if len(lookups) == 1 && lookups[0] == nil {
+		cp.prefetchLookups = nil
+		return cp
+	}
+	for _, raw := range lookups {
+		var spec *PrefetchSpec
+		switch v := raw.(type) {
+		case string:
+			spec = &PrefetchSpec{PrefetchThrough: v, PrefetchTo: v}
+		case *PrefetchSpec:
+			if v == nil {
+				continue
+			}
+			spec = v.clone()
+		default:
+			cp.err = dberr.NewFieldError(fmt.Sprintf("prefetch_related() expects string or *PrefetchSpec, got %T", raw), nil)
+			return cp
+		}
+		head := strings.SplitN(spec.PrefetchTo, LookupSep, 2)[0]
+		if _, ok := cp.query.FilteredRelations[head]; ok {
+			cp.err = dberr.NewFieldError("prefetch_related() is not supported with FilteredRelation.", nil)
+			return cp
+		}
+		cp.prefetchLookups = append(cp.prefetchLookups, spec)
+	}
+	return cp
+}
+
+// Annotate attaches named Expression annotations (or FilteredRelations) to each result.
+func (qs *QuerySet[T]) Annotate(annotations map[string]Expression) *QuerySet[T] {
+	return qs.annotate(annotations, true)
+}
+
+// Alias attaches named Expression aliases usable in Filter/OrderBy without adding them to SELECT.
+func (qs *QuerySet[T]) Alias(aliases map[string]Expression) *QuerySet[T] {
+	return qs.annotate(aliases, false)
+}
+
+func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol bool) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if err := cp.checkNotCombined("annotate"); err != nil {
+		cp.err = err
+		return cp
+	}
+	if len(annotations) == 0 {
+		return cp
+	}
+
+	fieldNames := make(map[string]struct{})
+	if cp.meta != nil {
+		for _, f := range cp.meta.Fields {
+			fieldNames[f.Name()] = struct{}{}
+			if f.Attname() != "" {
+				fieldNames[f.Attname()] = struct{}{}
+			}
+		}
+	}
+
+	// Deterministic iteration order
+	keys := make([]string, 0, len(annotations))
+	for k := range annotations {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	if !selectCol && cp.query.AnnotationMask == nil {
+		cp.query.AnnotationMask = make(map[string]bool)
+		for _, existing := range cp.query.AnnotationOrder {
+			cp.query.AnnotationMask[existing] = true
+		}
+	}
+
+	addedAgg := false
+	for _, alias := range keys {
+		expr := annotations[alias]
+		if expr == nil {
+			cp.err = dberr.NewFieldError(fmt.Sprintf("annotation %q expression cannot be nil", alias), nil)
+			return cp
+		}
+		if _, conflict := fieldNames[alias]; conflict {
+			cp.err = dberr.NewFieldError(fmt.Sprintf("The annotation %q conflicts with a field on the model.", alias), nil)
+			return cp
+		}
+		if fr, ok := any(expr).(*FilteredRelation); ok {
+			cp.query.FilteredRelations[alias] = fr.Clone()
+			continue
+		}
+		if err := cp.query.AddAnnotation(alias, expr); err != nil {
+			cp.err = err
+			return cp
+		}
+		if cp.query.AnnotationMask != nil {
+			cp.query.AnnotationMask[alias] = selectCol
+		}
+		if cp.query.Annotations[alias].ContainsAggregate() {
+			addedAgg = true
+		}
+	}
+	if addedAgg {
+		cp.query.GroupByAll = true
+	}
+	return cp
+}
+
+// Slice applies [start:stop] limits to the query. Pass stop < 0 for an open upper bound.
+func (qs *QuerySet[T]) Slice(start, stop int64) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if start < 0 || (stop >= 0 && stop < start) {
+		if stop >= 0 && stop < start {
+			cp.query.SetEmpty()
+			return cp
+		}
+		cp.err = dberr.NewFieldError("Negative indexing is not supported.", nil)
+		return cp
+	}
+	var lowPtr *int64
+	if start > 0 {
+		l := start
+		lowPtr = &l
+	}
+	if stop >= 0 {
+		h := stop
+		cp.query.SetLimits(lowPtr, &h)
+	} else {
+		cp.query.SetLimits(lowPtr, nil)
+	}
+	return cp
+}
+
+// Limit sets a maximum number of rows to return.
+func (qs *QuerySet[T]) Limit(n int64) *QuerySet[T] {
+	if n < 0 {
+		cp := qs.clone()
+		cp.err = dberr.NewFieldError("Limit cannot be negative.", nil)
+		return cp
+	}
+	return qs.Slice(0, n)
+}
+
+// Offset sets the number of leading rows to skip.
+func (qs *QuerySet[T]) Offset(n int64) *QuerySet[T] {
+	if n < 0 {
+		cp := qs.clone()
+		cp.err = dberr.NewFieldError("Offset cannot be negative.", nil)
+		return cp
+	}
+	return qs.Slice(n, -1)
+}
+
+// Using selects a database connection alias for execution (looking up via attached Connections if configured).
+func (qs *QuerySet[T]) Using(alias string) *QuerySet[T] {
+	cp := qs.clone()
+	cp.usingAlias = alias
+	if cp.conns != nil && alias != "" {
+		if db, err := cp.conns.Get(alias); err == nil {
+			cp.db = db
+		}
+	}
+	return cp
+}
+
+// UsingDB binds the QuerySet to an explicit *conn.DB connection.
+func (qs *QuerySet[T]) UsingDB(db *conn.DB) *QuerySet[T] {
+	cp := qs.clone()
+	cp.db = db
+	if db != nil {
+		cp.usingAlias = db.Alias()
+	}
+	return cp
+}
+
+// SelectForUpdate enables SELECT ... FOR UPDATE locking.
+func (qs *QuerySet[T]) SelectForUpdate(opts ...ForUpdateOption) *QuerySet[T] {
+	var cfg forUpdateConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	cp := qs.clone()
+	if cfg.nowait && cfg.skipLocked {
+		cp.err = dberr.NewFieldError("The nowait option cannot be used with skip_locked.", nil)
+		return cp
+	}
+	cp.forWrite = true
+	cp.query.SelectForUpdate = true
+	cp.query.ForUpdateNowait = cfg.nowait
+	cp.query.ForUpdateSkipLock = cfg.skipLocked
+	cp.query.ForUpdateOf = append([]string(nil), cfg.of...)
+	cp.query.ForUpdateNoKey = cfg.noKey
+	return cp
+}
+
+// Union combines this QuerySet with others using SQL UNION (deduplicated).
+func (qs *QuerySet[T]) Union(others ...*QuerySet[T]) *QuerySet[T] {
+	return qs.combine("union", false, others...)
+}
+
+// UnionAll combines this QuerySet with others using SQL UNION ALL.
+func (qs *QuerySet[T]) UnionAll(others ...*QuerySet[T]) *QuerySet[T] {
+	return qs.combine("union", true, others...)
+}
+
+// Intersection combines this QuerySet with others using SQL INTERSECT.
+func (qs *QuerySet[T]) Intersection(others ...*QuerySet[T]) *QuerySet[T] {
+	return qs.combine("intersection", false, others...)
+}
+
+// Difference returns rows in this QuerySet not present in others using SQL EXCEPT.
+func (qs *QuerySet[T]) Difference(others ...*QuerySet[T]) *QuerySet[T] {
+	return qs.combine("difference", false, others...)
+}
+
+func (qs *QuerySet[T]) combine(combinator string, all bool, others ...*QuerySet[T]) *QuerySet[T] {
+	if combinator == "union" {
+		if qs.query != nil && qs.query.IsEmpty() {
+			var nonEmpty []*QuerySet[T]
+			for _, o := range others {
+				if o != nil && (o.query == nil || !o.query.IsEmpty()) {
+					nonEmpty = append(nonEmpty, o)
+				}
+			}
+			if len(nonEmpty) == 0 {
+				return qs.clone()
+			}
+			if len(nonEmpty) == 1 {
+				return nonEmpty[0].clone()
+			}
+			return nonEmpty[0].combine(combinator, all, nonEmpty[1:]...)
+		}
+		if len(others) == 0 {
+			return qs.clone()
+		}
+	} else if combinator == "intersection" {
+		if qs.query != nil && qs.query.IsEmpty() {
+			return qs.clone()
+		}
+		for _, o := range others {
+			if o != nil && o.query != nil && o.query.IsEmpty() {
+				return o.clone()
+			}
+		}
+	} else if combinator == "difference" {
+		if qs.query != nil && qs.query.IsEmpty() {
+			return qs.clone()
+		}
+	}
+
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	cp.query.ClearOrdering(true, false)
+	cp.query.ClearLimits()
+	cp.query.CombinedQueries = []*Query{qs.query.Clone()}
+	for _, o := range others {
+		if o == nil {
+			continue
+		}
+		if o.err != nil {
+			cp.err = o.err
+			return cp
+		}
+		cp.query.CombinedQueries = append(cp.query.CombinedQueries, o.query.Clone())
+	}
+	cp.query.Combinator = combinator
+	cp.query.CombinatorAll = all
+	return cp
+}
+
+// Fetch executes the query (and any PrefetchRelated lookups) and returns all matching model instances.
+func (qs *QuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
+	if qs.err != nil {
+		return nil, qs.err
+	}
+	if qs.hasResultCache {
+		if len(qs.prefetchLookups) > 0 && !qs.prefetchDone {
+			db, err := qs.resolveDB()
+			if err != nil {
+				return nil, err
+			}
+			models := make([]Model, len(qs.resultCache))
+			for i, item := range qs.resultCache {
+				models[i] = item
+			}
+			lookups := make([]any, len(qs.prefetchLookups))
+			for i, p := range qs.prefetchLookups {
+				lookups[i] = p
+			}
+			if err := prefetchRunner(ctx, db, models, lookups...); err != nil {
+				return nil, err
+			}
+		}
+		return append([]T(nil), qs.resultCache...), nil
+	}
+
+	db, err := qs.resolveDB()
+	if err != nil {
+		return nil, err
+	}
+	models, _, err := materializeQueryModels(ctx, db, qs.query)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(qs.knownRelatedObjects) > 0 && len(models) > 0 {
+		for _, m := range models {
+			for relField, objMap := range qs.knownRelatedObjects {
+				if _, cached := m.State().GetCachedField(relField.Name()); cached {
+					continue
+				}
+				val, err := m.GetFieldValue(relField.Attname())
+				if err != nil || val == nil {
+					continue
+				}
+				if relObj, ok := objMap[normalizePKForCompare(val)]; ok {
+					m.State().SetCachedField(relField.Name(), relObj)
+				}
+			}
+		}
+	}
+
+	if len(qs.prefetchLookups) > 0 && len(models) > 0 {
+		lookups := make([]any, len(qs.prefetchLookups))
+		for i, p := range qs.prefetchLookups {
+			lookups[i] = p
+		}
+		if err := prefetchRunner(ctx, db, models, lookups...); err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]T, len(models))
+	for i, m := range models {
+		typed, err := castModel[T](m)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = typed
+	}
+	return out, nil
+}
+
+// List is an alias for Fetch.
+func (qs *QuerySet[T]) List(ctx context.Context) ([]T, error) {
+	return qs.Fetch(ctx)
+}
+
+// Get executes the query (with optional extra filters) and returns the single matching object,
+// or DoesNotExistError / MultipleObjectsReturnedError.
+func (qs *QuerySet[T]) Get(ctx context.Context, args ...any) (T, error) {
+	var zero T
+	if qs.err != nil {
+		return zero, qs.err
+	}
+	if qs.query.Combinator != "" && len(args) > 0 {
+		return zero, dberr.NewNotSupportedError(fmt.Sprintf("Calling QuerySet.Get(...) with filters after %s() is not supported.", qs.query.Combinator), nil)
+	}
+	clone := qs.clone()
+	if len(args) > 0 {
+		clone = clone.Filter(args...)
+		if clone.err != nil {
+			return zero, clone.err
+		}
+	}
+	if clone.query.CanFilter() && len(clone.query.DistinctFields) == 0 {
+		clone.query.ClearOrdering(true, true)
+	}
+	db, err := clone.resolveDB()
+	if err != nil {
+		return zero, err
+	}
+	var limit int64
+	if !clone.query.SelectForUpdate || (db.Features() != nil && db.Features().SupportsSelectForUpdateWithLimit()) {
+		limit = maxGetResults
+		clone.query.SetLimits(nil, &limit)
+	}
+
+	items, err := clone.Fetch(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if len(items) == 1 {
+		return items[0], nil
+	}
+	objName := "Model"
+	if qs.meta != nil {
+		objName = qs.meta.ObjectName
+	}
+	if len(items) == 0 {
+		return zero, dberr.NewDoesNotExistError(objName, "", nil)
+	}
+	msg := ""
+	if limit > 0 && int64(len(items)) >= limit {
+		msg = fmt.Sprintf("get() returned more than %s -- it returned more than %d!", objName, limit-1)
+	}
+	return zero, dberr.NewMultipleObjectsReturnedError(objName, len(items), msg, nil)
+}
+
+// First returns the first object matching the QuerySet, or zero T and nil error if empty.
+func (qs *QuerySet[T]) First(ctx context.Context) (T, error) {
+	var zero T
+	if qs.err != nil {
+		return zero, qs.err
+	}
+	ordered := qs
+	if !qs.query.HasOrdering() {
+		if qs.query.GroupByAll || len(qs.query.GroupBy) > 0 {
+			return zero, dberr.NewFieldError("Cannot use QuerySet.First() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
+		}
+		ordered = qs.OrderBy("pk")
+	}
+	items, err := ordered.Slice(0, 1).Fetch(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if len(items) == 0 {
+		return zero, nil
+	}
+	return items[0], nil
+}
+
+// Last returns the last object matching the QuerySet, or zero T and nil error if empty.
+func (qs *QuerySet[T]) Last(ctx context.Context) (T, error) {
+	var zero T
+	if qs.err != nil {
+		return zero, qs.err
+	}
+	var ordered *QuerySet[T]
+	if qs.query.HasOrdering() {
+		ordered = qs.Reverse()
+	} else {
+		if qs.query.GroupByAll || len(qs.query.GroupBy) > 0 {
+			return zero, dberr.NewFieldError("Cannot use QuerySet.Last() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
+		}
+		ordered = qs.OrderBy("-pk")
+	}
+	items, err := ordered.Slice(0, 1).Fetch(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if len(items) == 0 {
+		return zero, nil
+	}
+	return items[0], nil
+}
+
+func (qs *QuerySet[T]) earliest(ctx context.Context, reverse bool, fields ...string) (T, error) {
+	var zero T
+	if qs.err != nil {
+		return zero, qs.err
+	}
+	if qs.query.IsSliced() {
+		return zero, dberr.NewFieldError("Cannot change a query once a slice has been taken.", nil)
+	}
+	var orderFields []any
+	if len(fields) > 0 {
+		for _, f := range fields {
+			orderFields = append(orderFields, f)
+		}
+	} else if qs.meta != nil && len(qs.meta.GetLatestBy) > 0 {
+		for _, f := range qs.meta.GetLatestBy {
+			orderFields = append(orderFields, f)
+		}
+	} else {
+		return zero, dberr.NewFieldError("Earliest() and Latest() require either fields as arguments or GetLatestBy in ModelMeta.", nil)
+	}
+
+	cp := qs.clone()
+	cp.query.ClearOrdering(true, true)
+	if reverse {
+		cp.query.Reversed = !cp.query.Reversed
+	}
+	if err := cp.query.AddOrdering(orderFields...); err != nil {
+		return zero, err
+	}
+	one := int64(1)
+	cp.query.SetLimits(nil, &one)
+	return cp.Get(ctx)
+}
+
+// Earliest returns the earliest object ordered by fields (or Meta.GetLatestBy), returning DoesNotExistError if empty.
+func (qs *QuerySet[T]) Earliest(ctx context.Context, fields ...string) (T, error) {
+	return qs.earliest(ctx, false, fields...)
+}
+
+// Latest returns the latest object ordered by fields (or Meta.GetLatestBy), returning DoesNotExistError if empty.
+func (qs *QuerySet[T]) Latest(ctx context.Context, fields ...string) (T, error) {
+	return qs.earliest(ctx, true, fields...)
+}
+
+// Count returns the number of rows matching the QuerySet via SELECT COUNT(*).
+func (qs *QuerySet[T]) Count(ctx context.Context) (int64, error) {
+	if qs.err != nil {
+		return 0, qs.err
+	}
+	if qs.hasResultCache {
+		return int64(len(qs.resultCache)), nil
+	}
+	res, err := qs.Aggregate(ctx, map[string]Expression{"__count": Count("*")})
+	if err != nil {
+		return 0, err
+	}
+	v := res["__count"]
+	if v == nil {
+		return 0, nil
+	}
+	if n, ok := v.(int64); ok {
+		return n, nil
+	}
+	return toInt64Any(v)
+}
+
+// Exists reports whether at least one row matches the QuerySet.
+func (qs *QuerySet[T]) Exists(ctx context.Context) (bool, error) {
+	if qs.err != nil {
+		return false, qs.err
+	}
+	if qs.hasResultCache {
+		return len(qs.resultCache) > 0, nil
+	}
+	db, err := qs.resolveDB()
+	if err != nil {
+		return false, err
+	}
+	return queryExists(ctx, db, qs.query)
+}
+
+// Contains reports whether obj is present in the QuerySet.
+func (qs *QuerySet[T]) Contains(ctx context.Context, obj Model) (bool, error) {
+	if qs.err != nil {
+		return false, qs.err
+	}
+	if err := qs.checkNotCombined("contains"); err != nil {
+		return false, err
+	}
+	if obj == nil || obj.ModelMeta() == nil || qs.meta == nil {
+		return false, nil
+	}
+	if obj.ModelMeta().GetConcreteModel() != qs.meta.GetConcreteModel() {
+		return false, nil
+	}
+	if !isModelPKSet(obj, obj.ModelMeta()) {
+		return false, dberr.NewFieldError("QuerySet.Contains() cannot be used on unsaved objects.", nil)
+	}
+	if qs.hasResultCache {
+		for _, item := range qs.resultCache {
+			if Equal(item, obj) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	return qs.Filter(KV{"pk": obj.PK()}).Exists(ctx)
+}
+
+// Aggregate computes summary aggregates over the QuerySet and returns a map of alias -> value.
+func (qs *QuerySet[T]) Aggregate(ctx context.Context, aggs map[string]Expression) (map[string]any, error) {
+	if qs.err != nil {
+		return nil, qs.err
+	}
+	if len(aggs) == 0 {
+		return map[string]any{}, nil
+	}
+	if len(qs.query.DistinctFields) > 0 {
+		return nil, dberr.NewNotSupportedError("aggregate() + distinct(fields) not implemented.", nil)
+	}
+	db, err := qs.resolveDB()
+	if err != nil {
+		return nil, err
+	}
+	return executeAggregate(ctx, db, qs.query, aggs)
+}
+
+func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[string]Expression) (map[string]any, error) {
+	q := base.Clone()
+	if q.IsEmpty() {
+		out := make(map[string]any, len(aggs))
+		for k, expr := range aggs {
+			if agg, ok := expr.(*Aggregate); ok && agg.Function == "COUNT" {
+				if agg.HasAggDefault && agg.Default != nil {
+					out[k] = agg.Default
+				} else {
+					out[k] = int64(0)
+				}
+			} else {
+				out[k] = nil
+			}
+		}
+		return out, nil
+	}
+
+	keys := make([]string, 0, len(aggs))
+	for k := range aggs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	resolvedAggs := make(map[string]Expression, len(aggs))
+	for _, k := range keys {
+		expr := aggs[k]
+		if expr == nil {
+			return nil, dberr.NewFieldError(fmt.Sprintf("aggregate %q expression cannot be nil", k), nil)
+		}
+		res, err := expr.ResolveExpression(q, true, nil, true, false)
+		if err != nil {
+			return nil, err
+		}
+		if !res.ContainsAggregate() {
+			return nil, dberr.NewFieldError(fmt.Sprintf("%s is not an aggregate expression", k), nil)
+		}
+		resolvedAggs[k] = res
+	}
+
+	hasExistingAgg := false
+	for _, ann := range q.Annotations {
+		if ann != nil && ann.ContainsAggregate() {
+			hasExistingAgg = true
+			break
+		}
+	}
+	_, having, qualify, _ := q.Where.SplitHavingQualify(false, q.GroupByAll || len(q.GroupBy) > 0)
+	if having != nil && len(having.Children) > 0 {
+		hasExistingAgg = true
+	}
+
+	needsSubquery := q.GroupByAll ||
+		len(q.GroupBy) > 0 ||
+		q.IsSliced() ||
+		hasExistingAgg ||
+		(qualify != nil && len(qualify.Children) > 0) ||
+		q.Distinct ||
+		q.Combinator != ""
+
+	if needsSubquery {
+		inner := q.Clone()
+		inner.Subquery = true
+		inner.SelectForUpdate = false
+		inner.ClearSelectRelated()
+		if !inner.IsSliced() && len(inner.DistinctFields) == 0 {
+			inner.ClearOrdering(true, true)
+		}
+		if !inner.Distinct && inner.Combinator == "" {
+			if inner.DefaultCols && hasExistingAgg && inner.Model != nil && inner.Model.PK != nil {
+				inner.GroupBy = []Expression{inner.Model.PK.GetCol(inner.GetInitialAlias())}
+			}
+			if !hasExistingAgg && !inner.GroupByAll && len(inner.GroupBy) == 0 && len(inner.Annotations) == 0 && !inner.ValuesMode {
+				// Select minimal column (1 or PK) if only COUNT(*) is requested, else default cols.
+				onlyCountStar := true
+				for _, r := range resolvedAggs {
+					agg, ok := r.(*Aggregate)
+					if !ok || agg.Function != "COUNT" || len(agg.Expressions) == 0 {
+						onlyCountStar = false
+						break
+					}
+					if _, isStar := agg.Expressions[0].(*Star); !isStar {
+						onlyCountStar = false
+						break
+					}
+				}
+				if onlyCountStar {
+					inner.ClearSelectClause()
+					inner.AddSelect(NewValue(1))
+				}
+			}
+		}
+		aq := NewAggregateQuery(q.Model, inner)
+		for _, k := range keys {
+			aq.AnnotationOrder = append(aq.AnnotationOrder, k)
+			aq.Annotations[k] = resolvedAggs[k]
+		}
+		return NewSQLAggregateCompiler(aq, db.Backend()).ExecuteSQL(ctx, db)
+	}
+
+	// Direct single-SELECT aggregation (no subquery needed)
+	q.ClearSelectClause()
+	q.ClearOrdering(true, true)
+	q.ClearSelectRelated()
+	q.Annotations = make(map[string]Expression, len(keys))
+	q.AnnotationOrder = nil
+	q.AnnotationMask = nil
+	for _, k := range keys {
+		q.AnnotationOrder = append(q.AnnotationOrder, k)
+		q.Annotations[k] = resolvedAggs[k]
+	}
+	compiler := NewSQLCompiler(q, db.Backend())
+	sqlStr, params, err := compiler.AsSQL(false, true)
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			out := make(map[string]any, len(keys))
+			for _, k := range keys {
+				out[k] = nil
+			}
+			return out, nil
+		}
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, params...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]any, len(keys))
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, db.TranslateError(err)
+		}
+		return out, nil
+	}
+	vals := make([]any, len(keys))
+	ptrs := make([]any, len(keys))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return nil, db.TranslateError(err)
+	}
+	for i, k := range keys {
+		v := vals[i]
+		ann := resolvedAggs[k]
+		if v != nil && ann != nil {
+			if outF, err := ann.GetOutputField(); err == nil && outF != nil {
+				if conv, err := outF.FromDBValue(v, ann, db.Backend()); err == nil {
+					v = conv
+				}
+			}
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+// Values executes the query and returns each row as map[string]any.
+func (qs *QuerySet[T]) Values(ctx context.Context, fields ...string) ([]map[string]any, error) {
+	return qs.ValuesQuery(fields...).Maps(ctx)
+}
+
+// ValuesList executes the query and returns each row as []any.
+func (qs *QuerySet[T]) ValuesList(ctx context.Context, fields ...string) ([][]any, error) {
+	return qs.ValuesListQuery(fields...).Rows(ctx)
+}
+
+// ValuesListFlat executes the query for a single field and returns a flat []any slice.
+func (qs *QuerySet[T]) ValuesListFlat(ctx context.Context, field string) ([]any, error) {
+	return qs.ValuesListQuery(field).Flat(ctx)
+}
+
+// ValuesQuery returns a chainable ValuesQuerySet selecting fields (or all concrete fields if empty).
+func (qs *QuerySet[T]) ValuesQuery(fields ...string) *ValuesQuerySet {
+	return newValuesQuerySet(qs.clone().toModelQS(), fields...)
+}
+
+// ValuesListQuery returns a chainable ValuesQuerySet selecting fields for tuple/flat extraction.
+func (qs *QuerySet[T]) ValuesListQuery(fields ...string) *ValuesQuerySet {
+	return newValuesQuerySet(qs.clone().toModelQS(), fields...)
+}
+
+func (qs *QuerySet[T]) toModelQS() *QuerySet[Model] {
+	return &QuerySet[Model]{
+		meta:                qs.meta,
+		db:                  qs.db,
+		conns:               qs.conns,
+		usingAlias:          qs.usingAlias,
+		query:               qs.query.Clone(),
+		forWrite:            qs.forWrite,
+		err:                 qs.err,
+		prefetchLookups:     qs.prefetchLookups,
+		knownRelatedObjects: qs.knownRelatedObjects,
+	}
+}
+
+// Dates returns distinct truncated types.Date values for field, ordered by order ("ASC" or "DESC").
+func (qs *QuerySet[T]) Dates(ctx context.Context, field, kind, order string) ([]types.Date, error) {
+	if qs.err != nil {
+		return nil, qs.err
+	}
+	switch kind {
+	case "year", "month", "week", "day":
+	default:
+		return nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', or 'day'.", nil)
+	}
+	if order == "" {
+		order = "ASC"
+	}
+	if !strings.EqualFold(order, "ASC") && !strings.EqualFold(order, "DESC") {
+		return nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
+	}
+	db, err := qs.resolveDB()
+	if err != nil {
+		return nil, err
+	}
+	dq, err := qs.query.Dates(field, kind, strings.ToUpper(order))
+	if err != nil {
+		return nil, err
+	}
+	rows, err := executeRawSelect(ctx, db, dq)
+	if err != nil {
+		return nil, err
+	}
+	df := NewDateField("")
+	out := make([]types.Date, 0, len(rows))
+	for _, r := range rows {
+		if len(r) == 0 || r[0] == nil {
+			continue
+		}
+		conv, err := df.FromDBValue(r[0], nil, db.Backend())
+		if err != nil {
+			return nil, err
+		}
+		if d, ok := conv.(types.Date); ok {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+// Datetimes returns distinct truncated time.Time values for field in tz, ordered by order ("ASC" or "DESC").
+func (qs *QuerySet[T]) Datetimes(ctx context.Context, field, kind, order string, tz *time.Location) ([]time.Time, error) {
+	if qs.err != nil {
+		return nil, qs.err
+	}
+	switch kind {
+	case "year", "month", "week", "day", "hour", "minute", "second":
+	default:
+		return nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', 'day', 'hour', 'minute', or 'second'.", nil)
+	}
+	if order == "" {
+		order = "ASC"
+	}
+	if !strings.EqualFold(order, "ASC") && !strings.EqualFold(order, "DESC") {
+		return nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
+	}
+	db, err := qs.resolveDB()
+	if err != nil {
+		return nil, err
+	}
+	dq, err := qs.query.Datetimes(field, kind, strings.ToUpper(order), tz)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := executeRawSelect(ctx, db, dq)
+	if err != nil {
+		return nil, err
+	}
+	dtf := NewDateTimeField("")
+	out := make([]time.Time, 0, len(rows))
+	for _, r := range rows {
+		if len(r) == 0 || r[0] == nil {
+			continue
+		}
+		conv, err := dtf.FromDBValue(r[0], nil, db.Backend())
+		if err != nil {
+			return nil, err
+		}
+		if t, ok := conv.(time.Time); ok {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// Create instantiates, populates, and force-inserts a new model row into the database.
+func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
+	var zero T
+	if qs.err != nil {
+		return zero, qs.err
+	}
+	if qs.meta == nil {
+		return zero, dberr.NewFieldError("QuerySet has nil ModelMeta", nil)
+	}
+	db, err := qs.resolveDB()
+	if err != nil {
+		return zero, err
+	}
+
+	inst := newModelForMeta(qs.meta)
+	if err := applyModelAttrs(inst, qs.meta, attrs); err != nil {
+		return zero, err
+	}
+	if err := Save(ctx, db, inst, WithForceInsert(), WithUsing(db.Alias())); err != nil {
+		return zero, err
+	}
+	return castModel[T](inst)
+}
+
+func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
+	for _, rel := range meta.RelatedObjects {
+		if rel.IsOneToOne() && rel.AccessorName() != "" {
+			if _, exists := attrs[rel.AccessorName()]; exists {
+				return dberr.NewFieldError(fmt.Sprintf("The following fields do not exist in this model: %s", rel.AccessorName()), nil)
+			}
+		}
+	}
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		val := attrs[k]
+		if fn, ok := val.(func() any); ok {
+			val = fn()
+		}
+		if k == "pk" {
+			if expr, ok := val.(Expression); ok {
+				if meta.PK != nil {
+					inst.State().SetPendingExpr(meta.PK.Attname(), expr)
+				}
+				continue
+			}
+			if err := inst.SetPK(val); err != nil {
+				return err
+			}
+			continue
+		}
+		f, err := meta.GetField(k)
+		if err != nil {
+			return err
+		}
+		if f.IsManyToMany() {
+			return dberr.NewFieldError(fmt.Sprintf("Direct assignment to the forward side of a many-to-many set is prohibited. Use %s.Set() instead.", f.Name()), nil)
+		}
+		if expr, ok := val.(Expression); ok {
+			inst.State().SetPendingExpr(f.Name(), expr)
+			continue
+		}
+		if err := assignFieldOrRelatedModel(inst, f, val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func assignFieldOrRelatedModel(inst Model, f Field, val any) error {
+	if fk, ok := asFK(f); ok {
+		if relModel, isModel := val.(Model); isModel {
+			if relModel == nil {
+				inst.State().SetCachedField(fk.Name(), nil)
+				return inst.SetFieldValue(fk.Attname(), nil)
+			}
+			inst.State().SetCachedField(fk.Name(), relModel)
+			tf := fk.resolveTargetField()
+			var fkID any
+			if tf != nil {
+				v, err := relModel.GetFieldValue(tf.Attname())
+				if err == nil {
+					fkID = v
+				} else {
+					fkID = relModel.PK()
+				}
+			} else {
+				fkID = relModel.PK()
+			}
+			return inst.SetFieldValue(fk.Attname(), fkID)
+		}
+		inst.State().DeleteCachedField(fk.Name())
+		return inst.SetFieldValue(fk.Attname(), val)
+	}
+	return inst.SetFieldValue(f.Attname(), val)
+}
+
+func (qs *QuerySet[T]) extractModelParams(params KV, defaults KV) (KV, error) {
+	out := make(KV)
+	for k, v := range params {
+		if !strings.Contains(k, LookupSep) {
+			out[k] = v
+		}
+	}
+	for k, v := range defaults {
+		out[k] = v
+	}
+	var invalid []string
+	for k := range out {
+		if k == "pk" && qs.meta != nil && qs.meta.PK != nil {
+			continue
+		}
+		if _, err := qs.meta.GetField(k); err != nil {
+			invalid = append(invalid, k)
+		}
+	}
+	if len(invalid) > 0 {
+		sort.Strings(invalid)
+		objName := "Model"
+		if qs.meta != nil {
+			objName = qs.meta.ObjectName
+		}
+		return nil, dberr.NewFieldError(fmt.Sprintf("Invalid field name(s) for model %s: '%s'.", objName, strings.Join(invalid, "', '")), nil)
+	}
+	return out, nil
+}
+
+func resolveCallablesKV(kv KV) KV {
+	if len(kv) == 0 {
+		return KV{}
+	}
+	out := make(KV, len(kv))
+	for k, v := range kv {
+		if fn, ok := v.(func() any); ok {
+			out[k] = fn()
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// GetOrCreate looks up an object matching params, creating one with defaults if not found.
+// Handles IntegrityError races inside an Atomic savepoint and retries Get(ctx, params).
+func (qs *QuerySet[T]) GetOrCreate(ctx context.Context, params KV, opts ...GetOrCreateOption) (T, bool, error) {
+	var zero T
+	if qs.err != nil {
+		return zero, false, qs.err
+	}
+	var cfg getOrCreateConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	defaults := cfg.defaults
+	if cfg.hasCreateDefaults {
+		defaults = cfg.createDefaults
+	}
+
+	writeQS := qs.clone()
+	writeQS.forWrite = true
+
+	obj, err := writeQS.Get(ctx, params)
+	if err == nil {
+		return obj, false, nil
+	}
+	if !errors.Is(err, dberr.ErrObjectDoesNotExist) {
+		return zero, false, err
+	}
+
+	createParams, err := writeQS.extractModelParams(params, defaults)
+	if err != nil {
+		return zero, false, err
+	}
+	db, err := writeQS.resolveDB()
+	if err != nil {
+		return zero, false, err
+	}
+
+	var createdObj T
+	txErr := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+		resolved := resolveCallablesKV(createParams)
+		var cErr error
+		createdObj, cErr = writeQS.Create(txCtx, resolved)
+		return cErr
+	})
+	if txErr == nil {
+		return createdObj, true, nil
+	}
+	if errors.Is(txErr, dberr.ErrIntegrity) {
+		existing, gErr := writeQS.Get(ctx, params)
+		if gErr == nil {
+			return existing, false, nil
+		}
+		if !errors.Is(gErr, dberr.ErrObjectDoesNotExist) {
+			return zero, false, gErr
+		}
+	}
+	return zero, false, txErr
+}
+
+// UpdateOrCreate atomically looks up (via SelectForUpdate) and updates an existing object
+// with WithDefaults, or creates a new one using WithCreateDefaults (falling back to WithDefaults).
+func (qs *QuerySet[T]) UpdateOrCreate(ctx context.Context, params KV, opts ...GetOrCreateOption) (T, bool, error) {
+	var zero T
+	if qs.err != nil {
+		return zero, false, qs.err
+	}
+	var cfg getOrCreateConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	updateDefaults := cfg.defaults
+	createDefaults := updateDefaults
+	if cfg.hasCreateDefaults {
+		createDefaults = cfg.createDefaults
+	}
+
+	writeQS := qs.clone()
+	writeQS.forWrite = true
+	db, err := writeQS.resolveDB()
+	if err != nil {
+		return zero, false, err
+	}
+
+	var resultObj T
+	var created bool
+	txErr := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+		obj, wasCreated, err := writeQS.SelectForUpdate().GetOrCreate(txCtx, params, WithDefaults(createDefaults))
+		if err != nil {
+			return err
+		}
+		if wasCreated {
+			resultObj = obj
+			created = true
+			return nil
+		}
+
+		resolvedUpdates := resolveCallablesKV(updateDefaults)
+		if err := applyModelAttrs(obj, writeQS.meta, resolvedUpdates); err != nil {
+			return err
+		}
+
+		allowedConcrete := writeQS.meta.NonPKConcreteFieldNames()
+		allConcrete := true
+		updateFields := make([]string, 0, len(resolvedUpdates))
+		for k := range resolvedUpdates {
+			if _, ok := allowedConcrete[k]; !ok {
+				allConcrete = false
+				break
+			}
+			updateFields = append(updateFields, k)
+		}
+
+		var saveOpts []SaveOption
+		saveOpts = append(saveOpts, WithUsing(db.Alias()))
+		if allConcrete && len(resolvedUpdates) > 0 {
+			// Include fields with AutoNow so they update on Save(WithUpdateFields(...)), matching Django.
+			pkSet := make(map[string]struct{})
+			for _, pkf := range writeQS.meta.PKFields() {
+				pkSet[pkf.Attname()] = struct{}{}
+			}
+			for _, f := range writeQS.meta.LocalConcreteFields {
+				if _, isPK := pkSet[f.Attname()]; isPK {
+					continue
+				}
+				if hasPreSaveHook(f) {
+					updateFields = append(updateFields, f.Attname())
+				}
+			}
+			saveOpts = append(saveOpts, WithUpdateFields(updateFields...))
+		}
+		if err := Save(txCtx, db, obj, saveOpts...); err != nil {
+			return err
+		}
+		resultObj = obj
+		created = false
+		return nil
+	})
+	if txErr != nil {
+		return zero, false, txErr
+	}
+	return resultObj, created, nil
+}
+
+func hasPreSaveHook(f Field) bool {
+	switch v := f.(type) {
+	case *DateField:
+		return v.AutoNow
+	case *DateTimeField:
+		return v.AutoNow
+	}
+	return false
+}
+
+// Update performs a bulk SQL UPDATE on all rows matching the QuerySet.
+func (qs *QuerySet[T]) Update(ctx context.Context, updates KV) (int64, error) {
+	if qs.err != nil {
+		return 0, qs.err
+	}
+	if err := qs.checkNotCombined("update"); err != nil {
+		return 0, err
+	}
+	if qs.query.IsSliced() {
+		return 0, dberr.NewFieldError("Cannot update a query once a slice has been taken.", nil)
+	}
+	if len(updates) == 0 {
+		return 0, nil
+	}
+	db, err := qs.resolveDB()
+	if err != nil {
+		return 0, err
+	}
+
+	uq := NewUpdateQuery(qs.meta)
+	uq.Query = qs.query.Clone()
+	if err := uq.AddUpdateValues(updates); err != nil {
+		return 0, err
+	}
+
+	// Inline annotation references in OrderBy if any.
+	if len(uq.OrderBy) > 0 {
+		newOrderBy := make([]any, 0, len(uq.OrderBy))
+		for _, item := range uq.OrderBy {
+			if s, ok := item.(string); ok {
+				desc := false
+				alias := s
+				if strings.HasPrefix(alias, "-") {
+					desc = true
+					alias = alias[1:]
+				}
+				if ann, exists := uq.Annotations[alias]; exists {
+					if ann.ContainsAggregate() {
+						return 0, dberr.NewFieldError(fmt.Sprintf("Cannot update when ordering by an aggregate: %s", alias), nil)
+					}
+					newOrderBy = append(newOrderBy, NewOrderBy(ann.Clone(), desc))
+					continue
+				}
+			}
+			newOrderBy = append(newOrderBy, item)
+		}
+		uq.OrderBy = newOrderBy
+	}
+	uq.ClearSelectClause()
+
+	var rowsAffected int64
+	err = conn.MarkForRollbackOnError(ctx, db, func() error {
+		var uErr error
+		rowsAffected, uErr = NewSQLUpdateCompiler(uq, db.Backend()).ExecuteSQL(ctx, db)
+		return uErr
+	})
+	if err != nil {
+		return 0, err
+	}
+	return rowsAffected, nil
+}
+
+// Delete collects and deletes all rows matching the QuerySet via Collector.
+func (qs *QuerySet[T]) Delete(ctx context.Context) (int64, map[string]int64, error) {
+	if qs.err != nil {
+		return 0, nil, qs.err
+	}
+	if err := qs.checkNotCombined("delete"); err != nil {
+		return 0, nil, err
+	}
+	if qs.query.IsSliced() {
+		return 0, nil, dberr.NewFieldError("Cannot use 'limit' or 'offset' with delete().", nil)
+	}
+	if len(qs.query.DistinctFields) > 0 {
+		return 0, nil, dberr.NewFieldError("Cannot call delete() after .distinct(*fields).", nil)
+	}
+	if qs.query.ValuesMode {
+		return 0, nil, dberr.NewFieldError("Cannot call delete() after .values() or .values_list().", nil)
+	}
+	db, err := qs.resolveDB()
+	if err != nil {
+		return 0, nil, err
+	}
+	c := NewCollector(db, WithDeleteOrigin(qs))
+	if err := c.CollectQuery(ctx, qs.query); err != nil {
+		return 0, nil, err
+	}
+	return c.Delete(ctx)
+}
+
+// BulkCreate inserts objs in batches without invoking model Save hooks.
+func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCreateOption) ([]T, error) {
+	if qs.err != nil {
+		return nil, qs.err
+	}
+	var cfg bulkCreateConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.batchSize < 0 || (len(opts) > 0 && cfg.batchSize == 0 && hasBatchSizeOpt(opts)) {
+		return nil, dberr.NewFieldError("Batch size must be a positive integer.", nil)
+	}
+	if qs.meta == nil {
+		return nil, dberr.NewFieldError("QuerySet has nil ModelMeta", nil)
+	}
+	for _, p := range qs.meta.GetParentList() {
+		if p.GetConcreteModel() != qs.meta.GetConcreteModel() {
+			return nil, dberr.NewFieldError("Can't bulk create a multi-table inherited model", nil)
+		}
+	}
+	if len(objs) == 0 {
+		return objs, nil
+	}
+
+	db, err := qs.resolveDB()
+	if err != nil {
+		return nil, err
+	}
+	feat := db.Features()
+
+	if cfg.ignoreConflicts && cfg.updateConflicts {
+		return nil, dberr.NewFieldError("ignore_conflicts and update_conflicts are mutually exclusive.", nil)
+	}
+	onConflict := ""
+	var uniqueFields []Field
+	var updateFields []Field
+	if cfg.ignoreConflicts {
+		if feat != nil && !feat.SupportsIgnoreConflicts() {
+			return nil, dberr.NewNotSupportedError("This database backend does not support ignoring conflicts.", nil)
+		}
+		onConflict = "ignore"
+	} else if cfg.updateConflicts {
+		if feat != nil && !feat.SupportsUpdateConflicts() {
+			return nil, dberr.NewNotSupportedError("This database backend does not support updating conflicts.", nil)
+		}
+		if len(cfg.updateFields) == 0 {
+			return nil, dberr.NewFieldError("Fields that will be updated when a row insertion fails on conflicts must be provided.", nil)
+		}
+		if len(cfg.uniqueFields) > 0 && feat != nil && !feat.SupportsUpdateConflictsWithTarget() {
+			return nil, dberr.NewNotSupportedError("This database backend does not support updating conflicts with specifying unique fields that can trigger the upsert.", nil)
+		}
+		if len(cfg.uniqueFields) == 0 && (feat == nil || feat.SupportsUpdateConflictsWithTarget()) {
+			return nil, dberr.NewFieldError("Unique fields that can trigger the upsert must be provided.", nil)
+		}
+		pkNames := make(map[string]struct{})
+		for _, pkf := range qs.meta.PKFields() {
+			pkNames[pkf.Name()] = struct{}{}
+			pkNames[pkf.Attname()] = struct{}{}
+		}
+		for _, name := range cfg.updateFields {
+			f, err := qs.meta.GetField(name)
+			if err != nil {
+				return nil, err
+			}
+			if !f.IsConcrete() || f.IsManyToMany() {
+				return nil, dberr.NewFieldError("bulk_create() can only be used with concrete fields in update_fields.", nil)
+			}
+			if _, isPK := pkNames[f.Name()]; isPK {
+				return nil, dberr.NewFieldError("bulk_create() cannot be used with primary keys in update_fields.", nil)
+			}
+			updateFields = append(updateFields, f)
+		}
+		for _, name := range cfg.uniqueFields {
+			if name == "pk" && qs.meta.PK != nil {
+				uniqueFields = append(uniqueFields, qs.meta.PK)
+				continue
+			}
+			f, err := qs.meta.GetField(name)
+			if err != nil {
+				return nil, err
+			}
+			if !f.IsConcrete() || f.IsManyToMany() {
+				return nil, dberr.NewFieldError("bulk_create() can only be used with concrete fields in unique_fields.", nil)
+			}
+			uniqueFields = append(uniqueFields, f)
+		}
+		onConflict = "update"
+	}
+
+	concrete := qs.meta.GetConcreteModel()
+	var fields []Field
+	for _, f := range concrete.ConcreteFields {
+		if !f.IsGenerated() {
+			fields = append(fields, f)
+		}
+	}
+
+	var withPK, withoutPK []Model
+	for _, obj := range objs {
+		if !isModelPKSet(obj, qs.meta) && qs.meta.PK != nil {
+			if genPK := qs.meta.PK.GetPKValueOnSave(obj); genPK != nil {
+				if err := obj.SetFieldValue(qs.meta.PK.Attname(), genPK); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if feat != nil && !feat.SupportsDefaultKeywordInBulkInsert() {
+			for _, f := range concrete.ConcreteFields {
+				if f.IsGenerated() {
+					continue
+				}
+				v, _ := obj.GetFieldValue(f.Attname())
+				if _, isDBDef := v.(*DatabaseDefault); isDBDef {
+					_ = obj.SetFieldValue(f.Attname(), f.DBDefaultSQL())
+				}
+			}
+		}
+		if isModelPKSet(obj, qs.meta) {
+			withPK = append(withPK, obj)
+		} else {
+			withoutPK = append(withoutPK, obj)
+		}
+	}
+
+	returningFields := concrete.DBReturningFields()
+	bulkReturn := feat != nil && feat.CanReturnColumnsFromBulkInsert() && (onConflict == "" || onConflict == "update")
+
+	insertBatches := func(txCtx context.Context, batchObjs []Model, insFields []Field, retFields []Field) error {
+		if len(batchObjs) == 0 {
+			return nil
+		}
+		bs := len(batchObjs)
+		maxP := 0
+		if feat != nil && feat.MaxQueryParams() > 0 {
+			maxP = feat.MaxQueryParams()
+		}
+		if maxP > 0 && len(insFields) > 0 {
+			maxBatch := maxP / len(insFields)
+			if maxBatch < 1 {
+				maxBatch = 1
+			}
+			if maxBatch < bs {
+				bs = maxBatch
+			}
+		}
+		if cfg.batchSize > 0 && cfg.batchSize < bs {
+			bs = cfg.batchSize
+		}
+
+		for offset := 0; offset < len(batchObjs); offset += bs {
+			end := offset + bs
+			if end > len(batchObjs) {
+				end = len(batchObjs)
+			}
+			chunk := batchObjs[offset:end]
+			iq := NewInsertQuery(concrete)
+			iq.OnConflict = onConflict
+			iq.UpdateFields = updateFields
+			iq.UniqueFields = uniqueFields
+			iq.InsertValues(insFields, chunk, false)
+
+			var effectiveReturning []Field
+			if bulkReturn {
+				effectiveReturning = retFields
+			}
+			returnedRows, err := NewSQLInsertCompiler(iq, db.Backend()).ExecuteSQL(txCtx, db, effectiveReturning)
+			if err != nil {
+				return err
+			}
+			if len(effectiveReturning) > 0 && len(returnedRows) > 0 {
+				for i, row := range returnedRows {
+					if i >= len(chunk) {
+						break
+					}
+					for j, rf := range effectiveReturning {
+						if j < len(row) {
+							if err := chunk[i].SetFieldValue(rf.Attname(), row[j]); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+			for _, m := range chunk {
+				m.State().Adding = false
+				m.State().DB = db.Alias()
+			}
+		}
+		return nil
+	}
+
+	spFalse := false
+	err = conn.Atomic(ctx, db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		if len(withPK) > 0 {
+			if err := insertBatches(txCtx, withPK, fields, returningFields); err != nil {
+				return err
+			}
+		}
+		if len(withoutPK) > 0 {
+			var noAutoFields []Field
+			for _, f := range fields {
+				if !f.IsAutoField() {
+					noAutoFields = append(noAutoFields, f)
+				}
+			}
+			if err := insertBatches(txCtx, withoutPK, noAutoFields, returningFields); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return objs, nil
+}
+
+func hasBatchSizeOpt(opts []BulkCreateOption) bool {
+	var c bulkCreateConfig
+	c.batchSize = -1
+	for _, o := range opts {
+		if o != nil {
+			o(&c)
+		}
+	}
+	return c.batchSize == 0
+}
+
+// BulkUpdate updates the specified fields on all objs in batches using SQL CASE/WHEN.
+func (qs *QuerySet[T]) BulkUpdate(ctx context.Context, objs []T, fields []string, batchSize ...int) (int64, error) {
+	if qs.err != nil {
+		return 0, qs.err
+	}
+	if len(batchSize) > 0 && batchSize[0] <= 0 {
+		return 0, dberr.NewFieldError("Batch size must be a positive integer.", nil)
+	}
+	if len(fields) == 0 {
+		return 0, dberr.NewFieldError("Field names must be given to bulk_update().", nil)
+	}
+	if len(objs) == 0 {
+		return 0, nil
+	}
+	if qs.meta == nil {
+		return 0, dberr.NewFieldError("QuerySet has nil ModelMeta", nil)
+	}
+
+	pkSet := make(map[string]struct{})
+	for _, pkf := range qs.meta.PKFields() {
+		pkSet[pkf.Name()] = struct{}{}
+		pkSet[pkf.Attname()] = struct{}{}
+	}
+	for _, p := range qs.meta.GetParentList() {
+		for _, pkf := range p.PKFields() {
+			pkSet[pkf.Name()] = struct{}{}
+			pkSet[pkf.Attname()] = struct{}{}
+		}
+	}
+
+	resolvedFields := make([]Field, 0, len(fields))
+	for _, name := range fields {
+		f, err := qs.meta.GetField(name)
+		if err != nil {
+			return 0, err
+		}
+		if !f.IsConcrete() || f.IsManyToMany() {
+			return 0, dberr.NewFieldError("bulk_update() can only be used with concrete fields.", nil)
+		}
+		if _, isPK := pkSet[f.Name()]; isPK {
+			return 0, dberr.NewFieldError("bulk_update() cannot be used with primary key fields.", nil)
+		}
+		resolvedFields = append(resolvedFields, f)
+	}
+
+	for _, obj := range objs {
+		if !isModelPKSet(obj, qs.meta) {
+			return 0, dberr.NewFieldError("All bulk_update() objects must have a primary key set.", nil)
+		}
+	}
+
+	db, err := qs.resolveDB()
+	if err != nil {
+		return 0, err
+	}
+	feat := db.Features()
+	bs := len(objs)
+	if feat != nil && feat.MaxQueryParams() > 0 {
+		// Each row uses 1 param in pk__in + 2 params per field (WHEN pk = ? THEN ?)
+		perObj := 1 + 2*len(resolvedFields)
+		maxBatch := feat.MaxQueryParams() / perObj
+		if maxBatch < 1 {
+			maxBatch = 1
+		}
+		if maxBatch < bs {
+			bs = maxBatch
+		}
+	}
+	if len(batchSize) > 0 && batchSize[0] < bs {
+		bs = batchSize[0]
+	}
+
+	var totalUpdated int64
+	spFalse := false
+	err = conn.Atomic(ctx, db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		for offset := 0; offset < len(objs); offset += bs {
+			end := offset + bs
+			if end > len(objs) {
+				end = len(objs)
+			}
+			chunk := objs[offset:end]
+			pks := make([]any, len(chunk))
+			for i, obj := range chunk {
+				pks[i] = obj.PK()
+			}
+			updateKV := make(KV, len(resolvedFields))
+			for _, f := range resolvedFields {
+				whens := make([]*When, len(chunk))
+				for i, obj := range chunk {
+					var val any
+					if pending, ok := obj.State().GetPendingExpr(f.Name(), f.Attname()); ok {
+						val = pending
+					} else {
+						val, err = obj.GetFieldValue(f.Attname())
+						if err != nil {
+							return err
+						}
+					}
+					var thenExpr Expression
+					if expr, ok := val.(Expression); ok {
+						thenExpr = expr
+					} else {
+						thenExpr = NewValue(val, f)
+					}
+					whens[i] = NewWhen(KV{"pk": obj.PK()}, thenExpr)
+				}
+				updateKV[f.Attname()] = NewCase(whens, nil, f)
+			}
+			n, err := qs.Filter(KV{"pk__in": pks}).Update(txCtx, updateKV)
+			if err != nil {
+				return err
+			}
+			totalUpdated += n
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return totalUpdated, nil
+}
+
+// InBulk returns a map keyed by fieldName (default "pk") mapping IDs in idList to objects.
+// An empty non-nil idList executes 0 queries and returns an empty map; nil idList returns all rows.
+func (qs *QuerySet[T]) InBulk(ctx context.Context, idList []any, fieldName ...string) (map[any]T, error) {
+	if qs.err != nil {
+		return nil, qs.err
+	}
+	if qs.query.IsSliced() {
+		return nil, dberr.NewFieldError("Cannot use 'limit' or 'offset' with in_bulk().", nil)
+	}
+	if qs.query.ValuesMode {
+		return nil, dberr.NewFieldError("in_bulk() cannot be used with values() or values_list().", nil)
+	}
+	fname := "pk"
+	if len(fieldName) > 0 && fieldName[0] != "" {
+		fname = fieldName[0]
+	}
+
+	var keyField Field
+	if fname == "pk" {
+		if qs.meta != nil {
+			keyField = qs.meta.PK
+		}
+	} else if qs.meta != nil {
+		f, err := qs.meta.GetField(fname)
+		if err != nil {
+			return nil, err
+		}
+		keyField = f
+		isUnique := f.IsUnique()
+		if !isUnique {
+			for _, c := range qs.meta.Constraints {
+				if c.Kind == "UNIQUE" && c.Condition == nil && len(c.Fields) == 1 && (c.Fields[0] == f.Name() || c.Fields[0] == f.Attname()) {
+					isUnique = true
+					break
+				}
+			}
+		}
+		if !isUnique && !(len(qs.query.DistinctFields) == 1 && qs.query.DistinctFields[0] == fname) {
+			return nil, dberr.NewFieldError(fmt.Sprintf("in_bulk()'s field_name must be a unique field but %q isn't.", fname), nil)
+		}
+	}
+
+	out := make(map[any]T)
+	if idList != nil && len(idList) == 0 {
+		return out, nil
+	}
+
+	var items []T
+	if idList == nil {
+		var err error
+		items, err = qs.Fetch(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		db, err := qs.resolveDB()
+		if err != nil {
+			return nil, err
+		}
+		bs := len(idList)
+		if db.Features() != nil && db.Features().MaxQueryParams() > 0 {
+			numFields := 1
+			if fname == "pk" && qs.meta != nil && len(qs.meta.PKFields()) > 1 {
+				numFields = len(qs.meta.PKFields())
+			}
+			maxBatch := db.Features().MaxQueryParams() / numFields
+			if maxBatch < 1 {
+				maxBatch = 1
+			}
+			if maxBatch < bs {
+				bs = maxBatch
+			}
+		}
+		for offset := 0; offset < len(idList); offset += bs {
+			end := offset + bs
+			if end > len(idList) {
+				end = len(idList)
+			}
+			chunkItems, err := qs.Filter(KV{fname + LookupSep + "in": idList[offset:end]}).Fetch(ctx)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, chunkItems...)
+		}
+	}
+
+	for _, item := range items {
+		var key any
+		if fname == "pk" || keyField == nil {
+			key = item.PK()
+		} else {
+			key, _ = item.GetFieldValue(keyField.Attname())
+		}
+		out[key] = item
+	}
+	return out, nil
+}
+
+// Iterator returns a Go 1.23+ iter.Seq2[T, error] streaming results from the database.
+func (qs *QuerySet[T]) Iterator(ctx context.Context, chunkSize ...int) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		var zero T
+		if qs.err != nil {
+			yield(zero, qs.err)
+			return
+		}
+		cs := 0
+		if len(chunkSize) > 0 {
+			cs = chunkSize[0]
+			if cs <= 0 {
+				yield(zero, dberr.NewFieldError("Chunk size must be strictly positive.", nil))
+				return
+			}
+		} else if len(qs.prefetchLookups) > 0 {
+			yield(zero, dberr.NewFieldError("chunk_size must be provided when using QuerySet.Iterator() after PrefetchRelated().", nil))
+			return
+		}
+
+		db, err := qs.resolveDB()
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+
+		b := db.Backend()
+		compiler := NewSQLCompiler(qs.query, b)
+		sqlStr, args, err := compiler.AsSQL(true, true)
+		if err != nil {
+			if err == dberr.ErrEmptyResultSet {
+				return
+			}
+			yield(zero, err)
+			return
+		}
+		rows, err := db.QueryContext(ctx, sqlStr, args...)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		defer rows.Close()
+
+		colCount := len(compiler.Select)
+		if colCount == 0 {
+			return
+		}
+		dbAlias := db.Alias()
+
+		flushChunk := func(chunk []Model) bool {
+			if len(chunk) == 0 {
+				return true
+			}
+			if len(qs.prefetchLookups) > 0 {
+				lookups := make([]any, len(qs.prefetchLookups))
+				for i, p := range qs.prefetchLookups {
+					lookups[i] = p
+				}
+				if err := prefetchRunner(ctx, db, chunk, lookups...); err != nil {
+					yield(zero, err)
+					return false
+				}
+			}
+			for _, m := range chunk {
+				typed, err := castModel[T](m)
+				if err != nil {
+					yield(zero, err)
+					return false
+				}
+				if !yield(typed, nil) {
+					return false
+				}
+			}
+			return true
+		}
+
+		var chunk []Model
+		for rows.Next() {
+			rawVals := make([]any, colCount)
+			ptrs := make([]any, colCount)
+			for i := range rawVals {
+				ptrs[i] = &rawVals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				yield(zero, db.TranslateError(err))
+				return
+			}
+			inst, err := instantiateFromKlassInfo(compiler.KlassInfo, compiler.Select, rawVals, b, dbAlias, true)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if inst == nil {
+				continue
+			}
+			state := inst.State()
+			for alias, idx := range compiler.Annotations {
+				if idx >= 0 && idx < len(rawVals) {
+					v := rawVals[idx]
+					if v != nil && compiler.Select[idx].Expr != nil {
+						if outF, err := compiler.Select[idx].Expr.GetOutputField(); err == nil && outF != nil {
+							if conv, err := outF.FromDBValue(v, compiler.Select[idx].Expr, b); err == nil {
+								v = conv
+							}
+						}
+					}
+					state.SetAnnotation(alias, v)
+				}
+			}
+			if len(qs.prefetchLookups) > 0 {
+				chunk = append(chunk, inst)
+				if len(chunk) >= cs {
+					if !flushChunk(chunk) {
+						return
+					}
+					chunk = chunk[:0]
+				}
+			} else {
+				typed, err := castModel[T](inst)
+				if err != nil {
+					yield(zero, err)
+					return
+				}
+				if !yield(typed, nil) {
+					return
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			yield(zero, db.TranslateError(err))
+			return
+		}
+		flushChunk(chunk)
+	}
+}
+
+// Explain executes an EXPLAIN statement for the QuerySet's SQL query and returns the plan text.
+func (qs *QuerySet[T]) Explain(ctx context.Context, opts ...ExplainOption) (string, error) {
+	if qs.err != nil {
+		return "", qs.err
+	}
+	var cfg explainConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	db, err := qs.resolveDB()
+	if err != nil {
+		return "", err
+	}
+	b := db.Backend()
+	sqlStr, args, err := NewSQLCompiler(qs.query, b).AsSQL(true, true)
+	if err != nil {
+		return "", err
+	}
+	prefix := "EXPLAIN"
+	if b != nil && b.Vendor() == "sqlite" {
+		prefix = "EXPLAIN QUERY PLAN"
+	} else if cfg.analyze || cfg.format != "" {
+		var parts []string
+		if cfg.analyze {
+			parts = append(parts, "ANALYZE")
+		}
+		if cfg.format != "" {
+			parts = append(parts, "FORMAT "+strings.ToUpper(cfg.format))
+		}
+		if len(parts) > 0 {
+			prefix = fmt.Sprintf("EXPLAIN (%s)", strings.Join(parts, ", "))
+		}
+	}
+	rows, err := db.QueryContext(ctx, prefix+" "+sqlStr, args...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	cols, _ := rows.Columns()
+	var lines []string
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return "", db.TranslateError(err)
+		}
+		parts := make([]string, len(vals))
+		for i, v := range vals {
+			parts[i] = fmt.Sprint(v)
+		}
+		lines = append(lines, strings.Join(parts, " | "))
+	}
+	return strings.Join(lines, "\n"), rows.Err()
+}
+
+// Raw returns a RawQuerySet[T] executing rawSQL with params.
+func (qs *QuerySet[T]) Raw(rawSQL string, params ...any) *RawQuerySet[T] {
+	return &RawQuerySet[T]{
+		meta:       qs.meta,
+		db:         qs.db,
+		conns:      qs.conns,
+		usingAlias: qs.usingAlias,
+		rawSQL:     rawSQL,
+		params:     params,
+	}
+}
+
+// --- ValuesQuerySet ---
+
+// ValuesQuerySet is a chainable QuerySet variant returning maps, value tuples, or flat slices.
+type ValuesQuerySet struct {
+	base   *QuerySet[Model]
+	fields []string
+}
+
+func newValuesQuerySet(base *QuerySet[Model], fields ...string) *ValuesQuerySet {
+	v := &ValuesQuerySet{
+		base:   base,
+		fields: append([]string(nil), fields...),
+	}
+	if v.base.err != nil {
+		return v
+	}
+	if err := v.applyFields(); err != nil {
+		v.base.err = err
+	}
+	return v
+}
+
+func (v *ValuesQuerySet) applyFields() error {
+	q := v.base.query
+	fieldNames := v.fields
+	if len(fieldNames) == 0 && v.base.meta != nil {
+		for _, f := range v.base.meta.ConcreteFields {
+			fieldNames = append(fieldNames, f.Name())
+		}
+		for _, k := range q.AnnotationOrder {
+			if q.AnnotationMask == nil || q.AnnotationMask[k] {
+				fieldNames = append(fieldNames, k)
+			}
+		}
+	}
+	q.ClearSelectClause()
+	if err := q.AddFields(fieldNames, true); err != nil {
+		return err
+	}
+	v.fields = fieldNames
+	return nil
+}
+
+func (v *ValuesQuerySet) clone() *ValuesQuerySet {
+	return &ValuesQuerySet{
+		base:   v.base.clone(),
+		fields: append([]string(nil), v.fields...),
+	}
+}
+
+func (v *ValuesQuerySet) All() *ValuesQuerySet { return v.clone() }
+func (v *ValuesQuerySet) None() *ValuesQuerySet {
+	cp := v.clone()
+	cp.base.query.SetEmpty()
+	return cp
+}
+func (v *ValuesQuerySet) Filter(args ...any) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Filter(args...)
+	return cp
+}
+func (v *ValuesQuerySet) Exclude(args ...any) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Exclude(args...)
+	return cp
+}
+func (v *ValuesQuerySet) OrderBy(fields ...any) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.OrderBy(fields...)
+	return cp
+}
+func (v *ValuesQuerySet) Reverse() *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Reverse()
+	return cp
+}
+func (v *ValuesQuerySet) Distinct(fields ...string) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Distinct(fields...)
+	return cp
+}
+func (v *ValuesQuerySet) Slice(start, stop int64) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Slice(start, stop)
+	return cp
+}
+func (v *ValuesQuerySet) Limit(n int64) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Limit(n)
+	return cp
+}
+func (v *ValuesQuerySet) Offset(n int64) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Offset(n)
+	return cp
+}
+func (v *ValuesQuerySet) Using(alias string) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Using(alias)
+	return cp
+}
+func (v *ValuesQuerySet) UsingDB(db *conn.DB) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.UsingDB(db)
+	return cp
+}
+func (v *ValuesQuerySet) Annotate(annotations map[string]Expression) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Annotate(annotations)
+	if cp.base.err == nil {
+		_ = cp.applyFields()
+	}
+	return cp
+}
+func (v *ValuesQuerySet) Alias(aliases map[string]Expression) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.Alias(aliases)
+	return cp
+}
+func (v *ValuesQuerySet) Count(ctx context.Context) (int64, error)  { return v.base.Count(ctx) }
+func (v *ValuesQuerySet) Exists(ctx context.Context) (bool, error)  { return v.base.Exists(ctx) }
+func (v *ValuesQuerySet) Aggregate(ctx context.Context, aggs map[string]Expression) (map[string]any, error) {
+	return v.base.Aggregate(ctx, aggs)
+}
+
+func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, error) {
+	if v.base.err != nil {
+		return nil, nil, v.base.err
+	}
+	db, err := v.base.resolveDB()
+	if err != nil {
+		return nil, nil, err
+	}
+	b := db.Backend()
+	compiler := NewSQLCompiler(v.base.query, b)
+	sqlStr, args, err := compiler.AsSQL(true, true)
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	names := make([]string, len(compiler.Select))
+	for i, si := range compiler.Select {
+		if i < len(v.base.query.ValuesSelect) {
+			names[i] = v.base.query.ValuesSelect[i]
+		} else if si.ColAlias != "" {
+			names[i] = si.ColAlias
+		} else {
+			names[i] = fmt.Sprintf("col%d", i+1)
+		}
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	var result [][]any
+	for rows.Next() {
+		vals := make([]any, len(compiler.Select))
+		ptrs := make([]any, len(compiler.Select))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, nil, db.TranslateError(err)
+		}
+		for i, si := range compiler.Select {
+			if vals[i] == nil {
+				continue
+			}
+			var field Field
+			if si.Target != nil {
+				field = si.Target
+			} else if si.Expr != nil {
+				field, _ = si.Expr.GetOutputField()
+			}
+			if field != nil {
+				if conv, err := field.FromDBValue(vals[i], si.Expr, b); err == nil {
+					vals[i] = conv
+				}
+			}
+		}
+		result = append(result, vals)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, db.TranslateError(err)
+	}
+	return names, result, nil
+}
+
+// Maps executes the ValuesQuerySet and returns []map[string]any.
+func (v *ValuesQuerySet) Maps(ctx context.Context) ([]map[string]any, error) {
+	names, rows, err := v.executeSelect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, len(rows))
+	for i, row := range rows {
+		m := make(map[string]any, len(names))
+		for j, name := range names {
+			if j < len(row) {
+				m[name] = row[j]
+			}
+		}
+		out[i] = m
+	}
+	return out, nil
+}
+
+// Rows executes the ValuesQuerySet and returns [][]any.
+func (v *ValuesQuerySet) Rows(ctx context.Context) ([][]any, error) {
+	_, rows, err := v.executeSelect(ctx)
+	return rows, err
+}
+
+// Flat executes a single-field ValuesQuerySet and returns []any.
+func (v *ValuesQuerySet) Flat(ctx context.Context) ([]any, error) {
+	if len(v.fields) > 1 {
+		return nil, dberr.NewFieldError("Flat() is not valid when ValuesList is called with more than one field.", nil)
+	}
+	_, rows, err := v.executeSelect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]any, len(rows))
+	for i, r := range rows {
+		if len(r) > 0 {
+			out[i] = r[0]
+		}
+	}
+	return out, nil
+}
+
+// Get executes the ValuesQuerySet expecting a single row map.
+func (v *ValuesQuerySet) Get(ctx context.Context, args ...any) (map[string]any, error) {
+	cp := v.clone()
+	if len(args) > 0 {
+		cp = cp.Filter(args...)
+	}
+	if cp.base.err != nil {
+		return nil, cp.base.err
+	}
+	cp = cp.Limit(maxGetResults)
+	items, err := cp.Maps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	objName := "Model"
+	if v.base.meta != nil {
+		objName = v.base.meta.ObjectName
+	}
+	if len(items) == 0 {
+		return nil, dberr.NewDoesNotExistError(objName, "", nil)
+	}
+	if len(items) > 1 {
+		return nil, dberr.NewMultipleObjectsReturnedError(objName, len(items), "", nil)
+	}
+	return items[0], nil
+}
+
+// First returns the first row map or nil if empty.
+func (v *ValuesQuerySet) First(ctx context.Context) (map[string]any, error) {
+	items, err := v.Limit(1).Maps(ctx)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	return items[0], nil
+}
+
+// Last returns the last row map or nil if empty.
+func (v *ValuesQuerySet) Last(ctx context.Context) (map[string]any, error) {
+	items, err := v.Reverse().Limit(1).Maps(ctx)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	return items[0], nil
+}
+
+// --- RawQuerySet ---
+
+// RawQuerySet executes a raw SQL query and maps columns onto T model instances.
+type RawQuerySet[T Model] struct {
+	meta            *ModelMeta
+	db              *conn.DB
+	conns           *conn.Connections
+	usingAlias      string
+	rawSQL          string
+	params          []any
+	prefetchLookups []*PrefetchSpec
+}
+
+func (r *RawQuerySet[T]) clone() *RawQuerySet[T] {
+	cp := *r
+	cp.params = append([]any(nil), r.params...)
+	if len(r.prefetchLookups) > 0 {
+		cp.prefetchLookups = make([]*PrefetchSpec, len(r.prefetchLookups))
+		for i, p := range r.prefetchLookups {
+			cp.prefetchLookups[i] = p.clone()
+		}
+	}
+	return &cp
+}
+
+func (r *RawQuerySet[T]) Using(alias string) *RawQuerySet[T] {
+	cp := r.clone()
+	cp.usingAlias = alias
+	if cp.conns != nil && alias != "" {
+		if db, err := cp.conns.Get(alias); err == nil {
+			cp.db = db
+		}
+	}
+	return cp
+}
+
+func (r *RawQuerySet[T]) UsingDB(db *conn.DB) *RawQuerySet[T] {
+	cp := r.clone()
+	cp.db = db
+	if db != nil {
+		cp.usingAlias = db.Alias()
+	}
+	return cp
+}
+
+func (r *RawQuerySet[T]) PrefetchRelated(lookups ...any) *RawQuerySet[T] {
+	cp := r.clone()
+	for _, raw := range lookups {
+		switch v := raw.(type) {
+		case string:
+			cp.prefetchLookups = append(cp.prefetchLookups, &PrefetchSpec{PrefetchThrough: v, PrefetchTo: v})
+		case *PrefetchSpec:
+			if v != nil {
+				cp.prefetchLookups = append(cp.prefetchLookups, v.clone())
+			}
+		}
+	}
+	return cp
+}
+
+func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
+	db := r.db
+	if db == nil && r.conns != nil && r.usingAlias != "" {
+		var err error
+		db, err = r.conns.Get(r.usingAlias)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if db == nil {
+		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	rows, err := db.QueryContext(ctx, r.rawSQL, r.params...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	colToField := make(map[string]Field)
+	if r.meta != nil {
+		for _, f := range r.meta.ConcreteFields {
+			colToField[f.Column()] = f
+		}
+	}
+
+	var models []Model
+	b := db.Backend()
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, db.TranslateError(err)
+		}
+		inst := newModelForMeta(r.meta)
+		loaded := make(map[string]struct{})
+		for i, col := range cols {
+			if f, ok := colToField[col]; ok {
+				conv, err := f.FromDBValue(vals[i], nil, b)
+				if err != nil {
+					return nil, err
+				}
+				if err := inst.SetFieldValue(f.Attname(), conv); err != nil {
+					return nil, err
+				}
+				loaded[f.Attname()] = struct{}{}
+			} else {
+				inst.State().SetAnnotation(col, vals[i])
+			}
+		}
+		inst.State().Adding = false
+		inst.State().DB = db.Alias()
+		if r.meta != nil {
+			for _, f := range r.meta.ConcreteFields {
+				if _, ok := loaded[f.Attname()]; !ok {
+					inst.State().MarkDeferred(f.Attname())
+				}
+			}
+		}
+		models = append(models, inst)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, db.TranslateError(err)
+	}
+	if len(r.prefetchLookups) > 0 && len(models) > 0 {
+		lookups := make([]any, len(r.prefetchLookups))
+		for i, p := range r.prefetchLookups {
+			lookups[i] = p
+		}
+		if err := prefetchRunner(ctx, db, models, lookups...); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]T, len(models))
+	for i, m := range models {
+		typed, err := castModel[T](m)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = typed
+	}
+	return out, nil
+}
+
+// --- Internal Helpers ---
+
+func executeRawSelect(ctx context.Context, db *conn.DB, q *Query) ([][]any, error) {
+	compiler := NewSQLCompiler(q, db.Backend())
+	sqlStr, args, err := compiler.AsSQL(true, true)
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return nil, nil
+		}
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := len(compiler.Select)
+	if cols == 0 {
+		sqlCols, _ := rows.Columns()
+		cols = len(sqlCols)
+	}
+	var out [][]any
+	for rows.Next() {
+		vals := make([]any, cols)
+		ptrs := make([]any, cols)
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, db.TranslateError(err)
+		}
+		out = append(out, vals)
+	}
+	return out, rows.Err()
+}
+
+func castModel[T Model](m Model) (T, error) {
+	var zero T
+	if m == nil {
+		return zero, nil
+	}
+	if typed, ok := m.(T); ok {
+		return typed, nil
+	}
+	return zero, dberr.NewFieldError(fmt.Sprintf("cannot convert %T to target model type %T", m, zero), nil)
+}
+
+func toInt64Any(v any) (int64, error) {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return rv.Int(), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return int64(rv.Uint()), nil
+	case reflect.Float32, reflect.Float64:
+		return int64(rv.Float()), nil
+	default:
+		return 0, fmt.Errorf("cannot convert %T to int64", v)
+	}
+}
