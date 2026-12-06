@@ -129,7 +129,10 @@ func (uq *UpdateQuery) GetRelatedUpdates() []*UpdateQuery {
 		rq := NewUpdateQuery(model)
 		_ = rq.AddUpdateFields(vals)
 		if uq.RelatedIDs != nil {
-			if ids, ok := uq.RelatedIDs[model]; ok {
+			ids := uq.RelatedIDs[model]
+			if len(ids) == 0 {
+				rq.SetEmpty()
+			} else {
 				_ = rq.AddFilter("pk__in", ids)
 			}
 		}

@@ -287,6 +287,7 @@ func (f *FExpr) Div(rhs any) *CombinedExpression { return NewCombinedExpression(
 func (f *FExpr) Mod(rhs any) *CombinedExpression { return NewCombinedExpression(f, "%%", asExpression(rhs)) }
 func (f *FExpr) Asc(opts ...OrderOption) *OrderBy  { return NewOrderBy(f, false, opts...) }
 func (f *FExpr) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, opts...) }
+func (f *FExpr) Negate() *NegatedExpression        { return NotExpr(f) }
 
 // --- OuterRef & ResolvedOuterRef ---
 
@@ -1287,4 +1288,94 @@ func (d *DatabaseDefault) AsSQL(_ *SQLCompiler, b backend.Backend) (string, []an
 func (d *DatabaseDefault) RelabeledClone(map[string]string) Expression { return d.Clone() }
 func (d *DatabaseDefault) Clone() Expression {
 	return &DatabaseDefault{BaseExpression: BaseExpression{OutputField: d.OutputField}, Field: d.Field}
+}
+
+// --- NegatedExpression (~expr) ---
+
+// NegatedExpression represents Django's ~expr negation on conditional/boolean expressions.
+type NegatedExpression struct {
+	BaseExpression
+	Inner Expression
+}
+
+// NotExpr constructs a NegatedExpression (~expr) over a conditional/boolean expression.
+func NotExpr(expr any) *NegatedExpression {
+	return &NegatedExpression{
+		BaseExpression: BaseExpression{OutputField: NewBooleanField("")},
+		Inner:          asExpression(expr),
+	}
+}
+
+func (n *NegatedExpression) GetSourceExpressions() []Expression {
+	if n.Inner == nil {
+		return nil
+	}
+	return []Expression{n.Inner}
+}
+func (n *NegatedExpression) SetSourceExpressions(exprs []Expression) {
+	if len(exprs) > 0 {
+		n.Inner = exprs[0]
+	}
+}
+func (n *NegatedExpression) ContainsAggregate() bool        { return n.Inner != nil && n.Inner.ContainsAggregate() }
+func (n *NegatedExpression) ContainsOverClause() bool       { return n.Inner != nil && n.Inner.ContainsOverClause() }
+func (n *NegatedExpression) ContainsColumnReferences() bool { return n.Inner != nil && n.Inner.ContainsColumnReferences() }
+func (n *NegatedExpression) IsSummary() bool                { return n.Inner != nil && n.Inner.IsSummary() }
+func (n *NegatedExpression) GetGroupByCols() []*Col {
+	if n.Inner == nil {
+		return nil
+	}
+	return n.Inner.GetGroupByCols()
+}
+
+func isConditionalExpression(expr Expression) bool {
+	switch expr.(type) {
+	case *WhereNode, *Exists, Lookup, *NegatedExpression:
+		return true
+	}
+	outField, err := expr.GetOutputField()
+	if err == nil && outField != nil && outField.InternalType() == "BooleanField" {
+		return true
+	}
+	return false
+}
+
+func (n *NegatedExpression) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if n.Inner == nil {
+		return nil, dberr.NewFieldError("Cannot negate non-conditional expressions.", nil)
+	}
+	res, err := n.Inner.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	if !isConditionalExpression(res) {
+		return nil, dberr.NewFieldError("Cannot negate non-conditional expressions.", nil)
+	}
+	cp := *n
+	cp.Inner = res
+	return &cp, nil
+}
+
+func (n *NegatedExpression) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	sqlStr, params, err := compiler.Compile(n.Inner)
+	if err != nil {
+		return "", nil, err
+	}
+	return fmt.Sprintf("NOT (%s)", sqlStr), params, nil
+}
+
+func (n *NegatedExpression) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *n
+	if n.Inner != nil {
+		cp.Inner = n.Inner.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+
+func (n *NegatedExpression) Clone() Expression {
+	cp := *n
+	if n.Inner != nil {
+		cp.Inner = n.Inner.Clone()
+	}
+	return &cp
 }

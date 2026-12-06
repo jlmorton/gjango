@@ -1117,6 +1117,8 @@ func (c *SQLUpdateCompiler) PreSQLSetup(ctx context.Context, exec backend.Execut
 	selQ.SelectRelated = nil
 	selQ.ClearOrdering(true, true)
 	selQ.ClearSelectClause()
+	selQ.ValuesMode = false
+	selQ.AnnotationMask = make(map[string]bool)
 	meta := selQ.GetMeta()
 	fields := []string{meta.PK.Attname()}
 	type relIdx struct {
@@ -1195,10 +1197,8 @@ func (c *SQLUpdateCompiler) AsSQL() (string, []any, error) {
 				return "", nil, dberr.NewFieldError(fmt.Sprintf("Window expressions are not allowed in update (%s)", field.Name()), nil)
 			}
 			val = res
-		} else if m, ok := val.(Model); ok {
-			if field.IsRelation() {
-				val = m.PK()
-			} else {
+		} else if _, ok := val.(Model); ok {
+			if !field.IsRelation() {
 				return "", nil, dberr.NewFieldError(fmt.Sprintf("Tried to update field %s with a model instance", field.Name()), nil)
 			}
 		}

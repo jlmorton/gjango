@@ -2823,6 +2823,11 @@ func (v *ValuesQuerySet) Get(ctx context.Context, args ...any) (map[string]any, 
 	return items[0], nil
 }
 
+// Update performs a bulk SQL UPDATE on all rows matching the underlying QuerySet.
+func (v *ValuesQuerySet) Update(ctx context.Context, updates KV) (int64, error) {
+	return v.base.Update(ctx, updates)
+}
+
 // First returns the first row map or nil if empty.
 func (v *ValuesQuerySet) First(ctx context.Context) (map[string]any, error) {
 	if v.base.err != nil {

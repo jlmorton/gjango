@@ -528,15 +528,15 @@ func (q *Query) SolveLookupType(arg string, summarize bool) (lookups []string, p
 
 	if ann, ok := q.Annotations[split[0]]; ok {
 		reffedExpr = ann
+		if len(split) == 1 {
+			return []string{"exact"}, nil, reffedExpr, nil
+		}
 		for _, trName := range split[1 : len(split)-1] {
 			tr, ok := transformRegistryLookup(trName)
 			if !ok {
 				return nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("unsupported transform %q on annotation %q", trName, split[0]), nil)
 			}
 			reffedExpr = tr(reffedExpr)
-		}
-		if len(split) == 1 {
-			return []string{"exact"}, nil, reffedExpr, nil
 		}
 		last := split[len(split)-1]
 		if _, ok := lookupRegistryLookup(last); ok {
@@ -833,15 +833,29 @@ func (q *Query) TrimJoins(targets []Field, joins []string, path []PathInfo) ([]F
 	return outTargets, outJoins[len(outJoins)-1], outJoins
 }
 
+// hasJoinedColumn reports whether expr or any sub-expression references a joined table alias.
+func hasJoinedColumn(expr Expression, aliasMap map[string]TableOrJoin) bool {
+	if expr == nil {
+		return false
+	}
+	if col, ok := expr.(*Col); ok {
+		if entry, exists := aliasMap[col.Alias]; exists && entry.GetJoinType() != "" {
+			return true
+		}
+	}
+	for _, sub := range expr.GetSourceExpressions() {
+		if hasJoinedColumn(sub, aliasMap) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveRef resolves an F("field") or F("rel__field") or annotation reference.
 func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct{}, summarize bool) (Expression, error) {
 	if ann, ok := q.Annotations[name]; ok {
-		if !allowJoins {
-			for _, col := range ann.GetGroupByCols() {
-				if entry, ok := q.AliasMap[col.Alias]; ok && entry.GetJoinType() != "" {
-					return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
-				}
-			}
+		if !allowJoins && hasJoinedColumn(ann, q.AliasMap) {
+			return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
 		}
 		if summarize {
 			return NewRef(name, ann), nil
