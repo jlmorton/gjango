@@ -52,6 +52,9 @@ func (b *PostgresBackend) Open(dsn string) (*sql.DB, error) {
 	if err != nil {
 		return nil, b.TranslateError(err)
 	}
+	if !strings.Contains(strings.ToLower(dsn), "default_query_exec_mode") {
+		cfg.DefaultQueryExecMode = pgx.QueryExecModeExec
+	}
 	if cfg.RuntimeParams == nil {
 		cfg.RuntimeParams = make(map[string]string)
 	}

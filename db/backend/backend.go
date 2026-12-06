@@ -291,13 +291,19 @@ func NamesDigestLen(length int, parts ...string) string {
 	return d[:length]
 }
 
-func splitIdentifier(identifier string) (string, string) {
+// SplitIdentifier splits an optionally schema-qualified identifier such as
+// `"schema"."table"` into (schema, table).
+func SplitIdentifier(identifier string) (string, string) {
 	if idx := strings.Index(identifier, `"."`); idx >= 0 {
 		ns := strings.Trim(identifier[:idx], `"`)
 		name := strings.Trim(identifier[idx+3:], `"`)
 		return ns, name
 	}
 	return "", strings.Trim(identifier, `"`)
+}
+
+func splitIdentifier(identifier string) (string, string) {
+	return SplitIdentifier(identifier)
 }
 
 // CreateIndexName generates a deterministic index/constraint name matching Django 5.2's
@@ -426,6 +432,18 @@ type Features interface {
 	RelatedFieldsMatchType() bool
 	SupportsPrimitivesInJSONField() bool
 	SupportsTablespaces() bool
+	CanIntrospectCheckConstraints() bool
+	CanIntrospectForeignKeys() bool
+	CanIntrospectDefault() bool
+	CollateAsIndexExpression() bool
+	IgnoresTableNameCase() bool
+	SupportsCollationOnCharField() bool
+	SupportsCollationOnTextField() bool
+	SupportsNonDeterministicCollations() bool
+	SupportsCoveringIndexes() bool
+	SupportsIndexOnTextField() bool
+	SchemaEditorUsesClientsideParamBinding() bool
+	TestCollations() map[string]string
 	MaxQueryParams() int
 	MaxInListSize() int
 }
@@ -519,6 +537,18 @@ type BaseFeatures struct {
 	HasRelatedFieldsMatchType                  bool
 	HasSupportsPrimitivesInJSONField           bool
 	HasSupportsTablespaces                     bool
+	HasCanIntrospectCheckConstraints           bool
+	HasCanIntrospectForeignKeys                bool
+	HasCanIntrospectDefault                    bool
+	HasCollateAsIndexExpression                bool
+	HasIgnoresTableNameCase                    bool
+	HasSupportsCollationOnCharField            bool
+	HasSupportsCollationOnTextField            bool
+	HasSupportsNonDeterministicCollations      bool
+	HasSupportsCoveringIndexes                 bool
+	HasSupportsIndexOnTextField                bool
+	HasSchemaEditorUsesClientsideParamBinding  bool
+	TestCollationsMap                          map[string]string
 	MaxQueryParamsLimit                        int
 	MaxInListLimit                             int
 }
@@ -563,6 +593,13 @@ func DefaultBaseFeatures() BaseFeatures {
 		HasAllowsAutoPK0:                         true,
 		HasSupportsSubqueriesInGroupBy:           true,
 		HasSupportsPrimitivesInJSONField:         true,
+		HasCanIntrospectCheckConstraints:         true,
+		HasCanIntrospectForeignKeys:              true,
+		HasCanIntrospectDefault:                  true,
+		HasSupportsCollationOnCharField:          true,
+		HasSupportsCollationOnTextField:          true,
+		HasSupportsNonDeterministicCollations:    true,
+		HasSupportsIndexOnTextField:              true,
 	}
 }
 
@@ -657,8 +694,22 @@ func (f BaseFeatures) SupportsSubqueriesInGroupBy() bool           { return f.Ha
 func (f BaseFeatures) RelatedFieldsMatchType() bool                { return f.HasRelatedFieldsMatchType }
 func (f BaseFeatures) SupportsPrimitivesInJSONField() bool         { return f.HasSupportsPrimitivesInJSONField }
 func (f BaseFeatures) SupportsTablespaces() bool                   { return f.HasSupportsTablespaces }
-func (f BaseFeatures) MaxQueryParams() int                         { return f.MaxQueryParamsLimit }
-func (f BaseFeatures) MaxInListSize() int                          { return f.MaxInListLimit }
+func (f BaseFeatures) CanIntrospectCheckConstraints() bool         { return f.HasCanIntrospectCheckConstraints }
+func (f BaseFeatures) CanIntrospectForeignKeys() bool              { return f.HasCanIntrospectForeignKeys }
+func (f BaseFeatures) CanIntrospectDefault() bool                  { return f.HasCanIntrospectDefault }
+func (f BaseFeatures) CollateAsIndexExpression() bool              { return f.HasCollateAsIndexExpression }
+func (f BaseFeatures) IgnoresTableNameCase() bool                  { return f.HasIgnoresTableNameCase }
+func (f BaseFeatures) SupportsCollationOnCharField() bool          { return f.HasSupportsCollationOnCharField }
+func (f BaseFeatures) SupportsCollationOnTextField() bool          { return f.HasSupportsCollationOnTextField }
+func (f BaseFeatures) SupportsNonDeterministicCollations() bool    { return f.HasSupportsNonDeterministicCollations }
+func (f BaseFeatures) SupportsCoveringIndexes() bool               { return f.HasSupportsCoveringIndexes }
+func (f BaseFeatures) SupportsIndexOnTextField() bool              { return f.HasSupportsIndexOnTextField }
+func (f BaseFeatures) SchemaEditorUsesClientsideParamBinding() bool {
+	return f.HasSchemaEditorUsesClientsideParamBinding
+}
+func (f BaseFeatures) TestCollations() map[string]string { return f.TestCollationsMap }
+func (f BaseFeatures) MaxQueryParams() int               { return f.MaxQueryParamsLimit }
+func (f BaseFeatures) MaxInListSize() int                { return f.MaxInListLimit }
 
 // DeferrableMode specifies constraint deferrability.
 type DeferrableMode string
@@ -722,17 +773,18 @@ type ColumnSpec struct {
 
 // IndexSpec is a database-neutral index definition for SchemaEditor DDL.
 type IndexSpec struct {
-	Name        string
-	Table       string
-	Columns     []string
-	Orders      []string // "ASC" or "DESC" per column
-	Unique      bool
-	Where       string   // Partial index predicate (without leading WHERE)
-	Expressions []string // Optional expression index terms
-	Include     []string // Covering index INCLUDE columns
-	Type        string   // e.g. "btree", "hash", "gin"
-	OpClasses   []string
-	Tablespace  string
+	Name          string
+	Table         string
+	Columns       []string
+	Orders        []string // "ASC" or "DESC" per column
+	Unique        bool
+	NullsDistinct *bool
+	Where         string   // Partial index predicate (without leading WHERE)
+	Expressions   []string // Optional expression index terms
+	Include       []string // Covering index INCLUDE columns
+	Type          string   // e.g. "btree", "hash", "gin"
+	OpClasses     []string
+	Tablespace    string
 }
 
 // ConstraintSpec is a database-neutral table constraint definition for SchemaEditor DDL.
@@ -777,8 +829,9 @@ type SchemaEditor interface {
 
 // TableInfo describes a table or view returned by introspection.
 type TableInfo struct {
-	Name string
-	Type string // "t" for table, "v" for view, "m" for materialized view
+	Name    string
+	Type    string // "t" for table, "v" for view, "m" for materialized view
+	Comment string
 }
 
 // ColumnInfo describes a table column returned by Introspection.TableDescription.
@@ -793,6 +846,7 @@ type ColumnInfo struct {
 	Nullable     bool
 	Default      types.Null[string]
 	Collation    string
+	Comment      string
 }
 
 // ForeignKeyTarget describes the referenced table and column of a foreign key constraint.

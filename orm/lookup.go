@@ -676,7 +676,7 @@ func checkIntegerRangeLookup(lookupName string, n *big.Int, minLim, maxLim *int6
 		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) > 0 {
 			return dberr.ErrEmptyResultSet
 		}
-		if minLim != nil && n.Cmp(big.NewInt(*minLim)) <= 0 {
+		if minLim != nil && n.Cmp(big.NewInt(*minLim)) < 0 {
 			return dberr.ErrFullResultSet
 		}
 	case "lt":
@@ -690,7 +690,7 @@ func checkIntegerRangeLookup(lookupName string, n *big.Int, minLim, maxLim *int6
 		if minLim != nil && n.Cmp(big.NewInt(*minLim)) < 0 {
 			return dberr.ErrEmptyResultSet
 		}
-		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) >= 0 {
+		if maxLim != nil && n.Cmp(big.NewInt(*maxLim)) > 0 {
 			return dberr.ErrFullResultSet
 		}
 	}

@@ -29,7 +29,14 @@ func NewFeatures() SQLiteFeatures {
 	f.HasRequiresLiteralDefaults = true
 	f.HasSupportsDefaultKeywordInInsert = false
 	f.HasCanDeferConstraintChecks = true
+	f.HasIgnoresTableNameCase = true
 	f.HasTestDBAllowsMultipleConnections = false
+	f.TestCollationsMap = map[string]string{
+		"ci":          "nocase",
+		"cs":          "binary",
+		"non_default": "nocase",
+		"virtual":     "nocase",
+	}
 
 	// Types and timezones
 	f.HasSupportsTimezones = false

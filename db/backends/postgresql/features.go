@@ -75,10 +75,18 @@ func NewFeatures() PostgresFeatures {
 	f.HasSupportsUpdateConflicts = true
 	f.HasSupportsUpdateConflictsWithTarget = true
 
-	// Comments
+	// Comments and DDL behavior
 	f.HasSupportsComments = true
 	f.HasSupportsCommentsInline = false
 	f.HasSupportsTablespaces = true
+	f.HasSupportsCoveringIndexes = true
+	f.HasSchemaEditorUsesClientsideParamBinding = true
+	f.TestCollationsMap = map[string]string{
+		"deterministic": "C",
+		"non_default":   "sv-x-icu",
+		"swedish_ci":    "sv-x-icu",
+		"virtual":       "sv-x-icu",
+	}
 
 	return PostgresFeatures{BaseFeatures: f}
 }

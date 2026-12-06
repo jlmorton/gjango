@@ -385,14 +385,29 @@ func (f *BaseField) DBDefaultSQL() string { return f.DBDefault }
 
 // DBDefaultSQLForBackend returns the compiled DB default SQL for b.
 func (f *BaseField) DBDefaultSQLForBackend(b backend.Backend) (string, error) {
+	return f.DBDefaultSQLForField(nil, b)
+}
+
+// DBDefaultSQLForField returns the compiled DB default SQL for b, resolving an
+// untyped *Value's output field against self when present.
+func (f *BaseField) DBDefaultSQLForField(self Field, b backend.Backend) (string, error) {
 	if f.DBDefaultExpr != nil {
-		compiled, err := compileDDLExpr(b, f.Meta, f.DBDefaultExpr)
+		expr := f.DBDefaultExpr
+		if v, ok := expr.(*Value); ok && v.OutputField == nil && self != nil {
+			cp := *v
+			cp.OutputField = self
+			expr = &cp
+		}
+		compiled, err := compileDDLExpr(b, f.Meta, expr)
 		if err != nil {
 			return "", err
 		}
 		compiled = strings.TrimSpace(compiled)
 		if compiled == "" {
 			return "", nil
+		}
+		if _, isVal := expr.(*Value); isVal {
+			return compiled, nil
 		}
 		return "(" + compiled + ")", nil
 	}
@@ -426,7 +441,7 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 		Tablespace:    f.DBTablespace,
 	}
 	if f.HasDBDefaultVal || f.DBDefaultExpr != nil {
-		if sqlStr, err := f.DBDefaultSQLForBackend(b); err == nil {
+		if sqlStr, err := f.DBDefaultSQLForField(self, b); err == nil {
 			spec.DBDefaultSQL = sqlStr
 		} else {
 			spec.DBDefaultSQL = f.DBDefault

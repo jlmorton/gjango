@@ -3,8 +3,10 @@ package migrations
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/conn"
@@ -18,6 +20,11 @@ type MigrationKey struct {
 
 func (k MigrationKey) String() string {
 	return k.App + "." + k.Name
+}
+
+// TupleString returns Python-tuple formatting "('app', 'name')" matching Django's Node.__str__.
+func (k MigrationKey) TupleString() string {
+	return fmt.Sprintf("('%s', '%s')", k.App, k.Name)
 }
 
 // --- Migration Error Types ---
@@ -49,9 +56,15 @@ func (e *NodeNotFoundError) Error() string {
 	return fmt.Sprintf("migration node %s not found", e.Node)
 }
 
+// Repr returns the Python-style representation matching Django's NodeNotFoundError.__repr__.
+func (e *NodeNotFoundError) Repr() string {
+	return fmt.Sprintf("NodeNotFoundError(%s)", e.Node.TupleString())
+}
+
 // InvalidMigrationPlanError indicates an invalid migration plan (e.g. mixed forwards/backwards).
 type InvalidMigrationPlanError struct {
 	Message string
+	Plan    []PlanStep
 }
 
 func (e *InvalidMigrationPlanError) Error() string {
@@ -132,6 +145,42 @@ func (m *Migration) String() string {
 	return fmt.Sprintf("%s.%s", m.AppLabel, m.Name)
 }
 
+var nonWordRe = regexp.MustCompile(`\W+`)
+
+// SuggestName returns a suggested filename suffix for the migration, matching
+// Django 5.2's Migration.suggest_name().
+func (m *Migration) SuggestName() string {
+	if m != nil && m.Initial != nil && *m.Initial {
+		return "initial"
+	}
+	if m == nil || len(m.Operations) == 0 {
+		return "auto_" + time.Now().Format("20060102_1504")
+	}
+	fragments := make([]string, 0, len(m.Operations))
+	for _, op := range m.Operations {
+		if op == nil {
+			continue
+		}
+		raw := op.MigrationNameFragment()
+		if raw != "" {
+			fragments = append(fragments, nonWordRe.ReplaceAllString(raw, "_"))
+		}
+	}
+	if len(fragments) == 0 || len(fragments) != len(m.Operations) {
+		return "auto_" + time.Now().Format("20060102_1504")
+	}
+	name := fragments[0]
+	for _, frag := range fragments[1:] {
+		candidate := name + "_" + frag
+		if len(candidate) > 52 {
+			name += "_and_more"
+			break
+		}
+		name = candidate
+	}
+	return name
+}
+
 // MutateState applies all operations' StateForwards to projectState.
 // If preserve is true, projectState is cloned first without mutating the input.
 func (m *Migration) MutateState(projectState *ProjectState, preserve bool) (*ProjectState, error) {
@@ -161,7 +210,7 @@ func (m *Migration) Apply(ctx context.Context, projectState *ProjectState, schem
 
 		if me != nil && !me.atomicMigration && atomicOperation && me.DB() != nil {
 			if err := conn.Atomic(ctx, me.DB(), conn.AtomicOptions{}, func(txCtx context.Context) error {
-				return op.DatabaseForwards(txCtx, m.AppLabel, schemaEditor, oldState, projectState)
+				return op.DatabaseForwards(txCtx, m.AppLabel, me.withContext(txCtx), oldState, projectState)
 			}); err != nil {
 				return nil, fmt.Errorf("%s (%s): %w", m.String(), op.Describe(), err)
 			}
@@ -211,7 +260,7 @@ func (m *Migration) Unapply(ctx context.Context, projectState *ProjectState, sch
 
 		if me != nil && !me.atomicMigration && atomicOperation && me.DB() != nil {
 			if err := conn.Atomic(ctx, me.DB(), conn.AtomicOptions{}, func(txCtx context.Context) error {
-				return step.op.DatabaseBackwards(txCtx, m.AppLabel, schemaEditor, step.fromState, step.toState)
+				return step.op.DatabaseBackwards(txCtx, m.AppLabel, me.withContext(txCtx), step.fromState, step.toState)
 			}); err != nil {
 				return nil, fmt.Errorf("%s (%s): %w", m.String(), step.op.Describe(), err)
 			}
@@ -252,11 +301,42 @@ func (n *GraphNode) addParent(parent *GraphNode) {
 	n.Parents[parent.Key] = parent
 }
 
+// String returns the tuple string representation matching Django's Node.__str__.
+func (n *GraphNode) String() string {
+	return n.Key.TupleString()
+}
+
+// Repr returns the representation matching Django's Node.__repr__ / DummyNode.__repr__.
+func (n *GraphNode) Repr() string {
+	if n.IsDummy {
+		return fmt.Sprintf("<DummyNode: %s>", n.Key.TupleString())
+	}
+	return fmt.Sprintf("<Node: %s>", n.Key.TupleString())
+}
+
 // MigrationGraph represents the directed acyclic graph of migrations and their dependencies.
 type MigrationGraph struct {
 	Nodes        map[MigrationKey]*Migration
 	NodeMap      map[MigrationKey]*GraphNode
 	Replacements map[MigrationKey]*Migration
+}
+
+func (g *MigrationGraph) edgeCount() int {
+	edges := 0
+	for _, n := range g.NodeMap {
+		edges += len(n.Parents)
+	}
+	return edges
+}
+
+// String returns "Graph: <N> nodes, <E> edges".
+func (g *MigrationGraph) String() string {
+	return fmt.Sprintf("Graph: %d nodes, %d edges", len(g.Nodes), g.edgeCount())
+}
+
+// Repr returns "<MigrationGraph: nodes=<N>, edges=<E>>".
+func (g *MigrationGraph) Repr() string {
+	return fmt.Sprintf("<MigrationGraph: nodes=%d, edges=%d>", len(g.Nodes), g.edgeCount())
 }
 
 // NewMigrationGraph constructs an empty MigrationGraph.
@@ -296,12 +376,16 @@ func (g *MigrationGraph) AddDummyNode(key MigrationKey, origin *MigrationKey, er
 
 // AddDependency adds a directed edge parent -> child (child depends on parent).
 func (g *MigrationGraph) AddDependency(origin *MigrationKey, child, parent MigrationKey, skipValidation bool) error {
+	originStr := "<nil>"
+	if origin != nil {
+		originStr = origin.String()
+	}
 	if _, ok := g.Nodes[child]; !ok {
-		msg := fmt.Sprintf("Migration %v dependencies reference nonexistent child node %s", origin, child)
+		msg := fmt.Sprintf("Migration %s dependencies reference nonexistent child node %s", originStr, child.TupleString())
 		g.AddDummyNode(child, origin, msg)
 	}
 	if _, ok := g.Nodes[parent]; !ok {
-		msg := fmt.Sprintf("Migration %v dependencies reference nonexistent parent node %s", origin, parent)
+		msg := fmt.Sprintf("Migration %s dependencies reference nonexistent parent node %s", originStr, parent.TupleString())
 		g.AddDummyNode(parent, origin, msg)
 	}
 	g.NodeMap[child].addParent(g.NodeMap[parent])
@@ -317,7 +401,7 @@ func (g *MigrationGraph) RemoveReplacedNodes(replacement MigrationKey, replaced 
 	replacementNode, ok := g.NodeMap[replacement]
 	if !ok {
 		return &NodeNotFoundError{
-			Message: fmt.Sprintf("unable to find replacement node %s", replacement),
+			Message: fmt.Sprintf("Unable to find replacement node %s. It was either never added to the migration graph, or has been removed.", replacement.TupleString()),
 			Node:    replacement,
 		}
 	}
@@ -357,7 +441,7 @@ func (g *MigrationGraph) RemoveReplacementNode(replacement MigrationKey, replace
 	replacementNode, ok := g.NodeMap[replacement]
 	if !ok {
 		return &NodeNotFoundError{
-			Message: fmt.Sprintf("unable to remove replacement node %s", replacement),
+			Message: fmt.Sprintf("Unable to remove replacement node %s. It was either never added to the migration graph, or has been removed already.", replacement.TupleString()),
 			Node:    replacement,
 		}
 	}
@@ -452,7 +536,7 @@ func (g *MigrationGraph) EnsureNotCyclic() error {
 func (g *MigrationGraph) ForwardsPlan(target MigrationKey) ([]MigrationKey, error) {
 	if _, ok := g.Nodes[target]; !ok {
 		return nil, &NodeNotFoundError{
-			Message: fmt.Sprintf("node %s not a valid node", target),
+			Message: fmt.Sprintf("Node %s not a valid node", target.TupleString()),
 			Node:    target,
 		}
 	}
@@ -463,7 +547,7 @@ func (g *MigrationGraph) ForwardsPlan(target MigrationKey) ([]MigrationKey, erro
 func (g *MigrationGraph) BackwardsPlan(target MigrationKey) ([]MigrationKey, error) {
 	if _, ok := g.Nodes[target]; !ok {
 		return nil, &NodeNotFoundError{
-			Message: fmt.Sprintf("node %s not a valid node", target),
+			Message: fmt.Sprintf("Node %s not a valid node", target.TupleString()),
 			Node:    target,
 		}
 	}
@@ -559,12 +643,12 @@ func (g *MigrationGraph) MakeState(nodes []MigrationKey, atEnd bool, realApps []
 	if len(nodes) == 0 {
 		nodes = g.LeafNodes("")
 	}
+	if len(nodes) == 0 {
+		return NewProjectState(), nil
+	}
 	state := NewProjectState()
 	for _, app := range realApps {
 		state.RealApps[app] = struct{}{}
-	}
-	if len(nodes) == 0 {
-		return state, nil
 	}
 
 	targetSet := make(map[MigrationKey]struct{}, len(nodes))

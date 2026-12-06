@@ -2,8 +2,10 @@ package migrations
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/jlmorton/gjango/db/backend"
@@ -45,6 +47,10 @@ type MigrationSchemaEditor struct {
 	db              *conn.DB
 	ctx             context.Context
 	atomicMigration bool
+	routers         []DatabaseRouter
+	deferredSQL     []func(context.Context) error
+	CollectSQL      bool
+	CollectedSQL    []string
 }
 
 var _ backend.SchemaEditor = (*MigrationSchemaEditor)(nil)
@@ -61,6 +67,57 @@ func NewMigrationSchemaEditor(ctx context.Context, db *conn.DB, atomicMigration 
 		ctx:             ctx,
 		atomicMigration: atomicMigration,
 	}
+}
+
+type collectSQLExecutor struct {
+	collected *[]string
+	queryDB   *conn.DB
+}
+
+type collectSQLResult struct{}
+
+func (collectSQLResult) LastInsertId() (int64, error) { return 0, nil }
+func (collectSQLResult) RowsAffected() (int64, error) { return 0, nil }
+
+func (c *collectSQLExecutor) ExecContext(_ context.Context, query string, _ ...any) (sql.Result, error) {
+	stmt := strings.TrimSpace(query)
+	if stmt != "" && !strings.HasSuffix(stmt, ";") {
+		stmt += ";"
+	}
+	if stmt != "" {
+		*c.collected = append(*c.collected, stmt)
+	}
+	return collectSQLResult{}, nil
+}
+
+func (c *collectSQLExecutor) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if c.queryDB == nil {
+		return nil, dberr.NewInterfaceError("collectSQLExecutor has nil queryDB", nil)
+	}
+	return c.queryDB.QueryContext(ctx, query, args...)
+}
+
+func (c *collectSQLExecutor) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if c.queryDB == nil {
+		return nil
+	}
+	return c.queryDB.QueryRowContext(ctx, query, args...)
+}
+
+// NewCollectSQLSchemaEditor constructs a MigrationSchemaEditor that collects DDL/SQL
+// statements into CollectedSQL without modifying the database.
+func NewCollectSQLSchemaEditor(ctx context.Context, db *conn.DB, atomicMigration bool) *MigrationSchemaEditor {
+	me := &MigrationSchemaEditor{
+		db:              db,
+		ctx:             ctx,
+		atomicMigration: atomicMigration,
+		CollectSQL:      true,
+	}
+	if db != nil && db.Backend() != nil {
+		exec := &collectSQLExecutor{collected: &me.CollectedSQL, queryDB: db}
+		me.editor = db.Backend().SchemaEditor(exec)
+	}
+	return me
 }
 
 func (m *MigrationSchemaEditor) DB() *conn.DB { return m.db }
@@ -103,10 +160,20 @@ func (m *MigrationSchemaEditor) AddColumn(ctx context.Context, tableName string,
 	return m.editor.AddColumn(ctx, tableName, col)
 }
 func (m *MigrationSchemaEditor) DropColumn(ctx context.Context, tableName, colName string) error {
-	return m.editor.DropColumn(ctx, tableName, colName)
+	err := m.editor.DropColumn(ctx, tableName, colName)
+	if err != nil && m.CollectSQL && m.db != nil && m.db.Operations() != nil {
+		q := m.db.Operations().QuoteName
+		return m.Execute(ctx, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", q(tableName), q(colName)))
+	}
+	return err
 }
 func (m *MigrationSchemaEditor) AlterColumn(ctx context.Context, tableName string, oldCol, newCol backend.ColumnSpec) error {
-	return m.editor.AlterColumn(ctx, tableName, oldCol, newCol)
+	err := m.editor.AlterColumn(ctx, tableName, oldCol, newCol)
+	if err != nil && m.CollectSQL && m.db != nil && m.db.Operations() != nil {
+		q := m.db.Operations().QuoteName
+		return m.Execute(ctx, fmt.Sprintf("-- Alter column %s on %s", q(newCol.Name), q(tableName)))
+	}
+	return err
 }
 func (m *MigrationSchemaEditor) CreateIndex(ctx context.Context, tableName string, idx backend.IndexSpec) error {
 	return m.editor.CreateIndex(ctx, tableName, idx)
@@ -115,17 +182,44 @@ func (m *MigrationSchemaEditor) DropIndex(ctx context.Context, tableName, indexN
 	return m.editor.DropIndex(ctx, tableName, indexName)
 }
 func (m *MigrationSchemaEditor) AddConstraint(ctx context.Context, tableName string, c backend.ConstraintSpec) error {
-	return m.editor.AddConstraint(ctx, tableName, c)
+	err := m.editor.AddConstraint(ctx, tableName, c)
+	if err != nil && m.CollectSQL && m.db != nil && m.db.Operations() != nil {
+		q := m.db.Operations().QuoteName
+		if c.Type == backend.ConstraintUnique && len(c.Columns) > 0 {
+			cols := make([]string, len(c.Columns))
+			for i, f := range c.Columns {
+				cols[i] = q(f)
+			}
+			return m.Execute(ctx, fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)", q(c.Name), q(tableName), strings.Join(cols, ", ")))
+		}
+		return m.Execute(ctx, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s ...", q(tableName), q(c.Name)))
+	}
+	return err
 }
 func (m *MigrationSchemaEditor) DropConstraint(ctx context.Context, tableName, constraintName string) error {
-	return m.editor.DropConstraint(ctx, tableName, constraintName)
+	err := m.editor.DropConstraint(ctx, tableName, constraintName)
+	if err != nil && m.CollectSQL && m.db != nil && m.db.Operations() != nil {
+		q := m.db.Operations().QuoteName
+		return m.Execute(ctx, fmt.Sprintf("DROP INDEX %s", q(constraintName)))
+	}
+	return err
 }
 func (m *MigrationSchemaEditor) QuoteValue(val any) (string, error) {
 	return m.editor.QuoteValue(val)
 }
 
-// Execute executes raw SQL against the underlying conn.DB.
+// Execute executes raw SQL against the underlying conn.DB (or appends to CollectedSQL when CollectSQL is true).
 func (m *MigrationSchemaEditor) Execute(ctx context.Context, query string, args ...any) error {
+	if m.CollectSQL {
+		stmt := strings.TrimSpace(query)
+		if stmt != "" && !strings.HasSuffix(stmt, ";") {
+			stmt += ";"
+		}
+		if stmt != "" {
+			m.CollectedSQL = append(m.CollectedSQL, stmt)
+		}
+		return nil
+	}
 	if m.db == nil {
 		return dberr.NewInterfaceError("MigrationSchemaEditor has nil *conn.DB", nil)
 	}
@@ -162,6 +256,101 @@ func reduceElidable(self, other Operation) (ReduceResult, bool) {
 		return ReduceResult{Reduced: true, Ops: []Operation{self}}, true
 	}
 	return ReduceResult{}, false
+}
+
+// OperationCategory classifies schema operations matching Django 5.2 OperationCategory.
+type OperationCategory string
+
+const (
+	CategoryAddition   OperationCategory = "+"
+	CategoryRemoval    OperationCategory = "-"
+	CategoryAlteration OperationCategory = "~"
+	CategoryMixed      OperationCategory = "?"
+)
+
+// Category returns the Django OperationCategory symbol for op.
+func Category(op Operation) OperationCategory {
+	switch op.(type) {
+	case *CreateModel, *AddField, *AddIndex, *AddConstraint:
+		return CategoryAddition
+	case *DeleteModel, *RemoveField, *RemoveIndex, *RemoveConstraint:
+		return CategoryRemoval
+	case *RenameModel, *AlterModelTable, *AlterModelTableComment, *AlterModelOptions,
+		*AlterUniqueTogether, *AlterIndexTogether, *AlterOrderWithRespectTo, *AlterModelManagers,
+		*AlterField, *RenameField, *RenameIndex, *AlterConstraint:
+		return CategoryAlteration
+	default:
+		return CategoryMixed
+	}
+}
+
+// FormattedDescription returns "<category> <describe>" matching Django Operation.formatted_description().
+func FormattedDescription(op Operation) string {
+	if op == nil {
+		return "? Operation: ((), {})"
+	}
+	return fmt.Sprintf("%s %s", Category(op), op.Describe())
+}
+
+// NewCreateModel validates CreateModel fields, bases, and managers against duplicates.
+func NewCreateModel(appLabel, name string, fields []FieldState, opts ModelOptions, bases []string, managers []string) (*CreateModel, error) {
+	seenFields := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		k := strings.ToLower(f.Name)
+		if _, dup := seenFields[k]; dup {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Found duplicate value %s in CreateModel fields argument.", f.Name), "invalid", nil)
+		}
+		seenFields[k] = struct{}{}
+	}
+	seenBases := make(map[string]struct{}, len(bases))
+	for _, base := range bases {
+		norm := strings.ToLower(base)
+		if !strings.Contains(norm, ".") && appLabel != "" && norm != "models.model" {
+			norm = strings.ToLower(appLabel) + "." + norm
+		}
+		if _, dup := seenBases[norm]; dup {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Found duplicate value %s in CreateModel bases argument.", norm), "invalid", nil)
+		}
+		seenBases[norm] = struct{}{}
+	}
+	seenMgrs := make(map[string]struct{}, len(managers))
+	for _, m := range managers {
+		if _, dup := seenMgrs[m]; dup {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Found duplicate value %s in CreateModel managers argument.", m), "invalid", nil)
+		}
+		seenMgrs[m] = struct{}{}
+	}
+	return &CreateModel{
+		Name:     name,
+		Fields:   fields,
+		Options:  opts,
+		Bases:    bases,
+		Managers: managers,
+	}, nil
+}
+
+// NewAddIndex validates that idx has an explicit name before constructing AddIndex.
+func NewAddIndex(modelName string, idx IndexState) (*AddIndex, error) {
+	if idx.Name == "" {
+		return nil, dberr.NewValidationError(fmt.Sprintf("Indexes passed to AddIndex operations require a name argument. <Index: fields=%v> doesn't have one.", idx.Fields), "invalid", nil)
+	}
+	return &AddIndex{ModelName: modelName, Index: idx}, nil
+}
+
+// NewRenameIndex validates mutually exclusive old_name and old_fields arguments.
+func NewRenameIndex(modelName, newName, oldName string, oldFields ...string) (*RenameIndex, error) {
+	if oldName != "" && len(oldFields) > 0 {
+		return nil, dberr.NewValidationError("RenameIndex.old_name and old_fields are mutually exclusive.", "invalid", nil)
+	}
+	if oldName == "" && len(oldFields) == 0 {
+		return nil, dberr.NewValidationError("RenameIndex requires one of old_name and old_fields arguments to be set.", "invalid", nil)
+	}
+	return &RenameIndex{
+		ModelName: modelName,
+		NewName:   newName,
+		OldName:   oldName,
+		OldFields: oldFields,
+	}, nil
 }
 
 // --- Model Operations ---
@@ -255,7 +444,7 @@ func (op *CreateModel) StateForwards(appLabel string, state *ProjectState) error
 
 func (op *CreateModel) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	b := backendFromEditor(schemaEditor)
@@ -280,7 +469,7 @@ func (op *CreateModel) DatabaseForwards(ctx context.Context, appLabel string, sc
 
 func (op *CreateModel) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	b := backendFromEditor(schemaEditor)
@@ -521,28 +710,20 @@ func (op *CreateModel) Reduce(other Operation, appLabel string) ReduceResult {
 			}}}
 		}
 	case *RenameIndex:
-		if nameLower == strings.ToLower(o.ModelName) {
+		if nameLower == strings.ToLower(o.ModelName) && len(o.OldFields) > 0 {
 			opts := op.Options.Clone()
-			if len(o.OldFields) > 0 {
-				opts.Indexes = append(opts.Indexes, IndexState{
-					Name:   o.NewName,
-					Fields: append([]string(nil), o.OldFields...),
-				})
-				targetKey := togetherKey(o.OldFields)
-				keptIT := make([][]string, 0, len(opts.IndexTogether))
-				for _, it := range opts.IndexTogether {
-					if togetherKey(it) != targetKey {
-						keptIT = append(keptIT, it)
-					}
-				}
-				opts.IndexTogether = keptIT
-			} else {
-				for i := range opts.Indexes {
-					if opts.Indexes[i].Name == o.OldName {
-						opts.Indexes[i].Name = o.NewName
-					}
+			opts.Indexes = append(opts.Indexes, IndexState{
+				Name:   o.NewName,
+				Fields: append([]string(nil), o.OldFields...),
+			})
+			targetKey := togetherKey(o.OldFields)
+			keptIT := make([][]string, 0, len(opts.IndexTogether))
+			for _, it := range opts.IndexTogether {
+				if togetherKey(it) != targetKey {
+					keptIT = append(keptIT, it)
 				}
 			}
+			opts.IndexTogether = keptIT
 			return ReduceResult{Reduced: true, Ops: []Operation{&CreateModel{
 				Name:     op.Name,
 				Fields:   cloneFields(op.Fields),
@@ -627,7 +808,7 @@ func (op *DeleteModel) StateForwards(appLabel string, state *ProjectState) error
 }
 func (op *DeleteModel) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	b := backendFromEditor(schemaEditor)
@@ -644,7 +825,7 @@ func (op *DeleteModel) DatabaseForwards(ctx context.Context, appLabel string, sc
 }
 func (op *DeleteModel) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	b := backendFromEditor(schemaEditor)
@@ -712,7 +893,7 @@ func (op *RenameModel) DatabaseBackwards(ctx context.Context, appLabel string, s
 }
 func renameModelDB(ctx context.Context, appLabel, oldName, newName string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, newName)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, oldName)
@@ -745,6 +926,46 @@ func renameModelDB(ctx context.Context, appLabel, oldName, newName string, schem
 			if oldM2M[i].Columns[c].Name != newM2M[i].Columns[c].Name {
 				if err := schemaEditor.AlterColumn(ctx, newM2M[i].Name, oldM2M[i].Columns[c], newM2M[i].Columns[c]); err != nil {
 					return err
+				}
+			}
+		}
+	}
+	// Rename columns on other models' implicit M2M tables targeting the renamed model.
+	oldKey := NewModelKey(appLabel, oldName)
+	for _, k := range toState.SortedModelKeys() {
+		otherTo := toState.Models[k]
+		if otherTo == nil || !shouldMigrateModel(otherTo) || otherTo.Key() == newModel.Key() {
+			continue
+		}
+		otherFrom, ok := fromState.Models[k]
+		if !ok {
+			continue
+		}
+		for _, tf := range otherTo.Fields {
+			if !tf.IsManyToMany() || tf.Relation == nil || tf.Relation.Through != "" {
+				continue
+			}
+			ff, ok := otherFrom.GetField(tf.Name)
+			if !ok || !ff.IsManyToMany() || ff.Relation == nil || ff.Relation.Through != "" {
+				continue
+			}
+			fk, ok := ff.ResolvedTargetKey(otherFrom.AppLabel, otherFrom.Name)
+			if !ok || fk != oldKey {
+				continue
+			}
+			oldSpec, err := implicitM2MTableSpec(fromState, otherFrom, *ff, b)
+			if err != nil {
+				return err
+			}
+			newSpec, err := implicitM2MTableSpec(toState, otherTo, tf, b)
+			if err != nil {
+				return err
+			}
+			for c := 0; c < len(oldSpec.Columns) && c < len(newSpec.Columns); c++ {
+				if oldSpec.Columns[c].Name != newSpec.Columns[c].Name {
+					if err := schemaEditor.AlterColumn(ctx, newSpec.Name, oldSpec.Columns[c], newSpec.Columns[c]); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -801,7 +1022,7 @@ func (op *AlterModelTable) StateForwards(appLabel string, state *ProjectState) e
 }
 func (op *AlterModelTable) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, op.Name)
@@ -886,7 +1107,7 @@ func (op *AlterModelTableComment) StateForwards(appLabel string, state *ProjectS
 }
 func (op *AlterModelTableComment) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	me := asMigrationEditor(schemaEditor)
@@ -1038,6 +1259,16 @@ func applyAlterModelOptions(dst *ModelOptions, src map[string]any) {
 	} else if _, exists := src["default_manager_name"]; !exists {
 		dst.DefaultManagerName = ""
 	}
+	if v, ok := src["permissions"].([][2]string); ok {
+		dst.Permissions = append([][2]string(nil), v...)
+	} else if _, exists := src["permissions"]; !exists {
+		dst.Permissions = nil
+	}
+	if v, ok := src["default_permissions"].([]string); ok {
+		dst.DefaultPermissions = append([]string(nil), v...)
+	} else if _, exists := src["default_permissions"]; !exists {
+		dst.DefaultPermissions = nil
+	}
 }
 
 // AlterUniqueTogether updates Meta.unique_together on a model.
@@ -1088,7 +1319,7 @@ func (op *AlterUniqueTogether) StateForwards(appLabel string, state *ProjectStat
 }
 func (op *AlterUniqueTogether) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, op.Name)
@@ -1192,7 +1423,7 @@ func (op *AlterIndexTogether) StateForwards(appLabel string, state *ProjectState
 }
 func (op *AlterIndexTogether) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, op.Name)
@@ -1283,7 +1514,7 @@ func (op *AlterOrderWithRespectTo) StateForwards(appLabel string, state *Project
 }
 func (op *AlterOrderWithRespectTo) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, op.Name)
@@ -1402,12 +1633,26 @@ func fieldReferencesField(opModelName string, field *FieldState, appLabel, model
 		}
 	}
 	if field != nil && field.Relation != nil {
-		if tk, ok := field.ResolvedTargetKey(appLabel, opModelName); ok && tk == NewModelKey(appLabel, modelName) {
-			if field.Relation.ToField == "" || field.Relation.ToField == fieldName {
+		targetQuery := NewModelKey(appLabel, modelName)
+		if tk, ok := field.ResolvedTargetKey(appLabel, opModelName); ok && tk == targetQuery {
+			if field.Relation.ToField == "" && len(field.Relation.ToFields) == 0 {
+				return true
+			}
+			if field.Relation.ToField == fieldName {
 				return true
 			}
 			for _, tf := range field.Relation.ToFields {
 				if tf == fieldName {
+					return true
+				}
+			}
+		}
+		if field.Relation.Through != "" {
+			if parseModelRef(appLabel, field.Relation.Through) == targetQuery {
+				if field.Relation.ThroughFields == [2]string{} {
+					return true
+				}
+				if field.Relation.ThroughFields[0] == fieldName || field.Relation.ThroughFields[1] == fieldName {
 					return true
 				}
 			}
@@ -1472,7 +1717,7 @@ func (op *AddField) StateForwards(appLabel string, state *ProjectState) error {
 }
 func (op *AddField) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	field, ok := toModel.GetField(op.Name)
@@ -1522,7 +1767,7 @@ func (op *AddField) DatabaseForwards(ctx context.Context, appLabel string, schem
 }
 func (op *AddField) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	fromModel, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(fromModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, fromModel) {
 		return nil
 	}
 	field, ok := fromModel.GetField(op.Name)
@@ -1566,7 +1811,20 @@ func (op *AddField) Reduce(other Operation, appLabel string) ReduceResult {
 	case *RenameField:
 		if strings.EqualFold(op.ModelName, o.ModelName) && strings.EqualFold(op.Name, o.OldName) {
 			f := op.Field.Clone()
+			oldAtt := f.EffectiveAttname()
+			oldCol := f.EffectiveColumn()
 			f.Name = o.NewName
+			if f.Attname == "" || f.Attname == oldAtt {
+				if f.Type == "ForeignKey" || f.Type == "OneToOneField" {
+					f.Attname = o.NewName + "_id"
+				} else {
+					f.Attname = o.NewName
+				}
+			}
+			if f.Column == "" || f.Column == oldCol {
+				f.Column = f.Attname
+			}
+			f.ORMField = nil
 			return ReduceResult{Reduced: true, Ops: []Operation{&AddField{
 				ModelName:       op.ModelName,
 				Name:            o.NewName,
@@ -1611,7 +1869,7 @@ func (op *RemoveField) StateForwards(appLabel string, state *ProjectState) error
 }
 func (op *RemoveField) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	fromModel, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(fromModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, fromModel) {
 		return nil
 	}
 	field, ok := fromModel.GetField(op.Name)
@@ -1636,7 +1894,7 @@ func (op *RemoveField) DatabaseForwards(ctx context.Context, appLabel string, sc
 }
 func (op *RemoveField) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	field, ok := toModel.GetField(op.Name)
@@ -1729,7 +1987,7 @@ func (op *AlterField) StateForwards(appLabel string, state *ProjectState) error 
 }
 func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	fromModel, ok := fromState.GetModel(appLabel, op.ModelName)
@@ -1761,6 +2019,14 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 	if !oldField.IsConcrete() || !newField.IsConcrete() {
 		return nil
 	}
+	if oldField.GeneratedSQL != "" || newField.GeneratedSQL != "" {
+		if oldField.GeneratedSQL != newField.GeneratedSQL || oldField.GeneratedPersist != newField.GeneratedPersist {
+			return dberr.NewValidationError(fmt.Sprintf(
+				"Modifying GeneratedFields is not supported - the field %s.%s.%s must be removed and re-added with the new definition.",
+				appLabel, toModel.Name, op.Name,
+			), "invalid", nil)
+		}
+	}
 	newCopy := newField.Clone()
 	if !op.preserveDefault() && op.Field.HasDefault {
 		newCopy.HasDefault = true
@@ -1774,13 +2040,114 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 	if err != nil {
 		return err
 	}
+	hadIdx := oldField.DBIndex && !oldField.PrimaryKey && !oldField.Unique
+	hasIdx := newCopy.DBIndex && !newCopy.PrimaryKey && !newCopy.Unique
+	if !columnSpecAlterNeeded(oldCol, newCol) && hadIdx == hasIdx {
+		return nil
+	}
 	tableName := toModel.EffectiveDBTable()
+	relUpdates, err := prepareReferencingFKUpdates(ctx, schemaEditor, fromState, toState, fromModel, toModel, *oldField, newCopy, oldCol, newCol, b)
+	if err != nil {
+		return err
+	}
+	for _, ru := range relUpdates {
+		for _, fkName := range ru.fkConstraintNames {
+			if err := schemaEditor.DropConstraint(ctx, ru.relTable, fkName); err != nil {
+				return err
+			}
+		}
+	}
+	me := asMigrationEditor(schemaEditor)
+	if oldCol.Nullable && !newCol.Nullable && me != nil && me.DB() != nil && me.Backend() != nil && me.Backend().Vendor() != "sqlite" {
+		ops := me.Operations()
+		qt := ops.QuoteName(tableName)
+		qc := ops.QuoteName(newCol.Name)
+		if newCol.DBDefaultSQL != "" {
+			if err := me.Execute(ctx, fmt.Sprintf("UPDATE %s SET %s = %s WHERE %s IS NULL", qt, qc, newCol.DBDefaultSQL, qc)); err != nil {
+				return err
+			}
+		} else if !op.preserveDefault() && newCol.HasDefault {
+			if qDef, qerr := schemaEditor.QuoteValue(newCol.Default); qerr == nil {
+				if err := me.Execute(ctx, fmt.Sprintf("UPDATE %s SET %s = %s WHERE %s IS NULL", qt, qc, qDef, qc)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	oldOwnFK := oldCol.References != nil && oldCol.References.CreateConstraint
+	newOwnFK := newCol.References != nil && newCol.References.CreateConstraint
+	ownFKChanged := oldOwnFK && (!newOwnFK ||
+		oldCol.References.ToTable != newCol.References.ToTable ||
+		oldCol.References.ToColumn != newCol.References.ToColumn ||
+		oldCol.References.Deferrable != newCol.References.Deferrable)
+	isNonSQLite := me != nil && me.DB() != nil && me.Backend() != nil && me.Backend().Vendor() != "sqlite"
+
+	if ownFKChanged && isNonSQLite && me.DB().Introspection() != nil {
+		if cons, cerr := me.DB().Introspection().Constraints(ctx, tableName); cerr == nil {
+			for cName, ci := range cons {
+				if ci.ForeignKey != nil && len(ci.Columns) == 1 && ci.Columns[0] == oldCol.Name {
+					if err := schemaEditor.DropConstraint(ctx, tableName, cName); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if oldCol.PrimaryKey && !newCol.PrimaryKey && isNonSQLite && me.DB().Introspection() != nil {
+		if cons, cerr := me.DB().Introspection().Constraints(ctx, tableName); cerr == nil {
+			for cName, ci := range cons {
+				if ci.PrimaryKey {
+					if err := schemaEditor.DropConstraint(ctx, tableName, cName); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
+	}
 	if err := schemaEditor.AlterColumn(ctx, tableName, oldCol, newCol); err != nil {
 		return err
 	}
+	if newOwnFK && (!oldOwnFK || ownFKChanged) && isNonSQLite {
+		fkName := truncateName(b, fmt.Sprintf("%s_%s_%s_fk_%s_%s", tableName, newCol.Name, backend.NamesDigestLen(8, tableName, newCol.Name), newCol.References.ToTable, newCol.References.ToColumn))
+		if err := schemaEditor.AddConstraint(ctx, tableName, backend.ConstraintSpec{
+			Type:       backend.ConstraintForeignKey,
+			Name:       fkName,
+			Columns:    []string{newCol.Name},
+			ForeignKey: newCol.References,
+		}); err != nil {
+			return err
+		}
+	}
+	if !oldCol.PrimaryKey && newCol.PrimaryKey && isNonSQLite {
+		if err := schemaEditor.AddConstraint(ctx, tableName, backend.ConstraintSpec{
+			Type:    backend.ConstraintPrimaryKey,
+			Name:    truncateName(b, tableName+"_pkey"),
+			Columns: []string{newCol.Name},
+		}); err != nil {
+			return err
+		}
+	}
+	for _, ru := range relUpdates {
+		if err := schemaEditor.AlterColumn(ctx, ru.relTable, ru.oldRelCol, ru.newRelCol); err != nil {
+			return err
+		}
+		if ru.readdFK && ru.newRelCol.References != nil {
+			fkName := ru.readdName
+			if fkName == "" {
+				fkName = truncateName(b, fmt.Sprintf("%s_%s_%s_fk_%s_%s", ru.relTable, ru.newRelCol.Name, backend.NamesDigestLen(8, ru.relTable, ru.newRelCol.Name), ru.newRelCol.References.ToTable, ru.newRelCol.References.ToColumn))
+			}
+			if err := schemaEditor.AddConstraint(ctx, ru.relTable, backend.ConstraintSpec{
+				Type:       backend.ConstraintForeignKey,
+				Name:       fkName,
+				Columns:    []string{ru.newRelCol.Name},
+				ForeignKey: ru.newRelCol.References,
+			}); err != nil {
+				return err
+			}
+		}
+	}
 	// Handle DBIndex transitions on AlterField.
-	hadIdx := oldField.DBIndex && !oldField.PrimaryKey && !oldField.Unique
-	hasIdx := newCopy.DBIndex && !newCopy.PrimaryKey && !newCopy.Unique
 	if hadIdx && !hasIdx {
 		idxName := truncateName(b, fmt.Sprintf("%s_%s_%s_idx", tableName, oldCol.Name, backend.NamesDigestLen(8, tableName, oldCol.Name)))
 		_ = schemaEditor.DropIndex(ctx, tableName, idxName)
@@ -1799,6 +2166,195 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 func (op *AlterField) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	return op.DatabaseForwards(ctx, appLabel, schemaEditor, fromState, toState)
 }
+
+func columnSpecAlterNeeded(oldCol, newCol backend.ColumnSpec) bool {
+	if oldCol.Name != newCol.Name ||
+		oldCol.Type != newCol.Type ||
+		oldCol.DBType != newCol.DBType ||
+		oldCol.MaxLength != newCol.MaxLength ||
+		oldCol.MaxDigits != newCol.MaxDigits ||
+		oldCol.DecimalPlaces != newCol.DecimalPlaces ||
+		oldCol.Nullable != newCol.Nullable ||
+		oldCol.PrimaryKey != newCol.PrimaryKey ||
+		oldCol.AutoIncrement != newCol.AutoIncrement ||
+		oldCol.Unique != newCol.Unique ||
+		oldCol.DBDefaultSQL != newCol.DBDefaultSQL ||
+		oldCol.Collation != newCol.Collation ||
+		oldCol.Comment != newCol.Comment ||
+		oldCol.CheckSQL != newCol.CheckSQL ||
+		oldCol.GeneratedSQL != newCol.GeneratedSQL ||
+		oldCol.GeneratedPersisted != newCol.GeneratedPersisted {
+		return true
+	}
+	oldFK := oldCol.References != nil && oldCol.References.CreateConstraint
+	newFK := newCol.References != nil && newCol.References.CreateConstraint
+	if oldFK != newFK {
+		return true
+	}
+	if oldFK && newFK {
+		if oldCol.References.ToTable != newCol.References.ToTable ||
+			oldCol.References.ToColumn != newCol.References.ToColumn ||
+			oldCol.References.Deferrable != newCol.References.Deferrable {
+			return true
+		}
+	}
+	return false
+}
+
+type referencingFKUpdate struct {
+	relTable          string
+	oldRelCol         backend.ColumnSpec
+	newRelCol         backend.ColumnSpec
+	fkConstraintNames []string
+	readdFK           bool
+	readdName         string
+}
+
+func prepareReferencingFKUpdates(
+	ctx context.Context,
+	schemaEditor backend.SchemaEditor,
+	fromState, toState *ProjectState,
+	fromModel, toModel *ModelState,
+	oldField, newField FieldState,
+	oldCol, newCol backend.ColumnSpec,
+	b backend.Backend,
+) ([]referencingFKUpdate, error) {
+	if oldCol.Type == newCol.Type &&
+		oldCol.MaxLength == newCol.MaxLength &&
+		oldCol.MaxDigits == newCol.MaxDigits &&
+		oldCol.DecimalPlaces == newCol.DecimalPlaces &&
+		oldCol.DBType == newCol.DBType &&
+		oldCol.Collation == newCol.Collation {
+		return nil, nil
+	}
+	me := asMigrationEditor(schemaEditor)
+	isSQLite := me != nil && me.Backend() != nil && me.Backend().Vendor() == "sqlite"
+	targetKey := NewModelKey(toModel.AppLabel, toModel.Name)
+	oldTable := fromModel.EffectiveDBTable()
+	var intro backend.Introspection
+	if !isSQLite && me != nil && me.DB() != nil {
+		intro = me.DB().Introspection()
+	}
+
+	var updates []referencingFKUpdate
+	for _, k := range toState.SortedModelKeys() {
+		relToModel := toState.Models[k]
+		if !shouldMigrateModel(relToModel) {
+			continue
+		}
+		relFromModel, ok := fromState.Models[k]
+		if !ok {
+			continue
+		}
+		for _, rf := range relToModel.Fields {
+			if rf.Relation == nil || (rf.Relation.Kind != "fk" && rf.Relation.Kind != "o2o" && rf.Type != "ForeignKey" && rf.Type != "OneToOneField") {
+				continue
+			}
+			tk, ok := rf.ResolvedTargetKey(relToModel.AppLabel, relToModel.Name)
+			if !ok || tk != targetKey {
+				continue
+			}
+			pointsToField := rf.Relation.ToField == oldField.Name || (rf.Relation.ToField == "" && oldField.PrimaryKey)
+			if !pointsToField {
+				continue
+			}
+			oldRF, ok := relFromModel.GetField(rf.Name)
+			if !ok {
+				continue
+			}
+			oldRelCol, err := oldRF.ColumnSpec(fromState, relFromModel, b)
+			if err != nil {
+				return nil, err
+			}
+			newRelCol, err := rf.ColumnSpec(toState, relToModel, b)
+			if err != nil {
+				return nil, err
+			}
+			relTable := relToModel.EffectiveDBTable()
+			var fkNames []string
+			if intro != nil {
+				cons, err := intro.Constraints(ctx, relTable)
+				if err != nil {
+					return nil, err
+				}
+				for cName, ci := range cons {
+					if ci.ForeignKey != nil && strings.EqualFold(ci.ForeignKey.Table, oldTable) && len(ci.Columns) == 1 && ci.Columns[0] == oldRelCol.Name {
+						fkNames = append(fkNames, cName)
+					}
+				}
+			}
+			readdName := ""
+			if len(fkNames) > 0 {
+				readdName = fkNames[0]
+			}
+			updates = append(updates, referencingFKUpdate{
+				relTable:          relTable,
+				oldRelCol:         oldRelCol,
+				newRelCol:         newRelCol,
+				fkConstraintNames: fkNames,
+				readdFK:           !isSQLite && rf.Relation.HasDBConstraint() && newRelCol.References != nil && newRelCol.References.CreateConstraint,
+				readdName:         readdName,
+			})
+		}
+
+		if !oldField.PrimaryKey {
+			continue
+		}
+		for _, m2m := range relToModel.Fields {
+			if !m2m.IsManyToMany() || m2m.Relation == nil || m2m.Relation.Through != "" {
+				continue
+			}
+			oldM2MField, ok := relFromModel.GetField(m2m.Name)
+			if !ok {
+				continue
+			}
+			oldM2MSpec, err := implicitM2MTableSpec(fromState, relFromModel, *oldM2MField, b)
+			if err != nil {
+				return nil, err
+			}
+			newM2MSpec, err := implicitM2MTableSpec(toState, relToModel, m2m, b)
+			if err != nil {
+				return nil, err
+			}
+			m2mTable := newM2MSpec.Name
+			var cons map[string]backend.ConstraintInfo
+			for ciIdx := 0; ciIdx < len(oldM2MSpec.Columns) && ciIdx < len(newM2MSpec.Columns); ciIdx++ {
+				oc := oldM2MSpec.Columns[ciIdx]
+				nc := newM2MSpec.Columns[ciIdx]
+				if oc.References == nil || !strings.EqualFold(oc.References.ToTable, oldTable) || oc.References.ToColumn != oldCol.Name {
+					continue
+				}
+				var fkNames []string
+				if intro != nil {
+					if cons == nil {
+						cons, err = intro.Constraints(ctx, m2mTable)
+						if err != nil {
+							return nil, err
+						}
+					}
+					for cName, cInfo := range cons {
+						if cInfo.ForeignKey != nil && strings.EqualFold(cInfo.ForeignKey.Table, oldTable) && len(cInfo.Columns) == 1 && cInfo.Columns[0] == oc.Name {
+							fkNames = append(fkNames, cName)
+						}
+					}
+				}
+				readdName := ""
+				if len(fkNames) > 0 {
+					readdName = fkNames[0]
+				}
+				updates = append(updates, referencingFKUpdate{
+					relTable:          m2mTable,
+					oldRelCol:         oc,
+					newRelCol:         nc,
+					fkConstraintNames: fkNames,
+					readdFK:           !isSQLite && m2m.Relation.HasDBConstraint() && nc.References != nil && nc.References.CreateConstraint,
+					readdName:         readdName,
+				})
+			}
+		}
+	}
+	return updates, nil
+}
 func (op *AlterField) Reduce(other Operation, appLabel string) ReduceResult {
 	if res, ok := reduceElidable(op, other); ok {
 		return res
@@ -1813,9 +2369,22 @@ func (op *AlterField) Reduce(other Operation, appLabel string) ReduceResult {
 			return ReduceResult{Reduced: true, Ops: []Operation{o}}
 		}
 	case *RenameField:
-		if strings.EqualFold(op.ModelName, o.ModelName) && strings.EqualFold(op.Name, o.OldName) && op.Field.Column == "" {
+		if strings.EqualFold(op.ModelName, o.ModelName) && strings.EqualFold(op.Name, o.OldName) && !op.Field.DBColumnSet && (op.Field.Column == "" || op.Field.Column == op.Field.EffectiveAttname()) {
 			nf := op.Field.Clone()
+			oldAtt := nf.EffectiveAttname()
+			oldCol := nf.EffectiveColumn()
 			nf.Name = o.NewName
+			if nf.Attname == "" || nf.Attname == oldAtt {
+				if nf.Type == "ForeignKey" || nf.Type == "OneToOneField" {
+					nf.Attname = o.NewName + "_id"
+				} else {
+					nf.Attname = o.NewName
+				}
+			}
+			if nf.Column == "" || nf.Column == oldCol {
+				nf.Column = nf.Attname
+			}
+			nf.ORMField = nil
 			return ReduceResult{Reduced: true, Ops: []Operation{
 				o,
 				&AlterField{
@@ -1871,7 +2440,7 @@ func (op *RenameField) DatabaseBackwards(ctx context.Context, appLabel string, s
 }
 func renameFieldDB(ctx context.Context, appLabel, modelName, oldName, newName string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, modelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	fromModel, ok := fromState.GetModel(appLabel, modelName)
@@ -1983,7 +2552,7 @@ func (op *AddIndex) StateForwards(appLabel string, state *ProjectState) error {
 }
 func (op *AddIndex) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	spec, err := op.Index.ToIndexSpec(ms, backendFromEditor(schemaEditor))
@@ -1994,7 +2563,7 @@ func (op *AddIndex) DatabaseForwards(ctx context.Context, appLabel string, schem
 }
 func (op *AddIndex) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	return schemaEditor.DropIndex(ctx, ms.EffectiveDBTable(), op.Index.Name)
@@ -2070,14 +2639,14 @@ func (op *RemoveIndex) StateForwards(appLabel string, state *ProjectState) error
 }
 func (op *RemoveIndex) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	return schemaEditor.DropIndex(ctx, ms.EffectiveDBTable(), op.Name)
 }
 func (op *RemoveIndex) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	idx, found := ms.GetIndexByName(op.Name)
@@ -2187,7 +2756,7 @@ func (op *RenameIndex) DatabaseBackwards(ctx context.Context, appLabel string, s
 
 func renameIndexDB(ctx context.Context, appLabel, modelName, oldName, newName string, oldFields []string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, modelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	fromModel, ok := fromState.GetModel(appLabel, modelName)
@@ -2197,14 +2766,34 @@ func renameIndexDB(ctx context.Context, appLabel, modelName, oldName, newName st
 	b := backendFromEditor(schemaEditor)
 	tableName := toModel.EffectiveDBTable()
 	effectiveOldName := oldName
+	me := asMigrationEditor(schemaEditor)
 	if len(oldFields) > 0 {
 		cols := fromModel.resolveFieldColumns(oldFields)
-		effectiveOldName = indexTogetherIndexSpec(tableName, cols, b).Name
+		if me != nil && me.DB() != nil && me.DB().Introspection() != nil {
+			cons, err := me.DB().Introspection().Constraints(ctx, tableName)
+			if err != nil {
+				return err
+			}
+			var matching []string
+			for cName, ci := range cons {
+				if ci.Index && !ci.Unique && !ci.PrimaryKey && slices.Equal(ci.Columns, cols) {
+					matching = append(matching, cName)
+				}
+			}
+			if len(matching) != 1 {
+				return dberr.NewValidationError(fmt.Sprintf(
+					"Found wrong number (%d) of indexes for %s(%s).",
+					len(matching), tableName, strings.Join(cols, ", "),
+				), "invalid", nil)
+			}
+			effectiveOldName = matching[0]
+		} else {
+			effectiveOldName = indexTogetherIndexSpec(tableName, cols, b).Name
+		}
 	}
 	if effectiveOldName == "" || effectiveOldName == newName {
 		return nil
 	}
-	me := asMigrationEditor(schemaEditor)
 	if me != nil && me.Features() != nil && me.Features().CanRenameIndex() {
 		ops := me.Operations()
 		switch me.Backend().Vendor() {
@@ -2295,10 +2884,21 @@ func (op *AddConstraint) StateForwards(appLabel string, state *ProjectState) err
 }
 func (op *AddConstraint) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
-	spec, err := op.Constraint.ToConstraintSpec(ms, backendFromEditor(schemaEditor))
+	b := backendFromEditor(schemaEditor)
+	if !op.Constraint.SupportsOnBackend(b) {
+		return nil
+	}
+	if op.Constraint.IsUniqueIndex() {
+		idxSpec, err := op.Constraint.ToUniqueIndexSpec(ms, b)
+		if err != nil {
+			return err
+		}
+		return schemaEditor.CreateIndex(ctx, ms.EffectiveDBTable(), idxSpec)
+	}
+	spec, err := op.Constraint.ToConstraintSpec(ms, b)
 	if err != nil {
 		return err
 	}
@@ -2306,10 +2906,17 @@ func (op *AddConstraint) DatabaseForwards(ctx context.Context, appLabel string, 
 }
 func (op *AddConstraint) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
-	spec, err := op.Constraint.ToConstraintSpec(ms, backendFromEditor(schemaEditor))
+	b := backendFromEditor(schemaEditor)
+	if !op.Constraint.SupportsOnBackend(b) {
+		return nil
+	}
+	if op.Constraint.IsUniqueIndex() {
+		return schemaEditor.DropIndex(ctx, ms.EffectiveDBTable(), op.Constraint.Name)
+	}
+	spec, err := op.Constraint.ToConstraintSpec(ms, b)
 	if err != nil {
 		return err
 	}
@@ -2365,21 +2972,41 @@ func (op *RemoveConstraint) StateForwards(appLabel string, state *ProjectState) 
 }
 func (op *RemoveConstraint) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
+	}
+	b := backendFromEditor(schemaEditor)
+	if c, found := ms.GetConstraintByName(op.Name); found {
+		if !c.SupportsOnBackend(b) {
+			return nil
+		}
+		if c.IsUniqueIndex() {
+			return schemaEditor.DropIndex(ctx, ms.EffectiveDBTable(), c.Name)
+		}
 	}
 	return schemaEditor.DropConstraint(ctx, ms.EffectiveDBTable(), op.Name)
 }
 func (op *RemoveConstraint) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	c, found := ms.GetConstraintByName(op.Name)
 	if !found {
 		return dberr.NewFieldError(fmt.Sprintf("constraint %q not found on %s.%s in toState", op.Name, appLabel, op.ModelName), nil)
 	}
-	spec, err := c.ToConstraintSpec(ms, backendFromEditor(schemaEditor))
+	b := backendFromEditor(schemaEditor)
+	if !c.SupportsOnBackend(b) {
+		return nil
+	}
+	if c.IsUniqueIndex() {
+		idxSpec, err := c.ToUniqueIndexSpec(ms, b)
+		if err != nil {
+			return err
+		}
+		return schemaEditor.CreateIndex(ctx, ms.EffectiveDBTable(), idxSpec)
+	}
+	spec, err := c.ToConstraintSpec(ms, b)
 	if err != nil {
 		return err
 	}
@@ -2636,11 +3263,17 @@ func (op *RunSQL) StateForwards(appLabel string, state *ProjectState) error {
 	return nil
 }
 func (op *RunSQL) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
+	if !allowMigrateHintsOp(schemaEditor, appLabel, op.Hints) {
+		return nil
+	}
 	return executeSQLList(ctx, schemaEditor, op.SQL, op.Statements, false)
 }
 func (op *RunSQL) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	if !op.Reversible() {
 		return &IrreversibleError{Message: "RunSQL operation is not reversible (no reverse SQL provided)"}
+	}
+	if !allowMigrateHintsOp(schemaEditor, appLabel, op.Hints) {
+		return nil
 	}
 	return executeSQLList(ctx, schemaEditor, op.ReverseSQL, op.ReverseStatements, op.ReverseNoop)
 }
@@ -2729,19 +3362,27 @@ type RunCode = RunGo
 
 // RunGo executes a Go callback against versioned StateApps and SchemaEditor.
 type RunGo struct {
-	Code        RunGoFunc
-	ReverseCode RunGoFunc
-	IsAtomic    *bool
-	Hints       map[string]any
-	IsElidable  bool
+	Code           RunGoFunc
+	ReverseCode    RunGoFunc
+	CodeRef        *FunctionRef
+	ReverseCodeRef *FunctionRef
+	Doc            string
+	ReverseDoc     string
+	IsAtomic       *bool
+	Hints          map[string]any
+	IsElidable     bool
 }
 
 func (op *RunGo) Deconstruct() (string, []any, map[string]any) {
 	kwargs := map[string]any{}
-	if op.Code != nil {
+	if op.CodeRef != nil {
+		kwargs["code"] = *op.CodeRef
+	} else if op.Code != nil {
 		kwargs["code"] = op.Code
 	}
-	if op.ReverseCode != nil {
+	if op.ReverseCodeRef != nil {
+		kwargs["reverse_code"] = *op.ReverseCodeRef
+	} else if op.ReverseCode != nil {
 		kwargs["reverse_code"] = op.ReverseCode
 	}
 	if op.IsAtomic != nil {
@@ -2752,7 +3393,7 @@ func (op *RunGo) Deconstruct() (string, []any, map[string]any) {
 	}
 	return "RunGo", nil, kwargs
 }
-func (op *RunGo) Reversible() bool              { return op.ReverseCode != nil }
+func (op *RunGo) Reversible() bool { return op.ReverseCode != nil || op.ReverseCodeRef != nil }
 func (op *RunGo) Atomic() *bool                 { return op.IsAtomic }
 func (op *RunGo) Elidable() bool                { return op.IsElidable }
 func (op *RunGo) Describe() string              { return "Raw Go operation" }
@@ -2770,6 +3411,9 @@ func (op *RunGo) DatabaseForwards(ctx context.Context, appLabel string, schemaEd
 	if op.Code == nil {
 		return dberr.NewInterfaceError("RunGo Code callback must not be nil", nil)
 	}
+	if !allowMigrateHintsOp(schemaEditor, appLabel, op.Hints) {
+		return nil
+	}
 	apps, err := fromState.Apps()
 	if err != nil {
 		return err
@@ -2780,6 +3424,9 @@ func (op *RunGo) DatabaseForwards(ctx context.Context, appLabel string, schemaEd
 func (op *RunGo) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	if op.ReverseCode == nil {
 		return &IrreversibleError{Message: "RunGo operation is not reversible (no ReverseCode provided)"}
+	}
+	if !allowMigrateHintsOp(schemaEditor, appLabel, op.Hints) {
+		return nil
 	}
 	apps, err := fromState.Apps()
 	if err != nil {
@@ -2808,6 +3455,9 @@ func bindAppsContext(apps *StateApps, ctx context.Context, schemaEditor backend.
 // --- Helpers ---
 
 func cloneFields(fields []FieldState) []FieldState {
+	if len(fields) == 0 {
+		return nil
+	}
 	out := make([]FieldState, len(fields))
 	for i, f := range fields {
 		out[i] = f.Clone()

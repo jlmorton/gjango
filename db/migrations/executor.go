@@ -47,6 +47,13 @@ func WithBaseState(state *ProjectState) ExecutorOption {
 	return func(e *MigrationExecutor) { e.BaseState = state }
 }
 
+// WithRouters configures DatabaseRouters consulted during migration execution.
+func WithRouters(routers ...DatabaseRouter) ExecutorOption {
+	return func(e *MigrationExecutor) {
+		e.Routers = append(e.Routers, routers...)
+	}
+}
+
 // MigrateOption configures MigrationExecutor.Migrate.
 type MigrateOption func(*migrateConfig)
 
@@ -93,6 +100,8 @@ type MigrationExecutor struct {
 	UnmigratedApps    map[string]struct{}
 	BaseState         *ProjectState
 	ProgressCallback  ProgressCallback
+	Routers           []DatabaseRouter
+	RecordMigrationFn func(ctx context.Context, migration *Migration) error
 }
 
 // NewMigrationExecutor constructs a MigrationExecutor and builds its initial MigrationGraph.
@@ -379,7 +388,8 @@ func (e *MigrationExecutor) Migrate(ctx context.Context, targets []MigrationKey,
 		}
 	} else if allForwards == allBackwards {
 		return nil, &InvalidMigrationPlanError{
-			Message: "migration plans with both forwards and backwards migrations are not supported",
+			Message: "Migration plans with both forwards and backwards migrations are not supported. Please split your migration process into separate plans of only forwards OR backwards migrations.",
+			Plan:    plan,
 		}
 	} else if allForwards {
 		if cfg.state != nil {
@@ -418,6 +428,7 @@ func (e *MigrationExecutor) migrateAllForwards(ctx context.Context, state *Proje
 	for _, step := range plan {
 		toRun[step.Migration] = struct{}{}
 	}
+	rendered := state.apps != nil
 	for _, step := range fullPlan {
 		if len(toRun) == 0 {
 			break
@@ -426,12 +437,13 @@ func (e *MigrationExecutor) migrateAllForwards(ctx context.Context, state *Proje
 		if _, ok := toRun[m]; !ok {
 			continue
 		}
-		if state.apps == nil {
-			e.notify("render_start", m, fake)
+		if !rendered {
+			e.notify("render_start", nil, false)
 			if _, err := state.Apps(); err != nil {
 				return nil, err
 			}
-			e.notify("render_success", m, fake)
+			e.notify("render_success", nil, false)
+			rendered = true
 		}
 		var err error
 		state, err = e.ApplyMigration(ctx, state, m, fake, fakeInitial)
@@ -535,6 +547,11 @@ func (e *MigrationExecutor) ApplyMigration(ctx context.Context, state *ProjectSt
 		}
 	}
 
+	recordFn := e.RecordMigration
+	if e.RecordMigrationFn != nil {
+		recordFn = e.RecordMigrationFn
+	}
+
 	if fake {
 		var err error
 		if !fakeInitial {
@@ -543,7 +560,7 @@ func (e *MigrationExecutor) ApplyMigration(ctx context.Context, state *ProjectSt
 				return nil, err
 			}
 		}
-		if err := e.RecordMigration(ctx, migration); err != nil {
+		if err := recordFn(ctx, migration); err != nil {
 			return nil, err
 		}
 	} else {
@@ -552,24 +569,32 @@ func (e *MigrationExecutor) ApplyMigration(ctx context.Context, state *ProjectSt
 		if runAtomic {
 			err := conn.Atomic(ctx, e.DB, conn.AtomicOptions{}, func(txCtx context.Context) error {
 				editor := NewMigrationSchemaEditor(txCtx, e.DB, true)
+				editor.SetRouters(e.Routers...)
 				var err error
 				state, err = migration.Apply(txCtx, state, editor)
 				if err != nil {
 					return err
 				}
-				return e.RecordMigration(txCtx, migration)
+				if err := editor.FlushDeferredSQL(txCtx); err != nil {
+					return err
+				}
+				return recordFn(txCtx, migration)
 			})
 			if err != nil {
 				return nil, err
 			}
 		} else {
 			editor := NewMigrationSchemaEditor(ctx, e.DB, false)
+			editor.SetRouters(e.Routers...)
 			var err error
 			state, err = migration.Apply(ctx, state, editor)
 			if err != nil {
 				return nil, err
 			}
-			if err := e.RecordMigration(ctx, migration); err != nil {
+			if err := editor.FlushDeferredSQL(ctx); err != nil {
+				return nil, err
+			}
+			if err := recordFn(ctx, migration); err != nil {
 				return nil, err
 			}
 		}
@@ -613,18 +638,26 @@ func (e *MigrationExecutor) UnapplyMigration(ctx context.Context, state *Project
 		if runAtomic {
 			err := conn.Atomic(ctx, e.DB, conn.AtomicOptions{}, func(txCtx context.Context) error {
 				editor := NewMigrationSchemaEditor(txCtx, e.DB, true)
+				editor.SetRouters(e.Routers...)
 				var err error
 				state, err = migration.Unapply(txCtx, state, editor)
-				return err
+				if err != nil {
+					return err
+				}
+				return editor.FlushDeferredSQL(txCtx)
 			})
 			if err != nil {
 				return nil, err
 			}
 		} else {
 			editor := NewMigrationSchemaEditor(ctx, e.DB, false)
+			editor.SetRouters(e.Routers...)
 			var err error
 			state, err = migration.Unapply(ctx, state, editor)
 			if err != nil {
+				return nil, err
+			}
+			if err := editor.FlushDeferredSQL(ctx); err != nil {
 				return nil, err
 			}
 		}
@@ -720,11 +753,28 @@ func (e *MigrationExecutor) DetectSoftApplied(ctx context.Context, projectState 
 	foundCreateModel := false
 	foundAddField := false
 
+	allowModel := func(ms *ModelState) bool {
+		if !shouldMigrateModel(ms) {
+			return false
+		}
+		if len(e.Routers) == 0 {
+			return true
+		}
+		dbAlias := conn.DefaultAlias
+		if e.DB != nil && e.DB.Alias() != "" {
+			dbAlias = e.DB.Alias()
+		}
+		return AllowMigrate(e.Routers, dbAlias, migration.AppLabel, map[string]any{
+			"model_name": strings.ToLower(ms.Name),
+			"model":      ms,
+		})
+	}
+
 	for _, op := range migration.Operations {
 		switch o := op.(type) {
 		case *CreateModel:
 			ms, ok := afterState.GetModel(migration.AppLabel, o.Name)
-			if !ok || !shouldMigrateModel(ms) {
+			if !ok || !allowModel(ms) {
 				continue
 			}
 			if _, exists := existingTables[strings.ToLower(ms.EffectiveDBTable())]; !exists {
@@ -743,7 +793,7 @@ func (e *MigrationExecutor) DetectSoftApplied(ctx context.Context, projectState 
 
 		case *AddField:
 			ms, ok := afterState.GetModel(migration.AppLabel, o.ModelName)
-			if !ok || !shouldMigrateModel(ms) {
+			if !ok || !allowModel(ms) {
 				continue
 			}
 			f, ok := ms.GetField(o.Name)
