@@ -134,6 +134,16 @@ func defaultBookWithoutAuthorMeta() *orm.ModelMeta {
 	})
 }
 
+func defaultBookWithSlugMeta() *orm.ModelMeta {
+	return makeModel("BookWithSlug", "schema_book", []orm.Field{
+		orm.NewAutoField("id", orm.WithPrimaryKey(), orm.WithAutoCreated(), orm.WithBlank(), orm.WithUnique()),
+		orm.NewForeignKey("author", "schema.Author", orm.WithOnDelete(types.CASCADE)),
+		orm.NewCharField("title", orm.WithMaxLength(100), orm.WithDBIndex()),
+		orm.NewDateTimeField("pub_date"),
+		orm.NewCharField("slug", orm.WithMaxLength(20), orm.WithUnique()),
+	})
+}
+
 func defaultIntegerPKMeta() *orm.ModelMeta {
 	return makeModel("IntegerPK", "INTEGERPK", []orm.Field{
 		orm.NewIntegerField("i", orm.WithPrimaryKey()),
