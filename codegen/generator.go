@@ -2884,6 +2884,8 @@ func _dgoToDecimal(val any) (types.Decimal, error) {
 		return types.NewDecimalFromInt(int64(v), 0), nil
 	case float64:
 		return types.ParseDecimal(strconv.FormatFloat(v, 'f', -1, 64))
+	case interface{ AsDecimal() types.Decimal }:
+		return v.AsDecimal(), nil
 	default:
 		return types.Decimal{}, fmt.Errorf("cannot convert %T to types.Decimal", val)
 	}

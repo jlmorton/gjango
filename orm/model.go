@@ -36,6 +36,24 @@ type ModelState struct {
 	UpdateFields           []string
 	UnsetFields            map[string]struct{}
 	AutoParentCache        map[string]struct{}
+	FromDBValues           map[string]any
+}
+
+// SetFromDBValue stores the raw value returned by Field.FromDBValue for attname.
+func (s *ModelState) SetFromDBValue(attname string, val any) {
+	if s.FromDBValues == nil {
+		s.FromDBValues = make(map[string]any)
+	}
+	s.FromDBValues[attname] = val
+}
+
+// GetFromDBValue retrieves the value returned by Field.FromDBValue for attname.
+func (s *ModelState) GetFromDBValue(attname string) (any, bool) {
+	if s.FromDBValues == nil {
+		return nil, false
+	}
+	v, ok := s.FromDBValues[attname]
+	return v, ok
 }
 
 // MarkFieldUnset marks attname as explicitly unset on creation.
@@ -1365,6 +1383,9 @@ func RefreshFromDB(ctx context.Context, db *conn.DB, model Model, opts ...Refres
 		}
 		if err := model.SetFieldValue(f.Attname(), val); err != nil {
 			return err
+		}
+		if dbVal, ok := dbState.GetFromDBValue(f.Attname()); ok {
+			state.SetFromDBValue(f.Attname(), dbVal)
 		}
 		state.ClearDeferred(f.Attname(), f.Name())
 		if f.IsRelation() {
