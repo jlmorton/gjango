@@ -315,11 +315,19 @@ func (q *Query) Join(join *Join, reuse map[string]struct{}) string {
 	q.AliasOrder = append(q.AliasOrder, alias)
 	q.AliasRefcount[alias] = 1
 	if j.FilteredRelation != nil && j.FilteredRelation.Condition != nil {
-		resolveReuse := make(map[string]struct{}, len(reuse)+1)
+		resolveReuse := make(map[string]struct{}, len(reuse)+4)
 		for k := range reuse {
 			resolveReuse[k] = struct{}{}
 		}
 		resolveReuse[alias] = struct{}{}
+		for cur := j.ParentAlias; cur != ""; {
+			resolveReuse[cur] = struct{}{}
+			entry, ok := q.AliasMap[cur]
+			if !ok {
+				break
+			}
+			cur = entry.GetParentAlias()
+		}
 		origRefcount := q.AliasRefcount[alias]
 		joinsLen := len(q.AliasMap)
 		cond, _, err := q.buildFilterQ(j.FilteredRelation.Condition, false, false, resolveReuse, true, false, true, false, false)
@@ -946,7 +954,7 @@ func (q *Query) SetupJoins(names []string, opts *ModelMeta, alias string, canReu
 		}
 		curAlias = q.Join(conn, reuseSet)
 		joins = append(joins, curAlias)
-		if step.FilteredRelation != nil && canReuse != nil {
+		if canReuse != nil && (step.FilteredRelation != nil || step.M2M || !step.Direct) {
 			canReuse[curAlias] = struct{}{}
 		}
 	}
