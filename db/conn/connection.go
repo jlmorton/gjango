@@ -729,7 +729,8 @@ func (d *DB) savepointRollbackSQL(sid string) string {
 
 type onCommitHook struct {
 	savepointIDs map[string]struct{}
-	fn           func()
+	fn           func() error
+	robust       bool
 }
 
 type atomicBlock struct {

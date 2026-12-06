@@ -1109,3 +1109,62 @@ func TestAtomicCommitErrorPropagates(t *testing.T) {
 		t.Fatalf("expected rollback after COMMIT failure, got %v", store.snapshot())
 	}
 }
+
+func TestOnCommitErrAndRobust(t *testing.T) {
+	ctx := context.Background()
+	db, _ := newTestDB(t, "default", true)
+
+	if err := conn.OnCommitErr(ctx, db, nil); err == nil {
+		t.Fatal("expected error for nil callback")
+	}
+
+	hookErr := errors.New("hook failed")
+	// Robust outside atomic suppresses error.
+	if err := conn.OnCommitErr(ctx, db, func() error { return hookErr }, conn.WithRobust(true)); err != nil {
+		t.Fatalf("expected robust OnCommitErr outside atomic to suppress error, got %v", err)
+	}
+	// Non-robust outside atomic returns error.
+	if err := conn.OnCommitErr(ctx, db, func() error { return hookErr }); !errors.Is(err, hookErr) {
+		t.Fatalf("expected hookErr outside atomic, got %v", err)
+	}
+
+	// Robust inside atomic suppresses error and runs subsequent hooks.
+	var secondRan bool
+	err := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+		if err := conn.OnCommitErr(txCtx, db, func() error { return hookErr }, conn.WithRobust(true)); err != nil {
+			return err
+		}
+		return conn.OnCommitErr(txCtx, db, func() error {
+			secondRan = true
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatalf("expected robust Atomic to succeed, got %v", err)
+	}
+	if !secondRan {
+		t.Fatal("expected second hook to run after robust hook failed")
+	}
+
+	// Non-robust inside atomic returns error and clears hooks.
+	secondRan = false
+	err = conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+		if err := conn.OnCommitErr(txCtx, db, func() error { return hookErr }); err != nil {
+			return err
+		}
+		return conn.OnCommitErr(txCtx, db, func() error {
+			secondRan = true
+			return nil
+		})
+	})
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("expected hookErr from Atomic, got %v", err)
+	}
+	if secondRan {
+		t.Fatal("second hook should not run after non-robust hook error")
+	}
+	// Subsequent Atomic has no leftover hooks.
+	if err := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("subsequent Atomic failed: %v", err)
+	}
+}

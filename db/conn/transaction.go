@@ -3,7 +3,9 @@ package conn
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/go-django-orm/go-django-orm/db/dberr"
 )
@@ -146,7 +148,16 @@ func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func
 				_ = c.Close()
 			}
 			for _, h := range hooks {
-				h.fn()
+				if err := h.fn(); err != nil {
+					if h.robust {
+						slog.Default().Error("Error calling on_commit() during transaction.", "error", err)
+						continue
+					}
+					if retErr == nil {
+						retErr = err
+					}
+					break
+				}
 			}
 			return
 		}
@@ -333,16 +344,59 @@ func GetRollback(ctx context.Context, db *DB) bool {
 	return needsRB
 }
 
+// OnCommitOption configures OnCommitErr behavior.
+type OnCommitOption func(*onCommitConfig)
+
+type onCommitConfig struct {
+	robust bool
+}
+
+// WithRobust configures an OnCommitErr hook to log errors instead of returning them.
+func WithRobust(robust bool) OnCommitOption {
+	return func(c *onCommitConfig) {
+		c.robust = robust
+	}
+}
+
 // OnCommit registers fn to run after the outermost transaction commits.
 // If not currently in an Atomic block (and autocommit is enabled), fn runs immediately.
 // If the transaction or enclosing savepoint rolls back, fn is discarded.
+// Panics with TransactionManagementError if called in manual non-autocommit mode.
 func OnCommit(ctx context.Context, db *DB, fn func()) {
 	if fn == nil {
 		return
 	}
-	if db == nil {
+	err := OnCommitErr(ctx, db, func() error {
 		fn()
-		return
+		return nil
+	})
+	if err != nil {
+		panic(err)
+	}
+}
+
+// OnCommitErr registers an error-returning fn to run after the outermost transaction commits.
+// If not currently in an Atomic block (and autocommit is enabled), fn runs immediately.
+// When WithRobust(true) is passed, errors returned by fn are logged via slog and suppressed.
+func OnCommitErr(ctx context.Context, db *DB, fn func() error, opts ...OnCommitOption) error {
+	if fn == nil {
+		return errors.New("on_commit()'s callback must be a callable.")
+	}
+	var cfg onCommitConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if db == nil {
+		if err := fn(); err != nil {
+			if cfg.robust {
+				slog.Default().Error("Error calling on_commit().", "error", err)
+				return nil
+			}
+			return err
+		}
+		return nil
 	}
 	state := db.activeTxState(ctx)
 	if state != nil {
@@ -358,16 +412,24 @@ func OnCommit(ctx context.Context, db *DB, fn func()) {
 			state.onCommit = append(state.onCommit, onCommitHook{
 				savepointIDs: sids,
 				fn:           fn,
+				robust:       cfg.robust,
 			})
 			state.mu.Unlock()
-			return
+			return nil
 		}
 		state.mu.Unlock()
 	}
 	if !GetAutocommit(ctx, db) {
-		panic(dberr.NewTransactionManagementError("on_commit() cannot be used in manual transaction management", nil))
+		return dberr.NewTransactionManagementError("on_commit() cannot be used in manual transaction management", nil)
 	}
-	fn()
+	if err := fn(); err != nil {
+		if cfg.robust {
+			slog.Default().Error("Error calling on_commit().", "error", err)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // MarkForRollbackOnError runs fn and, if it returns a non-nil error while inside
@@ -497,7 +559,13 @@ func SetAutocommit(ctx context.Context, db *DB, autocommit bool) error {
 
 	if runHooks {
 		for _, h := range hooks {
-			h.fn()
+			if err := h.fn(); err != nil {
+				if h.robust {
+					slog.Default().Error("Error calling on_commit() during transaction.", "error", err)
+					continue
+				}
+				return err
+			}
 		}
 	}
 	return nil

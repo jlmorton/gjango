@@ -300,6 +300,45 @@ func splitIdentifier(identifier string) (string, string) {
 	return "", strings.Trim(identifier, `"`)
 }
 
+// CreateIndexName generates a deterministic index/constraint name matching Django 5.2's
+// BaseDatabaseSchemaEditor._create_index_name.
+func CreateIndexName(ops Operations, tableName string, columnNames []string, suffix string) string {
+	_, tbl := splitIdentifier(tableName)
+	hashParts := make([]string, 0, 1+len(columnNames))
+	hashParts = append(hashParts, tbl)
+	hashParts = append(hashParts, columnNames...)
+	hashSuffixPart := NamesDigestLen(8, hashParts...) + suffix
+
+	maxLength := 200
+	if ops != nil && ops.MaxNameLength() > 0 {
+		maxLength = ops.MaxNameLength()
+	}
+
+	colsJoined := strings.Join(columnNames, "_")
+	indexName := fmt.Sprintf("%s_%s_%s", tbl, colsJoined, hashSuffixPart)
+	if len(indexName) <= maxLength {
+		return indexName
+	}
+	if len(hashSuffixPart) > maxLength/3 {
+		hashSuffixPart = hashSuffixPart[:maxLength/3]
+	}
+	otherLength := (maxLength-len(hashSuffixPart))/2 - 1
+	if otherLength < 0 {
+		otherLength = 0
+	}
+	if len(tbl) > otherLength {
+		tbl = tbl[:otherLength]
+	}
+	if len(colsJoined) > otherLength {
+		colsJoined = colsJoined[:otherLength]
+	}
+	indexName = fmt.Sprintf("%s_%s_%s", tbl, colsJoined, hashSuffixPart)
+	if len(indexName) > 0 && (indexName[0] == '_' || (indexName[0] >= '0' && indexName[0] <= '9')) {
+		indexName = "D" + indexName[:len(indexName)-1]
+	}
+	return indexName
+}
+
 // Features exposes backend capabilities matching Django 5.2's BaseDatabaseFeatures.
 type Features interface {
 	CanReturnColumnsFromBulkInsert() bool

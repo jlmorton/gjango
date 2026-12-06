@@ -595,7 +595,15 @@ func (e *ExpressionWrapper) SetSourceExpressions(exprs []Expression) {
 		e.Expr = exprs[0]
 	}
 }
-func (e *ExpressionWrapper) Conditional() bool                { return e.Expr != nil && e.Expr.Conditional() }
+func (e *ExpressionWrapper) Conditional() bool {
+	if e.Expr != nil && e.Expr.Conditional() {
+		return true
+	}
+	if _, ok := e.Item.(*QNode); ok {
+		return true
+	}
+	return e.OutputField != nil && e.OutputField.InternalType() == "BooleanField"
+}
 func (e *ExpressionWrapper) ContainsAggregate() bool        { return e.Expr != nil && e.Expr.ContainsAggregate() }
 func (e *ExpressionWrapper) ContainsOverClause() bool       { return e.Expr != nil && e.Expr.ContainsOverClause() }
 func (e *ExpressionWrapper) ContainsColumnReferences() bool { return e.Expr != nil && e.Expr.ContainsColumnReferences() }
@@ -803,6 +811,7 @@ func (w *When) GetSourceExpressions() []Expression {
 }
 func (w *When) SetSourceExpressions(exprs []Expression) {
 	if len(exprs) >= 2 {
+		w.Condition = nil
 		w.CondExpr = exprs[0]
 		w.Then = exprs[1]
 	}
@@ -861,6 +870,15 @@ func (w *When) ResolveExpression(q *Query, allowJoins bool, reuse map[string]str
 
 func (w *When) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	condSQL, condParams, err := compiler.Compile(w.CondExpr)
+	if err == dberr.ErrFullResultSet {
+		condSQL = "1 = 1"
+		condParams = nil
+		err = nil
+	} else if err == dberr.ErrEmptyResultSet {
+		condSQL = "1 = 0"
+		condParams = nil
+		err = nil
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -1219,6 +1237,10 @@ func NewRawSQL(sql string, params []any, outputField ...Field) *RawSQL {
 
 func (r *RawSQL) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	return r.Clone(), nil
+}
+
+func (r *RawSQL) Conditional() bool {
+	return r.OutputField != nil && r.OutputField.InternalType() == "BooleanField"
 }
 
 func (r *RawSQL) AsSQL(_ *SQLCompiler, _ backend.Backend) (string, []any, error) {

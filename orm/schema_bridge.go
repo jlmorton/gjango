@@ -95,8 +95,52 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 				cs.Include = append(cs.Include, inc)
 			}
 		}
+		if c.Kind == backend.ConstraintUnique && (c.Condition != nil || len(c.Expressions) > 0) {
+			if c.Condition != nil && b != nil && !b.Features().SupportsPartialIndexes() {
+				continue
+			}
+			if len(c.Expressions) > 0 && b != nil && !b.Features().SupportsExpressionIndexes() {
+				continue
+			}
+			is := backend.IndexSpec{
+				Name:      cs.Name,
+				Table:     meta.DBTable,
+				Columns:   cs.Columns,
+				Unique:    true,
+				Include:   cs.Include,
+				OpClasses: append([]string(nil), c.OpClasses...),
+			}
+			if c.Condition != nil {
+				compiled, err := compileDDLWhere(b, meta, c.Condition)
+				if err != nil {
+					return spec, err
+				}
+				is.Where = compiled
+			}
+			for _, expr := range c.Expressions {
+				compiled, err := compileDDLExpr(b, meta, expr)
+				if err != nil {
+					return spec, err
+				}
+				if compiled != "" {
+					is.Expressions = append(is.Expressions, compiled)
+				}
+			}
+			if is.Name == "" {
+				is.Name = truncateDDLName(b, fmt.Sprintf("%s_%s_uniq", meta.DBTable, backend.NamesDigestLen(8, append([]string{meta.DBTable}, is.Columns...)...)))
+			}
+			spec.Indexes = append(spec.Indexes, is)
+			continue
+		}
 		if cs.CheckSQL == "" && c.Check != nil {
 			compiled, err := compileDDLWhere(b, meta, c.Check)
+			if err != nil {
+				return spec, err
+			}
+			cs.CheckSQL = compiled
+		}
+		if cs.CheckSQL == "" && c.CheckExpr != nil {
+			compiled, err := compileDDLExpr(b, meta, c.CheckExpr)
 			if err != nil {
 				return spec, err
 			}
@@ -110,62 +154,80 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 
 	// ModelMeta.Indexes
 	for _, idx := range meta.Indexes {
-		is := backend.IndexSpec{
-			Name:       idx.Name,
-			Table:      meta.DBTable,
-			Unique:     idx.Unique,
-			Type:       idx.Type,
-			OpClasses:  append([]string(nil), idx.OpClasses...),
-			Tablespace: idx.DBTablespace,
-		}
-		for _, fieldSpec := range idx.Fields {
-			desc := false
-			name := fieldSpec
-			if strings.HasPrefix(name, "-") {
-				desc = true
-				name = name[1:]
-			}
-			colName := name
-			if f, err := meta.GetField(name); err == nil {
-				colName = f.Column()
-			}
-			is.Columns = append(is.Columns, colName)
-			if desc {
-				is.Orders = append(is.Orders, "DESC")
-			} else {
-				is.Orders = append(is.Orders, "ASC")
-			}
-		}
-		for _, inc := range idx.Include {
-			if f, err := meta.GetField(inc); err == nil {
-				is.Include = append(is.Include, f.Column())
-			} else {
-				is.Include = append(is.Include, inc)
-			}
-		}
-		if idx.Condition != nil {
-			compiled, err := compileDDLWhere(b, meta, idx.Condition)
-			if err != nil {
-				return spec, err
-			}
-			is.Where = compiled
-		}
-		for _, expr := range idx.Expressions {
-			compiled, err := compileDDLExpr(b, meta, expr)
-			if err != nil {
-				return spec, err
-			}
-			if compiled != "" {
-				is.Expressions = append(is.Expressions, compiled)
-			}
-		}
-		if is.Name == "" {
-			is.Name = fmt.Sprintf("%s_%s_idx", meta.DBTable, backend.NamesDigestLen(8, append([]string{meta.DBTable}, is.Columns...)...))
+		is, err := IndexSpecFromDef(b, meta, idx)
+		if err != nil {
+			return spec, err
 		}
 		spec.Indexes = append(spec.Indexes, is)
 	}
 
 	return spec, nil
+}
+
+// IndexSpecFromDef converts an IndexDef for meta into a backend.IndexSpec for SchemaEditor DDL.
+func IndexSpecFromDef(b backend.Backend, meta *ModelMeta, idx IndexDef) (backend.IndexSpec, error) {
+	if meta == nil {
+		return backend.IndexSpec{}, dberr.NewFieldError("IndexSpecFromDef requires non-nil ModelMeta", nil)
+	}
+	is := backend.IndexSpec{
+		Name:       idx.Name,
+		Table:      meta.DBTable,
+		Unique:     idx.Unique,
+		Type:       idx.Type,
+		OpClasses:  append([]string(nil), idx.OpClasses...),
+		Tablespace: idx.DBTablespace,
+	}
+	for _, fieldSpec := range idx.Fields {
+		desc := false
+		name := fieldSpec
+		if strings.HasPrefix(name, "-") {
+			desc = true
+			name = name[1:]
+		}
+		colName := name
+		if f, err := meta.GetField(name); err == nil {
+			colName = f.Column()
+		}
+		is.Columns = append(is.Columns, colName)
+		if desc {
+			is.Orders = append(is.Orders, "DESC")
+		} else {
+			is.Orders = append(is.Orders, "ASC")
+		}
+	}
+	for _, inc := range idx.Include {
+		if f, err := meta.GetField(inc); err == nil {
+			is.Include = append(is.Include, f.Column())
+		} else {
+			is.Include = append(is.Include, inc)
+		}
+	}
+	if idx.Condition != nil && (b == nil || b.Features() == nil || b.Features().SupportsPartialIndexes()) {
+		compiled, err := compileDDLWhere(b, meta, idx.Condition)
+		if err != nil {
+			return is, err
+		}
+		is.Where = compiled
+	}
+	for _, expr := range idx.Expressions {
+		compiled, err := compileDDLExpr(b, meta, expr)
+		if err != nil {
+			return is, err
+		}
+		if compiled != "" {
+			is.Expressions = append(is.Expressions, compiled)
+		}
+	}
+	if is.Name == "" {
+		cp := idx.Clone()
+		_ = SetIndexName(meta, &cp)
+		if cp.Name != "" {
+			is.Name = cp.Name
+		} else {
+			is.Name = fmt.Sprintf("%s_%s_idx", meta.DBTable, backend.NamesDigestLen(8, append([]string{meta.DBTable}, is.Columns...)...))
+		}
+	}
+	return is, nil
 }
 
 func compileDDLExpr(b backend.Backend, meta *ModelMeta, expr Expression) (string, error) {

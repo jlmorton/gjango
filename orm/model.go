@@ -579,7 +579,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 			return err
 		}
 	} else {
-		if err := runSave(ctx); err != nil {
+		if err := conn.MarkForRollbackOnError(ctx, db, func() error { return runSave(ctx) }); err != nil {
 			return err
 		}
 	}
