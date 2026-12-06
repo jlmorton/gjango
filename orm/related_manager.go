@@ -214,6 +214,12 @@ func (m *RelatedManager) All() *QuerySet[Model]                  { return m.GetQ
 func (m *RelatedManager) Fetch(ctx context.Context) ([]Model, error) {
 	return m.GetQuerySet().Fetch(ctx)
 }
+func (m *RelatedManager) Get(ctx context.Context, args ...any) (Model, error) {
+	return m.GetQuerySet().Get(ctx, args...)
+}
+func (m *RelatedManager) First(ctx context.Context) (Model, error) {
+	return m.GetQuerySet().First(ctx)
+}
 func (m *RelatedManager) Filter(args ...any) *QuerySet[Model]    { return m.GetQuerySet().Filter(args...) }
 func (m *RelatedManager) Exclude(args ...any) *QuerySet[Model]   { return m.GetQuerySet().Exclude(args...) }
 func (m *RelatedManager) OrderBy(fields ...any) *QuerySet[Model] { return m.GetQuerySet().OrderBy(fields...) }
@@ -311,10 +317,16 @@ func (m *RelatedManager) RemoveWithOptions(ctx context.Context, objs []Model, bu
 		}
 		oldIDs = append(oldIDs, obj.PK())
 	}
-	if err := m.clearQuerySet(ctx, m.GetQuerySet().Filter(KV{"pk__in": oldIDs}), bulk); err != nil {
+	cleared, err := m.clearQuerySet(ctx, m.GetQuerySet().Filter(KV{"pk__in": oldIDs}), bulk)
+	if err != nil {
 		return err
 	}
 	for _, obj := range objs {
+		if cleared != nil {
+			if _, ok := cleared[pkKey(obj.ModelMeta(), obj)]; !ok {
+				continue
+			}
+		}
 		_ = obj.SetFieldValue(m.fk.Attname(), nil)
 		obj.State().DeleteCachedField(m.fk.Name())
 	}
@@ -334,21 +346,43 @@ func (m *RelatedManager) ClearWithOptions(ctx context.Context, bulk bool) error 
 	if err := m.checkFKVal(); err != nil {
 		return err
 	}
-	return m.clearQuerySet(ctx, m.GetQuerySet(), bulk)
+	_, err := m.clearQuerySet(ctx, m.GetQuerySet(), bulk)
+	return err
 }
 
-func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model], bulk bool) error {
+func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model], bulk bool) (map[string]struct{}, error) {
 	m.removePrefetchedObjects()
+	hasFilter := m.mgrCfg.managerFilter != nil || (m.rel.RelatedModel() != nil && m.rel.RelatedModel().DefaultManagerFilter != nil && !m.mgrCfg.isBase)
 	if bulk {
-		_, err := qs.Update(ctx, KV{m.fk.Name(): nil})
-		return err
+		if !hasFilter {
+			_, err := qs.Update(ctx, KV{m.fk.Name(): nil})
+			return nil, err
+		}
+		objs, err := qs.Fetch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(objs) == 0 {
+			return map[string]struct{}{}, nil
+		}
+		cleared := make(map[string]struct{}, len(objs))
+		pks := make([]any, 0, len(objs))
+		for _, obj := range objs {
+			cleared[pkKey(obj.ModelMeta(), obj)] = struct{}{}
+			pks = append(pks, obj.PK())
+		}
+		if _, err := NewBaseManager[Model](m.db, m.rel.RelatedModel()).Filter(KV{"pk__in": pks}).Update(ctx, KV{m.fk.Name(): nil}); err != nil {
+			return nil, err
+		}
+		return cleared, nil
 	}
 	objs, err := qs.Fetch(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	cleared := make(map[string]struct{}, len(objs))
 	spFalse := false
-	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+	err = conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		for _, obj := range objs {
 			if err := obj.SetFieldValue(m.fk.Attname(), nil); err != nil {
 				return err
@@ -357,9 +391,11 @@ func (m *RelatedManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model],
 			if err := Save(txCtx, m.db, obj, WithUpdateFields(m.fk.Name())); err != nil {
 				return err
 			}
+			cleared[pkKey(obj.ModelMeta(), obj)] = struct{}{}
 		}
 		return nil
 	})
+	return cleared, err
 }
 
 // Set replaces the related objects with objs (using differential remove+add by default, or clear+add with WithClear()).
@@ -654,6 +690,12 @@ func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 func (m *ManyRelatedManager) All() *QuerySet[Model]                  { return m.GetQuerySet() }
 func (m *ManyRelatedManager) Fetch(ctx context.Context) ([]Model, error) {
 	return m.GetQuerySet().Fetch(ctx)
+}
+func (m *ManyRelatedManager) Get(ctx context.Context, args ...any) (Model, error) {
+	return m.GetQuerySet().Get(ctx, args...)
+}
+func (m *ManyRelatedManager) First(ctx context.Context) (Model, error) {
+	return m.GetQuerySet().First(ctx)
 }
 func (m *ManyRelatedManager) Filter(args ...any) *QuerySet[Model]    { return m.GetQuerySet().Filter(args...) }
 func (m *ManyRelatedManager) Exclude(args ...any) *QuerySet[Model]   { return m.GetQuerySet().Exclude(args...) }
