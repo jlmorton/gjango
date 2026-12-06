@@ -345,6 +345,17 @@ func (m *{{ $model.StructName }}) {{ .MethodName }}(ctx context.Context, db *con
 	return obj, nil
 }
 {{ end }}
+{{- range .DateNavHelpers }}
+// {{ .NextMethod }} returns the next {{ $model.StructName }} ordered by {{ .FieldName }} and primary key.
+func (m *{{ $model.StructName }}) {{ .NextMethod }}(ctx context.Context, db *conn.DB, args ...any) (*{{ $model.StructName }}, error) {
+	return orm.GetNextOrPreviousByField(ctx, db, m, {{ printf "%q" .FieldName }}, true, args...)
+}
+
+// {{ .PreviousMethod }} returns the previous {{ $model.StructName }} ordered by {{ .FieldName }} and primary key.
+func (m *{{ $model.StructName }}) {{ .PreviousMethod }}(ctx context.Context, db *conn.DB, args ...any) (*{{ $model.StructName }}, error) {
+	return orm.GetNextOrPreviousByField(ctx, db, m, {{ printf "%q" .FieldName }}, false, args...)
+}
+{{ end }}
 // {{ .FieldsStructType }} provides typed FieldRef handles for querying {{ .StructName }}.
 type {{ .FieldsStructType }} struct {
 {{- range .FieldRefs }}

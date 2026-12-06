@@ -1024,3 +1024,46 @@ func containsString(slice []string, target string) bool {
 	}
 	return false
 }
+
+// GetNextOrPreviousByField implements Django's Model.get_next_by_FIELD / get_previous_by_FIELD.
+func GetNextOrPreviousByField[T Model](ctx context.Context, db *conn.DB, instance T, fieldName string, isNext bool, args ...any) (T, error) {
+	var zero T
+	meta := instance.ModelMeta()
+	if meta == nil {
+		return zero, dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
+	if !isModelPKSet(instance, meta) {
+		return zero, dberr.NewFieldError("get_next/get_previous cannot be used on unsaved objects.", nil)
+	}
+	field, err := meta.GetField(fieldName)
+	if err != nil {
+		return zero, err
+	}
+	param, err := instance.GetFieldValue(field.Attname())
+	if err != nil {
+		return zero, err
+	}
+	op := "gt"
+	order := ""
+	if !isNext {
+		op = "lt"
+		order = "-"
+	}
+	q := Or(
+		And(KV{field.Name(): param}, KV{"pk__" + op: instance.PK()}),
+		KV{field.Name() + "__" + op: param},
+	)
+	qs := NewQuerySet[T](db, meta)
+	if len(args) > 0 {
+		qs = qs.Filter(args...)
+	}
+	qs = qs.Filter(q).OrderBy(order+field.Name(), order+"pk")
+	items, err := qs.Limit(1).Fetch(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if len(items) == 0 {
+		return zero, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s matching query does not exist.", meta.ObjectName), nil)
+	}
+	return items[0], nil
+}

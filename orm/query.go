@@ -1205,6 +1205,8 @@ func extractBaseField(f Field) *BaseField {
 		return &v.BaseField
 	case *ForeignKey:
 		return &v.BaseField
+	case *ForeignObject:
+		return &v.BaseField
 	case *OneToOneField:
 		return &v.BaseField
 	case *ManyToManyField:
