@@ -300,10 +300,10 @@ func (f *intField) GetCol(alias string) *Col {
 	return NewCol(alias, f, f)
 }
 func (f *intField) GetLookup(name string) (LookupConstructor, bool) {
-	return f.defaultLookup(name)
+	return f.defaultLookupFor(f.internalType, name)
 }
 func (f *intField) GetTransform(name string) (TransformConstructor, bool) {
-	return f.defaultTransform(name)
+	return f.defaultTransformFor(f.internalType, name)
 }
 func (f *intField) Clone() Field { cp := *f; return &cp }
 
@@ -435,10 +435,10 @@ func (f *stringField) GetCol(alias string) *Col {
 	return NewCol(alias, f, f)
 }
 func (f *stringField) GetLookup(name string) (LookupConstructor, bool) {
-	return f.defaultLookup(name)
+	return f.defaultLookupFor(f.internalType, name)
 }
 func (f *stringField) GetTransform(name string) (TransformConstructor, bool) {
-	return f.defaultTransform(name)
+	return f.defaultTransformFor(f.internalType, name)
 }
 func (f *stringField) Clone() Field { cp := *f; return &cp }
 
@@ -591,8 +591,8 @@ func (f *FloatField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnS
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *FloatField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *FloatField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *FloatField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *FloatField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("FloatField", name) }
+func (f *FloatField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("FloatField", name) }
 func (f *FloatField) Clone() Field                                      { cp := *f; return &cp }
 
 // DecimalField represents Django's DecimalField.
@@ -674,8 +674,8 @@ func (f *DecimalField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Colum
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *DecimalField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *DecimalField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *DecimalField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *DecimalField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("DecimalField", name) }
+func (f *DecimalField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("DecimalField", name) }
 func (f *DecimalField) Clone() Field                                      { cp := *f; return &cp }
 
 // BooleanField represents Django's BooleanField.
@@ -737,8 +737,8 @@ func (f *BooleanField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Colum
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *BooleanField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *BooleanField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *BooleanField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *BooleanField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("BooleanField", name) }
+func (f *BooleanField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("BooleanField", name) }
 func (f *BooleanField) Clone() Field                                      { cp := *f; return &cp }
 
 // --- Temporal Fields ---
@@ -818,8 +818,8 @@ func (f *DateField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSp
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *DateField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *DateField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *DateField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *DateField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("DateField", name) }
+func (f *DateField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("DateField", name) }
 func (f *DateField) Clone() Field                                      { cp := *f; return &cp }
 
 // DateTimeField represents Django's DateTimeField.
@@ -906,8 +906,8 @@ func (f *DateTimeField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Colu
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *DateTimeField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *DateTimeField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *DateTimeField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *DateTimeField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("DateTimeField", name) }
+func (f *DateTimeField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("DateTimeField", name) }
 func (f *DateTimeField) Clone() Field                                      { cp := *f; return &cp }
 
 func parseDateTimeString(s string) (time.Time, error) {
@@ -999,8 +999,8 @@ func (f *TimeField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSp
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *TimeField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *TimeField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *TimeField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *TimeField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("TimeField", name) }
+func (f *TimeField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("TimeField", name) }
 func (f *TimeField) Clone() Field                                      { cp := *f; return &cp }
 
 // DurationField represents Django's DurationField.
@@ -1073,8 +1073,8 @@ func (f *DurationField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Colu
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *DurationField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *DurationField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *DurationField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *DurationField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("DurationField", name) }
+func (f *DurationField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("DurationField", name) }
 func (f *DurationField) Clone() Field                                      { cp := *f; return &cp }
 
 // --- Binary, UUID, JSON, GenericIPAddress, Generated ---
@@ -1122,8 +1122,8 @@ func (f *BinaryField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Column
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *BinaryField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *BinaryField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *BinaryField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *BinaryField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("BinaryField", name) }
+func (f *BinaryField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("BinaryField", name) }
 func (f *BinaryField) Clone() Field                                      { cp := *f; return &cp }
 
 // UUIDField represents Django's UUIDField.
@@ -1189,8 +1189,8 @@ func (f *UUIDField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSp
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *UUIDField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *UUIDField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *UUIDField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *UUIDField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("UUIDField", name) }
+func (f *UUIDField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("UUIDField", name) }
 func (f *UUIDField) Clone() Field                                      { cp := *f; return &cp }
 
 // JSONField represents Django's JSONField.
@@ -1255,9 +1255,9 @@ func (f *JSONField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSp
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *JSONField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *JSONField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *JSONField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("JSONField", name) }
 func (f *JSONField) GetTransform(name string) (TransformConstructor, bool) {
-	if tr, ok := f.defaultTransform(name); ok {
+	if tr, ok := f.defaultTransformFor("JSONField", name); ok {
 		return tr, true
 	}
 	return func(lhs Expression) *Transform {
@@ -1332,8 +1332,8 @@ func (f *GenericIPAddressField) ColumnSpec(_ *Registry, b backend.Backend) (back
 	return f.buildColumnSpec(f, b), nil
 }
 func (f *GenericIPAddressField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *GenericIPAddressField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *GenericIPAddressField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *GenericIPAddressField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("GenericIPAddressField", name) }
+func (f *GenericIPAddressField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("GenericIPAddressField", name) }
 func (f *GenericIPAddressField) Clone() Field                                      { cp := *f; return &cp }
 
 // GeneratedField represents Django 5.2's GeneratedField.
@@ -1422,8 +1422,8 @@ func (f *GeneratedField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Col
 	return spec, nil
 }
 func (f *GeneratedField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("GeneratedField", name) }
+func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("GeneratedField", name) }
 func (f *GeneratedField) Clone() Field                                      { cp := *f; return &cp }
 
 // ArrayField represents Django's PostgreSQL ArrayField.
@@ -1567,8 +1567,8 @@ func (f *ArrayField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnS
 }
 
 func (f *ArrayField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *ArrayField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *ArrayField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *ArrayField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("ArrayField", name) }
+func (f *ArrayField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("ArrayField", name) }
 func (f *ArrayField) Clone() Field                                      { cp := *f; return &cp }
 
 func (f *ArrayField) extractElems(val any) ([]any, error) {

@@ -898,7 +898,7 @@ func TestFilteredRelationExecutionAndCompilation(t *testing.T) {
 	}{
 		{"bad.alias", orm.NewFilteredRelation("book", orm.Q(orm.KV{"book__rating": 5}))},
 		{"name", orm.NewFilteredRelation("book", orm.Q(orm.KV{"book__rating": 5}))},
-		{"outside", orm.NewFilteredRelation("book", orm.Q(orm.KV{"name": "Alice"}))},
+		{"outside", orm.NewFilteredRelation("book", orm.Q(orm.KV{"book__tags__name": "featured"}))},
 	}
 	for i, bc := range badCases {
 		if err := authorQS.Annotate(map[string]orm.Expression{bc.alias: bc.fr}).Err(); err == nil {

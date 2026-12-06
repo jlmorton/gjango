@@ -490,8 +490,8 @@ func (f *ForeignKey) ColumnSpec(reg *Registry, b backend.Backend) (backend.Colum
 func (f *ForeignKey) GetCol(alias string) *Col {
 	return NewCol(alias, f, f)
 }
-func (f *ForeignKey) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *ForeignKey) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *ForeignKey) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("ForeignKey", name) }
+func (f *ForeignKey) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("ForeignKey", name) }
 func (f *ForeignKey) Clone() Field                                      { cp := *f; return &cp }
 
 func (f *ForeignKey) ForeignRelatedFields() []Field {
@@ -542,6 +542,12 @@ func NewForeignObject(name, targetModel string, fromFields, toFields []string, o
 
 func (f *ForeignObject) InternalType() string { return "ForeignObject" }
 func (f *ForeignObject) IsConcrete() bool     { return false }
+func (f *ForeignObject) GetLookup(name string) (LookupConstructor, bool) {
+	return f.defaultLookupFor("ForeignObject", name)
+}
+func (f *ForeignObject) GetTransform(name string) (TransformConstructor, bool) {
+	return f.defaultTransformFor("ForeignObject", name)
+}
 func (f *ForeignObject) Clone() Field {
 	cp := *f
 	cp.FromFields = append([]string(nil), f.FromFields...)
@@ -677,6 +683,12 @@ func NewOneToOneField(name, targetModel string, opts ...RelationOption) *OneToOn
 }
 
 func (f *OneToOneField) InternalType() string { return "OneToOneField" }
+func (f *OneToOneField) GetLookup(name string) (LookupConstructor, bool) {
+	return f.defaultLookupFor("OneToOneField", name)
+}
+func (f *OneToOneField) GetTransform(name string) (TransformConstructor, bool) {
+	return f.defaultTransformFor("OneToOneField", name)
+}
 func (f *OneToOneField) Clone() Field         { cp := *f; return &cp }
 
 // --- ManyToManyField ---
@@ -752,8 +764,8 @@ func (f *ManyToManyField) ColumnSpec(_ *Registry, _ backend.Backend) (backend.Co
 	return backend.ColumnSpec{}, dberr.NewFieldError("ManyToManyField has no direct column", nil)
 }
 func (f *ManyToManyField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *ManyToManyField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *ManyToManyField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *ManyToManyField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("ManyToManyField", name) }
+func (f *ManyToManyField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("ManyToManyField", name) }
 func (f *ManyToManyField) Clone() Field                                      { cp := *f; return &cp }
 
 func (f *ManyToManyField) ForeignRelatedFields() []Field {

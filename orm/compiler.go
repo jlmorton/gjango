@@ -20,6 +20,7 @@ type SelectItem struct {
 	Params   []any
 	Target   Field
 	ColAlias string
+	Hidden   bool
 }
 
 // OrderByItem represents a compiled ORDER BY term.
@@ -139,6 +140,57 @@ func (c *SQLCompiler) PreSQLSetup(withColAliases bool) ([]SelectItem, []OrderByI
 	}
 	c.OrderBy = orderBy
 
+	// On SELECT DISTINCT (without DISTINCT ON), SQL requires ORDER BY expressions
+	// to be present in the SELECT list (matching Django SQLCompiler.pre_sql_setup).
+	if c.Query.Distinct && len(c.Query.DistinctFields) == 0 && len(orderBy) > 0 && c.Query.Combinator == "" && !c.Query.IsSummaryOnly {
+		probe := NewSQLCompiler(c.Query, c.Backend)
+		seenSel := make(map[string]struct{}, len(sel))
+		for _, item := range sel {
+			if item.Expr != nil {
+				if fp, ok := c.exprFingerprint(item.Expr); ok {
+					seenSel[fp] = struct{}{}
+				} else if s, p, cerr := probe.Compile(item.Expr); cerr == nil {
+					seenSel[s+"|"+fmt.Sprintf("%#v", p)] = struct{}{}
+				}
+			}
+		}
+		for _, ob := range orderBy {
+			if ob.Expr == nil {
+				continue
+			}
+			inner := ob.Expr
+			if obNode, isOB := inner.(*OrderBy); isOB {
+				inner = obNode.Expr
+			}
+			if inner == nil {
+				continue
+			}
+			if _, isRef := inner.(*Ref); isRef {
+				continue
+			}
+			if _, isVal := inner.(*Value); isVal {
+				continue
+			}
+			var key string
+			if fp, ok := c.exprFingerprint(inner); ok {
+				key = fp
+			} else if s, p, cerr := probe.Compile(inner); cerr == nil {
+				key = s + "|" + fmt.Sprintf("%#v", p)
+			}
+			if key != "" {
+				if _, exists := seenSel[key]; exists {
+					continue
+				}
+				seenSel[key] = struct{}{}
+			}
+			sel = append(sel, SelectItem{
+				Expr:   inner,
+				Hidden: true,
+			})
+		}
+		c.Select = sel
+	}
+
 	groupBy, err := c.GetGroupBy(sel, orderBy)
 	if err != nil {
 		return nil, nil, nil, err
@@ -224,6 +276,9 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 			continue
 		}
 		annExpr := q.Annotations[k]
+		if v, ok := annExpr.(*Value); ok && v != nil && v.Val == nil && v.OutputField == nil {
+			return nil, nil, nil, dberr.NewFieldError("Cannot resolve expression type, output_field is None", nil)
+		}
 		annIdx[k] = len(items)
 		items = append(items, SelectItem{
 			Expr:     annExpr,
@@ -555,22 +610,15 @@ func (c *SQLCompiler) appendSelectRelated(
 				if err != nil || len(joinInfo.Joins) == 0 || joinInfo.Opts == nil {
 					continue
 				}
-				isMulti := false
-				for _, step := range joinInfo.Path {
-					if step.M2M {
-						isMulti = true
-						break
-					}
-				}
-				if isMulti {
-					continue
-				}
 				targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
 				nextPrefix := prefix + name + LookupSep
 				_, childKI := appendCols(joinInfo.Opts, targetAlias, nextPrefix)
 				childKI.Field = joinInfo.FinalField
 				childKI.RemoteName = name
 				childKI.JoinLen = len(joinInfo.Joins)
+				if len(joinInfo.Path) == 1 && !joinInfo.Path[0].Direct {
+					childKI.Reverse = true
+				}
 				parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
 				subMap, _ := rawSub.(map[string]any)
 				if len(subMap) > 0 {
@@ -981,7 +1029,7 @@ func isAliasMultivalued(alias string, outer *Query) bool {
 		if !isJoin {
 			return false
 		}
-		if j.JoinField != nil && (!j.Direct || j.JoinField.InternalType() == "ManyToManyField") {
+		if j.GenericRel != nil || (j.JoinField != nil && (!j.Direct || j.JoinField.InternalType() == "ManyToManyField")) {
 			return true
 		}
 		cur = j.ParentAlias
@@ -1243,14 +1291,22 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 		exprs = append(exprs, collectGroupByExprs(ob.Expr, q, false)...)
 	}
 
+	_, havingNode, _, _ := q.Where.SplitHavingQualify(false, true)
+	if havingNode != nil {
+		for _, hc := range havingNode.GetGroupByCols() {
+			if hc != nil {
+				exprs = append(exprs, hc)
+			}
+		}
+	}
+
 	if len(exprs) == 0 {
 		return nil, nil
 	}
 
 	// Functional dependency reduction on PostgreSQL: when a table's primary key is in GROUP BY,
 	// non-PK columns from that same table alias (outside HAVING) are functionally dependent.
-	if c.Backend != nil && c.Backend.Vendor() == "postgresql" {
-		_, havingNode, _, _ := q.Where.SplitHavingQualify(false, true)
+	if c.Backend != nil && c.Backend.Features().AllowsGroupBySelectedPKs() {
 		havingCols := make(map[string]struct{})
 		if havingNode != nil {
 			for _, hc := range havingNode.GetGroupByCols() {
@@ -1263,7 +1319,7 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 		pkAliases := make(map[string]struct{})
 		for _, expr := range exprs {
 			if col, ok := expr.(*Col); ok && col != nil && col.Target != nil && col.Target.IsPrimaryKey() {
-				if col.Target.ModelMeta() == nil || col.Target.ModelMeta().Managed {
+				if col.Target.ModelMeta() == nil || col.Target.ModelMeta().Managed || q.AllowsGroupBySelectedPKsUnmanaged {
 					pkSet[col] = struct{}{}
 					pkAliases[col.Alias] = struct{}{}
 				}
@@ -2827,7 +2883,11 @@ func (c *SQLAggregateCompiler) ExecuteSQL(ctx context.Context, exec backend.Exec
 		if err == dberr.ErrEmptyResultSet {
 			out := make(map[string]any, len(c.AggQuery.AnnotationOrder))
 			for _, k := range c.AggQuery.AnnotationOrder {
-				out[k] = nil
+				if val, ok := aggEmptyResultSetValue(c.AggQuery.Annotations[k]); ok {
+					out[k] = val
+				} else {
+					out[k] = nil
+				}
 			}
 			return out, nil
 		}

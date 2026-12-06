@@ -29,6 +29,11 @@ func WithAggDefault(val any) AggregateOption {
 	}
 }
 
+// WithAggOutputField overrides the OutputField of an Aggregate expression.
+func WithAggOutputField(f Field) AggregateOption {
+	return func(a *Aggregate) { a.OutputField = f }
+}
+
 // WithSample switches StdDev / Variance from population to sample mode (STDDEV_SAMP / VAR_SAMP).
 func WithSample() AggregateOption {
 	return func(a *Aggregate) { a.Sample = true }

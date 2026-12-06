@@ -368,6 +368,47 @@ func NewGenericRelation(name, targetModel string, opts ...GenericRelationOption)
 	return gr
 }
 
+// GetPathInfo returns PathInfo for traversing from sourceMeta to gr.TargetMeta.
+func (gr *GenericRelation) GetPathInfo(sourceMeta *ModelMeta, filteredRelation *FilteredRelation) ([]PathInfo, error) {
+	if gr == nil {
+		return nil, dberr.NewFieldError("nil GenericRelation", nil)
+	}
+	if sourceMeta == nil {
+		return nil, dberr.NewFieldError("nil source ModelMeta for GenericRelation", nil)
+	}
+	targetMeta := gr.TargetMeta
+	if targetMeta == nil && sourceMeta.registry != nil {
+		if resolved, err := sourceMeta.registry.resolveTargetLocked(sourceMeta.AppLabel, sourceMeta, gr.TargetModel); err == nil {
+			targetMeta = resolved
+			gr.TargetMeta = resolved
+		}
+	}
+	if targetMeta == nil {
+		return nil, dberr.NewFieldError(fmt.Sprintf("GenericRelation %q target %q is not resolved", gr.Name, gr.TargetModel), nil)
+	}
+	concreteSrc := sourceMeta.GetConcreteModel()
+	srcPK := concreteSrc.PK
+	objIDName := gr.ObjectIDFieldName
+	if objIDName == "" {
+		objIDName = "object_id"
+	}
+	objIDField, err := targetMeta.GetField(objIDName)
+	if err != nil {
+		return nil, dberr.NewFieldError(fmt.Sprintf("GenericRelation %q missing object_id field %q on %s", gr.Name, objIDName, targetMeta.ObjectName), err)
+	}
+	return []PathInfo{{
+		FromOpts:          sourceMeta,
+		ToOpts:            targetMeta,
+		TargetFields:      []Field{targetMeta.PK},
+		JoinFields:        [][2]Field{{srcPK, objIDField}},
+		M2M:               true,
+		Direct:            false,
+		FilteredRelation:  filteredRelation,
+		GenericRel:        gr,
+		GenericSourceMeta: sourceMeta,
+	}}, nil
+}
+
 // BulkRelatedObjectsQuery returns a Query matching all target instances related to objs
 // via this GenericRelation.
 func (gr *GenericRelation) BulkRelatedObjectsQuery(ctx context.Context, db *conn.DB, sourceMeta *ModelMeta, objs []Model) (*Query, error) {
