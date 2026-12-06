@@ -733,11 +733,7 @@ func instanceFieldExprMap(db *conn.DB, meta *ModelMeta, instance Model) map[stri
 		valExpr := NewValue(prep, f)
 		res[f.Name()] = valExpr
 		res[f.Attname()] = valExpr
-		ph := "?"
-		if b != nil {
-			ph = b.Operations().Placeholder(1)
-		}
-		colSubst[f.Column()] = rawColSubst{sql: ph, hasParam: true, param: prep}
+		colSubst[f.Column()] = rawColSubst{hasParam: true, param: prep, field: f}
 	}
 	// Second pass: generated fields.
 	for _, f := range meta.ConcreteFields {
@@ -759,6 +755,76 @@ type rawColSubst struct {
 	sql      string
 	hasParam bool
 	param    any
+	field    Field
+}
+
+type rawSubstExpr struct {
+	BaseExpression
+	parts      []string
+	slotParams []any
+	slotFields []Field
+	baseParams []any
+}
+
+func (e *rawSubstExpr) AsSQL(c *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if len(e.slotParams) == 0 {
+		sqlStr := ""
+		if len(e.parts) > 0 {
+			sqlStr = e.parts[0]
+		}
+		return fmt.Sprintf("(%s)", sqlStr), append([]any(nil), e.baseParams...), nil
+	}
+	var sb strings.Builder
+	args := make([]any, 0, len(e.baseParams)+len(e.slotParams))
+	args = append(args, e.baseParams...)
+	sb.WriteByte('(')
+	for i, part := range e.parts {
+		sb.WriteString(part)
+		if i < len(e.slotParams) {
+			ph := "?"
+			if c != nil {
+				ph = c.NextPlaceholder()
+			}
+			if b != nil && b.Vendor() == "postgresql" && i < len(e.slotFields) && e.slotFields[i] != nil {
+				if dt := pgCastTypeForField(e.slotFields[i], b); dt != "" {
+					ph = fmt.Sprintf("CAST(%s AS %s)", ph, dt)
+				}
+			}
+			sb.WriteString(ph)
+			args = append(args, e.slotParams[i])
+		}
+	}
+	sb.WriteByte(')')
+	return sb.String(), args, nil
+}
+
+func (e *rawSubstExpr) ResolveExpression(_ *Query, _ bool, _ map[string]struct{}, _ bool, _ bool) (Expression, error) {
+	return e, nil
+}
+
+func (e *rawSubstExpr) RelabeledClone(_ map[string]string) Expression {
+	return e.Clone()
+}
+
+func (e *rawSubstExpr) Clone() Expression {
+	return &rawSubstExpr{
+		BaseExpression: BaseExpression{OutputField: e.OutputField},
+		parts:          append([]string(nil), e.parts...),
+		slotParams:     append([]any(nil), e.slotParams...),
+		slotFields:     append([]Field(nil), e.slotFields...),
+		baseParams:     append([]any(nil), e.baseParams...),
+	}
+}
+
+func pgCastTypeForField(f Field, b backend.Backend) string {
+	if f == nil || b == nil {
+		return ""
+	}
+	dt := f.DBType(b)
+	if strings.HasPrefix(dt, "numeric(0") {
+		return "numeric"
+	}
+	return dt
 }
 
 func replaceRawAndColRefs(expr Expression, exprMap map[string]Expression, colSubst map[string]rawColSubst, b backend.Backend) Expression {
@@ -782,8 +848,7 @@ func replaceRawAndColRefs(expr Expression, exprMap map[string]Expression, colSub
 		}
 		return v.Clone()
 	case *RawSQL:
-		sqlStr, params := substituteRawSQLColumns(v.SQL, v.Params, colSubst, b)
-		return NewRawSQL(sqlStr, params, v.OutputField)
+		return substituteRawSQLColumns(v, colSubst)
 	}
 	cp := expr.Clone()
 	srcs := cp.GetSourceExpressions()
@@ -797,12 +862,15 @@ func replaceRawAndColRefs(expr Expression, exprMap map[string]Expression, colSub
 	return cp
 }
 
-func substituteRawSQLColumns(rawSQL string, baseParams []any, colSubst map[string]rawColSubst, _ backend.Backend) (string, []any) {
+func substituteRawSQLColumns(v *RawSQL, colSubst map[string]rawColSubst) Expression {
+	rawSQL := v.SQL
 	if len(colSubst) == 0 || !strings.Contains(rawSQL, `"`) {
-		return rawSQL, append([]any(nil), baseParams...)
+		return v.Clone()
 	}
+	var parts []string
+	var slotParams []any
+	var slotFields []Field
 	var sb strings.Builder
-	params := append([]any(nil), baseParams...)
 	inSingleQuote := false
 	for i := 0; i < len(rawSQL); i++ {
 		ch := rawSQL[i]
@@ -816,9 +884,13 @@ func substituteRawSQLColumns(rawSQL string, baseParams []any, colSubst map[strin
 			if end >= 0 {
 				ident := rawSQL[i+1 : i+1+end]
 				if sub, ok := colSubst[ident]; ok {
-					sb.WriteString(sub.sql)
 					if sub.hasParam {
-						params = append(params, sub.param)
+						parts = append(parts, sb.String())
+						sb.Reset()
+						slotParams = append(slotParams, sub.param)
+						slotFields = append(slotFields, sub.field)
+					} else {
+						sb.WriteString(sub.sql)
 					}
 					i = i + 1 + end
 					continue
@@ -827,7 +899,14 @@ func substituteRawSQLColumns(rawSQL string, baseParams []any, colSubst map[strin
 		}
 		sb.WriteByte(ch)
 	}
-	return sb.String(), params
+	parts = append(parts, sb.String())
+	return &rawSubstExpr{
+		BaseExpression: BaseExpression{OutputField: v.OutputField},
+		parts:          parts,
+		slotParams:     slotParams,
+		slotFields:     slotFields,
+		baseParams:     append([]any(nil), v.Params...),
+	}
 }
 
 func validateUniqueConstraint(ctx context.Context, db *conn.DB, meta *ModelMeta, instance Model, c ConstraintDef, exclSet map[string]struct{}) error {
@@ -1052,7 +1131,13 @@ func evaluatePredicateOnInstance(
 		if err != nil {
 			continue
 		}
-		cols = append(cols, fmt.Sprintf("%s AS %s", db.Backend().Operations().Placeholder(len(vals)+1), qn(f.Column())))
+		ph := db.Backend().Operations().Placeholder(len(vals) + 1)
+		if db.Backend() != nil && db.Backend().Vendor() == "postgresql" {
+			if dt := pgCastTypeForField(f, db.Backend()); dt != "" {
+				ph = fmt.Sprintf("CAST(%s AS %s)", ph, dt)
+			}
+		}
+		cols = append(cols, fmt.Sprintf("%s AS %s", ph, qn(f.Column())))
 		vals = append(vals, prep)
 	}
 	if len(cols) == 0 {
@@ -1075,11 +1160,15 @@ func evaluatePredicateOnInstance(
 
 	fromExpr := fmt.Sprintf("(SELECT %s)", strings.Join(cols, ", "))
 	if len(genCols) > 0 {
-		fromExpr = fmt.Sprintf("(SELECT *, %s FROM %s)", strings.Join(genCols, ", "), fromExpr)
+		fromExpr = fmt.Sprintf("(SELECT *, %s FROM %s _dgo_vals)", strings.Join(genCols, ", "), fromExpr)
 	}
 	whereClause := finalWhere
 	if coalesceNull {
-		whereClause = fmt.Sprintf("COALESCE((%s), 1)", finalWhere)
+		trueLit := "1"
+		if db.Backend() != nil && db.Backend().Vendor() == "postgresql" {
+			trueLit = "TRUE"
+		}
+		whereClause = fmt.Sprintf("COALESCE((%s), %s)", finalWhere, trueLit)
 	}
 	sqlStr := fmt.Sprintf("SELECT 1 FROM %s %s WHERE %s", fromExpr, qn(meta.DBTable), whereClause)
 	var one int
