@@ -115,10 +115,11 @@ type ModelMeta struct {
 	DBTableComment     string
 	DBTablespace       string
 
-	New        func() Model
-	BeforeSave func(ctx context.Context, model Model, adding bool) error
-	AfterSave  func(ctx context.Context, model Model, created bool) error
-	CustomSave func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
+	New             func() Model
+	BeforeSave      func(ctx context.Context, model Model, adding bool) error
+	AfterSave       func(ctx context.Context, model Model, created bool) error
+	CustomSave      func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
+	PropertySetters map[string]func(model Model, val any) error
 
 	ConcreteModel *ModelMeta
 	ProxyForModel *ModelMeta
@@ -200,6 +201,27 @@ func (m *ModelMeta) GetAnyField(name string) (any, error) {
 		}
 	}
 	return nil, dberr.NewFieldDoesNotExistError(m.ObjectName, name, "", nil)
+}
+
+// HasPropertySetter reports whether name is registered as a writable model property setter.
+func (m *ModelMeta) HasPropertySetter(name string) bool {
+	if m == nil || m.PropertySetters == nil {
+		return false
+	}
+	fn, ok := m.PropertySetters[name]
+	return ok && fn != nil
+}
+
+// SetProperty invokes a registered property setter for name on model.
+func (m *ModelMeta) SetProperty(model Model, name string, val any) (bool, error) {
+	if m == nil || m.PropertySetters == nil {
+		return false, nil
+	}
+	fn, ok := m.PropertySetters[name]
+	if !ok || fn == nil {
+		return false, nil
+	}
+	return true, fn(model, val)
 }
 
 // DBReturningFields returns fields whose values should be returned on INSERT.

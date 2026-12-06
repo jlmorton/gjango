@@ -49,7 +49,7 @@ func Atomic(ctx context.Context, db *DB, opts AtomicOptions, fn func(txCtx conte
 	return runOutermostAtomic(ctx, db, opts, fn)
 }
 
-func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func(txCtx context.Context) error) error {
+func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func(txCtx context.Context) error) (retErr error) {
 	var sqlConn *sql.Conn
 	var ownsConn bool
 	var err error
@@ -97,7 +97,6 @@ func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func
 
 	panicked := true
 	var fnErr error
-	var exitErr error
 
 	defer func() {
 		if panicked {
@@ -139,7 +138,7 @@ func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func
 					if ownsConn {
 						_ = c.Close()
 					}
-					exitErr = commitErr
+					retErr = commitErr
 					return
 				}
 			}
@@ -154,7 +153,7 @@ func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func
 
 		if db.supportsTransactions() && c != nil {
 			if _, rbErr := db.execInternal(context.WithoutCancel(ctx), c, "ROLLBACK"); rbErr != nil && fnErr == nil {
-				exitErr = rbErr
+				retErr = rbErr
 			}
 		}
 		if ownsConn && c != nil {
@@ -164,14 +163,10 @@ func runOutermostAtomic(ctx context.Context, db *DB, opts AtomicOptions, fn func
 
 	fnErr = fn(txCtx)
 	panicked = false
-
-	if exitErr != nil {
-		return exitErr
-	}
 	return fnErr
 }
 
-func runNestedAtomic(ctx context.Context, db *DB, state *txState, opts AtomicOptions, fn func(txCtx context.Context) error) error {
+func runNestedAtomic(ctx context.Context, db *DB, state *txState, opts AtomicOptions, fn func(txCtx context.Context) error) (retErr error) {
 	state.mu.Lock()
 	if opts.Durable && len(state.blocks) > 0 && !state.blocks[len(state.blocks)-1].fromTestCase {
 		state.mu.Unlock()
@@ -199,7 +194,6 @@ func runNestedAtomic(ctx context.Context, db *DB, state *txState, opts AtomicOpt
 
 	panicked := true
 	var fnErr error
-	var exitErr error
 
 	defer func() {
 		state.mu.Lock()
@@ -225,7 +219,7 @@ func runNestedAtomic(ctx context.Context, db *DB, state *txState, opts AtomicOpt
 					} else {
 						_, _ = db.execInternal(context.WithoutCancel(ctx), conn, db.savepointReleaseSQL(block.savepointID))
 					}
-					exitErr = relErr
+					retErr = relErr
 				}
 			}
 			return
@@ -273,10 +267,6 @@ func runNestedAtomic(ctx context.Context, db *DB, state *txState, opts AtomicOpt
 
 	fnErr = fn(txCtx)
 	panicked = false
-
-	if exitErr != nil {
-		return exitErr
-	}
 	return fnErr
 }
 

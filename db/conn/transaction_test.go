@@ -161,6 +161,9 @@ func (c *fakeConn) ExecContext(_ context.Context, query string, args []driver.Na
 		return driver.RowsAffected(0), nil
 	case upper == "COMMIT":
 		if c.inTx {
+			if c.txData["__fail_commit__"] != "" {
+				return nil, errDriverIntegrity
+			}
 			c.store.mu.Lock()
 			c.store.data = maps.Clone(c.txData)
 			c.store.mu.Unlock()
@@ -1088,5 +1091,21 @@ func TestMultiDBIsolationInContext(t *testing.T) {
 	}
 	if len(store2.snapshot()) != 0 {
 		t.Fatalf("db2 should have rolled back k2, got %v", store2.snapshot())
+	}
+}
+
+func TestAtomicCommitErrorPropagates(t *testing.T) {
+	ctx := context.Background()
+	db, store := newTestDB(t, "default", true)
+
+	err := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+		_, e := db.ExecContext(txCtx, "PUT ?", "__fail_commit__", "1")
+		return e
+	})
+	if !errors.Is(err, dberr.ErrIntegrity) {
+		t.Fatalf("expected IntegrityError from COMMIT failure, got %v", err)
+	}
+	if len(store.snapshot()) != 0 {
+		t.Fatalf("expected rollback after COMMIT failure, got %v", store.snapshot())
 	}
 }
