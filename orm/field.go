@@ -343,6 +343,28 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 	return spec
 }
 
+// DBParameters returns Django-style database column parameters ("type", "check") for f on backend b.
+func DBParameters(f Field, b backend.Backend) map[string]string {
+	if f == nil {
+		return map[string]string{"type": "", "check": ""}
+	}
+	dbType := f.DBType(b)
+	var check string
+	if col := f.Column(); col != "" && b != nil {
+		qCol := b.Operations().QuoteName(col)
+		switch f.InternalType() {
+		case "PositiveIntegerField", "PositiveBigIntegerField", "PositiveSmallIntegerField":
+			if b.Vendor() == "postgresql" || b.Vendor() == "sqlite" {
+				check = qCol + " >= 0"
+			}
+		}
+	}
+	return map[string]string{
+		"type":  dbType,
+		"check": check,
+	}
+}
+
 // RegisterLookup registers a per-field custom lookup constructor.
 func (f *BaseField) RegisterLookup(name string, ctor LookupConstructor) {
 	if f.CustomLookups == nil {
