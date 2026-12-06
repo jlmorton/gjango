@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/db/types"
 )
 
 // Deferrable specifies constraint deferrability (matching Django 5.2's models.Deferrable).
@@ -637,16 +640,41 @@ func UniqueErrorMessage(meta *ModelMeta, fieldNames []string) string {
 	return fmt.Sprintf("%s with this %s already exists.", modelName, joined)
 }
 
-// ValidateConstraints validates all Constraints defined on instance's ModelMeta.
+// ValidateConstraints validates all Constraints defined on instance's ModelMeta
+// and its concrete ancestors, returning a field-keyed ValidationError on failure.
 func ValidateConstraints(ctx context.Context, db *conn.DB, instance Model, exclude ...string) error {
 	if instance == nil || instance.ModelMeta() == nil {
 		return nil
 	}
 	meta := instance.ModelMeta()
-	for _, c := range meta.Constraints {
-		if err := ValidateConstraint(ctx, db, meta, instance, c, exclude...); err != nil {
-			return err
+	modelsToCheck := append([]*ModelMeta{meta}, meta.GetParentList()...)
+	seen := make(map[*ModelMeta]struct{}, len(modelsToCheck))
+	errDict := make(map[string][]*dberr.ValidationError)
+
+	for _, m := range modelsToCheck {
+		if m == nil || m.Abstract {
+			continue
 		}
+		if _, ok := seen[m]; ok {
+			continue
+		}
+		seen[m] = struct{}{}
+		for _, c := range m.Constraints {
+			if err := ValidateConstraint(ctx, db, m, instance, c, exclude...); err != nil {
+				ve, ok := err.(*dberr.ValidationError)
+				if !ok {
+					return err
+				}
+				key := dberr.NonFieldErrors
+				if c.Kind == backend.ConstraintUnique && len(c.Fields) == 1 && c.Condition == nil && len(c.Expressions) == 0 {
+					key = c.Fields[0]
+				}
+				errDict[key] = append(errDict[key], ve)
+			}
+		}
+	}
+	if len(errDict) > 0 {
+		return dberr.NewFieldValidationError(errDict)
 	}
 	return nil
 }
@@ -1228,8 +1256,8 @@ func evaluatePredicateOnInstance(
 	return one == 1, nil
 }
 
-// ValidateUnique validates unique fields and UniqueTogether tuples on instance's ModelMeta
-// and all of its concrete ancestors, matching Django's Model.validate_unique().
+// ValidateUnique validates unique fields, UniqueTogether tuples, and unique_for_date/month/year
+// on instance's ModelMeta and all of its concrete ancestors, matching Django's Model.validate_unique().
 func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ...string) error {
 	if instance == nil || instance.ModelMeta() == nil {
 		return nil
@@ -1244,6 +1272,7 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 	meta := instance.ModelMeta()
 	modelsToCheck := append([]*ModelMeta{meta}, meta.GetParentList()...)
 	seenModels := make(map[*ModelMeta]struct{}, len(modelsToCheck))
+	errDict := make(map[string][]*dberr.ValidationError)
 
 	for _, m := range modelsToCheck {
 		if m == nil || m.Abstract {
@@ -1259,15 +1288,30 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 			if !f.IsUnique() {
 				continue
 			}
-			if f.IsPrimaryKey() && f.IsAutoField() && instance.State().Adding {
-				continue
-			}
 			if _, excluded := exclSet[f.Name()]; excluded {
 				continue
 			}
 			val, err := instance.GetFieldValue(f.Attname())
 			if err != nil {
 				continue
+			}
+			if f.IsPrimaryKey() {
+				if !instance.State().Adding {
+					continue
+				}
+				if isAutoFieldOrParentLink(f) && isGoZeroValue(val) {
+					continue
+				}
+			}
+			if f.HasDBDefault() && instance.State().Adding && instance.State().IsFieldUnset(f.Attname()) && isGoZeroValue(val) {
+				if defVal, ok := evalDBDefaultForValidation(f); ok {
+					val = defVal
+				}
+			}
+			if _, isIP := f.(*GenericIPAddressField); isIP {
+				if prep, pErr := f.GetPrepValue(val); pErr == nil {
+					val = prep
+				}
 			}
 			if isEmptyValueForUnique(val, db) {
 				continue
@@ -1283,11 +1327,15 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 				return err
 			}
 			if exists {
-				return dberr.NewValidationError(
+				ve := dberr.NewValidationError(
 					fmt.Sprintf("%s with this %s already exists.", humanizeModelName(m), humanizeFieldName(f.Name())),
 					"unique",
 					nil,
 				)
+				if customErr, ok := applyFieldErrorMessage(f, ve).(*dberr.ValidationError); ok {
+					ve = customErr
+				}
+				errDict[f.Name()] = append(errDict[f.Name()], ve)
 			}
 		}
 
@@ -1331,24 +1379,229 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 				return err
 			}
 			if exists {
-				return dberr.NewValidationError(
+				key := dberr.NonFieldErrors
+				if len(ut) == 1 {
+					key = ut[0]
+				}
+				errDict[key] = append(errDict[key], dberr.NewValidationError(
 					fmt.Sprintf("%s with this %s already exists.", humanizeModelName(m), strings.Join(fieldLabels, " and ")),
 					"unique_together",
 					nil,
-				)
+				))
 			}
 		}
+
+		// 3. unique_for_date / unique_for_year / unique_for_month checks.
+		for _, f := range m.LocalConcreteFields {
+			if _, excluded := exclSet[f.Name()]; excluded {
+				continue
+			}
+			bf := fieldBase(f)
+			if bf == nil {
+				continue
+			}
+			for _, dc := range []struct {
+				lookup    string
+				dateField string
+			}{
+				{"date", bf.UniqueForDate},
+				{"year", bf.UniqueForYear},
+				{"month", bf.UniqueForMonth},
+			} {
+				if dc.dateField == "" {
+					continue
+				}
+				if _, excluded := exclSet[dc.dateField]; excluded {
+					continue
+				}
+				val, err := instance.GetFieldValue(f.Attname())
+				if err != nil || isEmptyValueForUnique(val, db) {
+					continue
+				}
+				df, dfErr := m.GetField(dc.dateField)
+				if dfErr != nil {
+					continue
+				}
+				dVal, dErr := instance.GetFieldValue(df.Attname())
+				if dErr != nil || isEmptyFieldVal(dVal) {
+					continue
+				}
+				yr, mo, dy, ok := extractYMDForValidation(dVal)
+				if !ok {
+					continue
+				}
+				filters := KV{f.Name(): val}
+				switch dc.lookup {
+				case "date":
+					filters[dc.dateField+"__year"] = yr
+					filters[dc.dateField+"__month"] = mo
+					filters[dc.dateField+"__day"] = dy
+				case "year":
+					filters[dc.dateField+"__year"] = yr
+				case "month":
+					filters[dc.dateField+"__year"] = yr
+					filters[dc.dateField+"__month"] = mo
+				}
+				qs := NewQuerySet[Model](db, m).Filter(filters)
+				if !instance.State().Adding && isModelPKSet(instance, m) {
+					if pkVal, pkErr := instance.GetFieldValue(m.PK.Attname()); pkErr == nil {
+						qs = qs.Exclude(KV{"pk": pkVal})
+					}
+				}
+				exists, err := qs.Exists(ctx)
+				if err != nil {
+					return err
+				}
+				if exists {
+					ve := dberr.NewValidationError(
+						fmt.Sprintf("%s must be unique for %s %s.", humanizeFieldName(f.Name()), humanizeFieldName(dc.dateField), dc.lookup),
+						"unique_for_date",
+						nil,
+					)
+					if customErr, ok := applyFieldErrorMessage(f, ve).(*dberr.ValidationError); ok {
+						ve = customErr
+					}
+					errDict[f.Name()] = append(errDict[f.Name()], ve)
+				}
+			}
+		}
+	}
+	if len(errDict) > 0 {
+		return dberr.NewFieldValidationError(errDict)
 	}
 	return nil
 }
 
-// FullClean performs blank/null field validation followed by ValidateUnique and ValidateConstraints.
+func evalDBDefaultForValidation(f Field) (any, bool) {
+	if f == nil || !f.HasDBDefault() {
+		return nil, false
+	}
+	sqlStr := strings.TrimSpace(f.DBDefaultSQL())
+	if sqlStr == "" {
+		return nil, false
+	}
+	switch f.(type) {
+	case *IntegerField, *BigIntegerField, *SmallIntegerField,
+		*PositiveIntegerField, *PositiveBigIntegerField, *PositiveSmallIntegerField:
+		if v, err := strconv.ParseInt(sqlStr, 10, 64); err == nil {
+			return v, true
+		}
+	}
+	if len(sqlStr) >= 2 && sqlStr[0] == '\'' && sqlStr[len(sqlStr)-1] == '\'' {
+		return sqlStr[1 : len(sqlStr)-1], true
+	}
+	return sqlStr, true
+}
+
+func extractYMDForValidation(val any) (int, int, int, bool) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return 0, 0, 0, false
+	}
+	switch v := u.(type) {
+	case types.Date:
+		if v.IsZero() {
+			return 0, 0, 0, false
+		}
+		return v.Year, int(v.Month), v.Day, true
+	case time.Time:
+		if v.IsZero() {
+			return 0, 0, 0, false
+		}
+		return v.Year(), int(v.Month()), v.Day(), true
+	default:
+		return 0, 0, 0, false
+	}
+}
+
+type fullCleanConfig struct {
+	exclude             []string
+	validateUnique      bool
+	validateConstraints bool
+}
+
+// FullCleanOption configures FullCleanWithOptions.
+type FullCleanOption func(*fullCleanConfig)
+
+// WithCleanExclude excludes field names from validation without mutating the caller's slice.
+func WithCleanExclude(fields ...string) FullCleanOption {
+	return func(c *fullCleanConfig) {
+		c.exclude = append(c.exclude, fields...)
+	}
+}
+
+// WithValidateUnique enables or disables ValidateUnique during FullCleanWithOptions (default true).
+func WithValidateUnique(enabled bool) FullCleanOption {
+	return func(c *fullCleanConfig) {
+		c.validateUnique = enabled
+	}
+}
+
+// WithValidateConstraints enables or disables ValidateConstraints during FullCleanWithOptions (default true).
+func WithValidateConstraints(enabled bool) FullCleanOption {
+	return func(c *fullCleanConfig) {
+		c.validateConstraints = enabled
+	}
+}
+
+// FullClean performs CleanFields, Clean, ValidateUnique, and ValidateConstraints.
 func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...string) error {
+	return FullCleanWithOptions(ctx, db, instance, WithCleanExclude(exclude...))
+}
+
+func mergeValidationErrors(dst map[string][]*dberr.ValidationError, err error) bool {
+	if err == nil {
+		return false
+	}
+	ve, ok := err.(*dberr.ValidationError)
+	if !ok {
+		dst[dberr.NonFieldErrors] = append(dst[dberr.NonFieldErrors], dberr.NewValidationError(err.Error(), "invalid", nil))
+		return true
+	}
+	if len(ve.ErrorDict) > 0 {
+		for k, list := range ve.ErrorDict {
+			dst[k] = append(dst[k], list...)
+		}
+		return true
+	}
+	if len(ve.ErrorList) > 0 {
+		dst[dberr.NonFieldErrors] = append(dst[dberr.NonFieldErrors], ve.ErrorList...)
+		return true
+	}
+	dst[dberr.NonFieldErrors] = append(dst[dberr.NonFieldErrors], ve)
+	return true
+}
+
+func formatPythonRepr(val any) string {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return "None"
+	}
+	switch v := u.(type) {
+	case string:
+		return fmt.Sprintf("'%s'", v)
+	default:
+		return fmt.Sprintf("%v", v)
+	}
+}
+
+// FullCleanWithOptions runs Django's Model.full_clean(exclude=..., validate_unique=..., validate_constraints=...).
+func FullCleanWithOptions(ctx context.Context, db *conn.DB, instance Model, opts ...FullCleanOption) error {
 	if instance == nil || instance.ModelMeta() == nil {
 		return nil
 	}
-	exclSet := make(map[string]struct{}, len(exclude))
-	for _, e := range exclude {
+	cfg := fullCleanConfig{
+		validateUnique:      true,
+		validateConstraints: true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	exclSet := make(map[string]struct{}, len(cfg.exclude))
+	for _, e := range cfg.exclude {
 		exclSet[e] = struct{}{}
 	}
 	meta := instance.ModelMeta()
@@ -1356,6 +1609,10 @@ func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...stri
 	if db != nil {
 		activeBackend = db.Backend()
 	}
+
+	errDict := make(map[string][]*dberr.ValidationError)
+
+	// 1. clean_fields
 	for _, f := range meta.ConcreteFields {
 		if _, excluded := exclSet[f.Name()]; excluded {
 			continue
@@ -1373,24 +1630,111 @@ func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...stri
 		if f.HasDBDefault() && instance.State().Adding && instance.State().IsFieldUnset(f.Attname()) && isGoZeroValue(val) {
 			continue
 		}
+		if instance.State().IsFieldUnset(f.Attname()) && !f.HasDefault() && !f.HasDBDefault() && isGoZeroValue(val) {
+			val = nil
+		}
 		if f.IsBlank() && isEmptyFieldVal(val) {
 			continue
 		}
 		if f.IsNull() && isEmptyFieldVal(val) && f.IsBlank() {
 			continue
 		}
-		if err := ValidateField(f, val, instance); err != nil {
-			return err
+
+		// Check FK / OneToOneField existence & limit_choices_to via base manager.
+		if fk, isFK := asFK(f); isFK {
+			if err := ValidateField(f, val, instance); err != nil {
+				if ve, ok := applyFieldErrorMessage(f, err).(*dberr.ValidationError); ok {
+					errDict[f.Name()] = append(errDict[f.Name()], ve)
+				}
+				continue
+			}
+			if !fk.ParentLink && db != nil && fk.TargetMeta != nil && !isEmptyFieldVal(val) {
+				tf := fk.resolveTargetField()
+				targetFieldName := "pk"
+				if tf != nil {
+					targetFieldName = tf.Name()
+				}
+				qs := NewBaseManager[Model](db, fk.TargetMeta).Filter(KV{targetFieldName: val})
+				if fk.LimitChoicesTo != nil {
+					qs = qs.Filter(fk.LimitChoicesTo)
+				}
+				exists, qErr := qs.Exists(ctx)
+				if qErr != nil {
+					return qErr
+				}
+				if !exists {
+					msg := fmt.Sprintf(
+						"%s instance with %s %s is not a valid choice.",
+						strings.ToLower(humanizeModelName(fk.TargetMeta)),
+						targetFieldName,
+						formatPythonRepr(val),
+					)
+					ve := dberr.NewValidationError(msg, "invalid_choice", nil)
+					if custom, ok := applyFieldErrorMessage(f, ve).(*dberr.ValidationError); ok {
+						ve = custom
+					}
+					errDict[f.Name()] = append(errDict[f.Name()], ve)
+					continue
+				}
+			}
+			if err := RunFieldValidators(f, val, activeBackend); err != nil {
+				if ve, ok := applyFieldErrorMessage(f, err).(*dberr.ValidationError); ok {
+					errDict[f.Name()] = append(errDict[f.Name()], ve)
+				}
+			}
+			continue
 		}
-		if err := RunFieldValidators(f, val, activeBackend); err != nil {
-			return err
+
+		// Support RawValues / invalid raw input stored in Extra if set via UnvalidatedInputs.
+		cleaned, cleanErr := CleanField(f, val, instance, activeBackend)
+		if cleanErr != nil {
+			if ve, ok := cleanErr.(*dberr.ValidationError); ok {
+				errDict[f.Name()] = append(errDict[f.Name()], ve)
+			} else {
+				errDict[f.Name()] = append(errDict[f.Name()], dberr.NewValidationError(cleanErr.Error(), "invalid", nil))
+			}
+			continue
+		}
+		if cleaned != nil {
+			_ = instance.SetFieldValue(f.Attname(), cleaned)
 		}
 	}
-	if db != nil {
-		if err := ValidateUnique(ctx, db, instance, exclude...); err != nil {
-			return err
+
+	// 2. clean()
+	if meta.CleanFunc != nil {
+		if err := meta.CleanFunc(instance); err != nil {
+			mergeValidationErrors(errDict, err)
 		}
-		return ValidateConstraints(ctx, db, instance, exclude...)
+	}
+
+	// 3. validate_unique() (skipping any fields that failed clean_fields/clean)
+	if cfg.validateUnique && db != nil {
+		uniqueExcl := append([]string(nil), cfg.exclude...)
+		for k := range errDict {
+			if k != dberr.NonFieldErrors {
+				uniqueExcl = append(uniqueExcl, k)
+			}
+		}
+		if err := ValidateUnique(ctx, db, instance, uniqueExcl...); err != nil {
+			if _, ok := err.(*dberr.ValidationError); !ok {
+				return err
+			}
+			mergeValidationErrors(errDict, err)
+		}
+	}
+
+	// 4. validate_constraints()
+	if cfg.validateConstraints && db != nil {
+		if err := ValidateConstraints(ctx, db, instance, cfg.exclude...); err != nil {
+			if _, ok := err.(*dberr.ValidationError); !ok {
+				return err
+			}
+			mergeValidationErrors(errDict, err)
+		}
+	}
+
+	if len(errDict) > 0 {
+		return dberr.NewFieldValidationError(errDict)
 	}
 	return nil
 }

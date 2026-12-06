@@ -128,6 +128,7 @@ type ModelMeta struct {
 	Swapped            string
 
 	New                    func() Model
+	CleanFunc              func(model Model) error
 	AbsoluteURLFunc        func(model Model) string
 	BeforeSave             func(ctx context.Context, model Model, adding bool) error
 	AfterSave              func(ctx context.Context, model Model, created bool) error
@@ -417,6 +418,23 @@ func (m *ModelMeta) GetParentList() []*ModelMeta {
 // AllParents returns all ancestor models in C3 MRO order, matching Django's Options.all_parents.
 func (m *ModelMeta) AllParents() []*ModelMeta {
 	return m.GetParentList()
+}
+
+func (m *ModelMeta) getDepthFirstParents() []*ModelMeta {
+	var out []*ModelMeta
+	seen := make(map[*ModelMeta]struct{})
+	var walk func(cur *ModelMeta)
+	walk = func(cur *ModelMeta) {
+		for _, p := range cur.orderedParents() {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+				walk(p)
+			}
+		}
+	}
+	walk(m)
+	return out
 }
 
 func c3MRO(m *ModelMeta) []*ModelMeta {
@@ -987,7 +1005,7 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		}
 	}
 
-	parentList := m.GetParentList()
+	parentList := m.getDepthFirstParents()
 	// 1. Concrete ancestors first (furthest-to-closest order so ancestor fields precede child fields).
 	for i := len(parentList) - 1; i >= 0; i-- {
 		p := parentList[i]

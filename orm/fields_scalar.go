@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net"
+	"net/netip"
 	"reflect"
 	"strconv"
 	"strings"
@@ -1699,6 +1699,16 @@ func (f *JSONField) GetTransform(name string) (TransformConstructor, bool) {
 }
 func (f *JSONField) Clone() Field { cp := *f; return &cp }
 
+// WithUnpackIPv4 configures whether IPv4-mapped IPv6 addresses are unpacked by GenericIPAddressField.
+func WithUnpackIPv4(enabled bool) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["unpack_ipv4"] = enabled
+	}
+}
+
 // GenericIPAddressField represents Django's GenericIPAddressField.
 type GenericIPAddressField struct {
 	BaseField
@@ -1712,38 +1722,66 @@ func NewGenericIPAddressField(name string, opts ...FieldOption) *GenericIPAddres
 	if v, ok := bf.Extra["protocol"].(string); ok && v != "" {
 		proto = v
 	}
+	unpack := false
+	if v, ok := bf.Extra["unpack_ipv4"].(bool); ok {
+		unpack = v
+	}
 	return &GenericIPAddressField{
-		BaseField: bf,
-		Protocol:  proto,
+		BaseField:  bf,
+		Protocol:   proto,
+		UnpackIPv4: unpack,
 	}
 }
 func (f *GenericIPAddressField) InternalType() string { return "GenericIPAddressField" }
+func (f *GenericIPAddressField) ipErrorMessage() string {
+	switch strings.ToLower(f.Protocol) {
+	case "ipv4":
+		return "Enter a valid IPv4 address."
+	case "ipv6":
+		return "Enter a valid IPv6 address."
+	default:
+		return "Enter a valid IPv4 or IPv6 address."
+	}
+}
 func (f *GenericIPAddressField) GetPrepValue(val any) (any, error) {
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
 		return nil, err
 	}
-	s := strings.TrimSpace(fmt.Sprint(u))
+	var raw string
+	switch v := u.(type) {
+	case string:
+		raw = v
+	case []byte:
+		raw = string(v)
+	default:
+		return nil, dberr.NewValidationError(f.ipErrorMessage(), "invalid", nil)
+	}
+	s := strings.TrimSpace(raw)
 	if s == "" {
 		if f.Null {
 			return nil, nil
 		}
 		return "", nil
 	}
-	ip := net.ParseIP(s)
-	if ip == nil {
-		return nil, dberr.NewValidationError(fmt.Sprintf("invalid IP address %q", s), "invalid", nil)
+	addr, parseErr := netip.ParseAddr(s)
+	if parseErr != nil {
+		return nil, dberr.NewValidationError(f.ipErrorMessage(), "invalid", nil)
 	}
-	if f.Protocol == "IPv4" && ip.To4() == nil {
-		return nil, dberr.NewValidationError(fmt.Sprintf("expected IPv4 address, got %q", s), "invalid", nil)
+	switch strings.ToLower(f.Protocol) {
+	case "ipv4":
+		if !addr.Is4() {
+			return nil, dberr.NewValidationError(f.ipErrorMessage(), "invalid", nil)
+		}
+	case "ipv6":
+		if !addr.Is6() {
+			return nil, dberr.NewValidationError(f.ipErrorMessage(), "invalid", nil)
+		}
 	}
-	if f.Protocol == "IPv6" && ip.To4() != nil {
-		return nil, dberr.NewValidationError(fmt.Sprintf("expected IPv6 address, got %q", s), "invalid", nil)
+	if f.UnpackIPv4 && addr.Is4In6() {
+		return addr.Unmap().String(), nil
 	}
-	if f.UnpackIPv4 && ip.To4() != nil {
-		return ip.To4().String(), nil
-	}
-	return ip.String(), nil
+	return addr.String(), nil
 }
 func (f *GenericIPAddressField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
 	if prepared {

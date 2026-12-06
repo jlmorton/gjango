@@ -89,9 +89,13 @@ type BaseField struct {
 	Choices       []Choice
 	ChoicesFunc   func() []Choice
 	HasChoices    bool
-	VerboseName   string
-	Validators    []Validator
-	CreationCounter int64
+	VerboseName      string
+	Validators       []Validator
+	ErrorMessages    map[string]string
+	UniqueForDate    string
+	UniqueForMonth   string
+	UniqueForYear    string
+	CreationCounter  int64
 	MaxLength     int
 	MaxDigits     int
 	DecimalPlaces int
@@ -277,6 +281,32 @@ func WithVerboseName(name string) FieldOption {
 
 func WithValidators(validators ...Validator) FieldOption {
 	return func(f *BaseField) { f.Validators = append(f.Validators, validators...) }
+}
+
+func WithErrorMessages(msgs map[string]string) FieldOption {
+	return func(f *BaseField) {
+		if len(msgs) == 0 {
+			return
+		}
+		if f.ErrorMessages == nil {
+			f.ErrorMessages = make(map[string]string, len(msgs))
+		}
+		for k, v := range msgs {
+			f.ErrorMessages[k] = v
+		}
+	}
+}
+
+func WithUniqueForDate(field string) FieldOption {
+	return func(f *BaseField) { f.UniqueForDate = field }
+}
+
+func WithUniqueForMonth(field string) FieldOption {
+	return func(f *BaseField) { f.UniqueForMonth = field }
+}
+
+func WithUniqueForYear(field string) FieldOption {
+	return func(f *BaseField) { f.UniqueForYear = field }
 }
 
 // SetAttributesFromName assigns FieldName, FieldAttname, and DBColumn from name.
