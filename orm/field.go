@@ -69,6 +69,7 @@ type BaseField struct {
 	Blank         bool
 	Unique        bool
 	DBIndex       bool
+	DBIndexSet    bool
 	Editable      bool
 	EditableSet   bool
 	HasDefaultVal bool
@@ -79,7 +80,9 @@ type BaseField struct {
 	DBDefaultExpr Expression
 	DBCollation   string
 	DBComment     string
+	DBTablespace  string
 	Choices       []Choice
+	ChoicesFunc   func() []Choice
 	MaxLength     int
 	MaxDigits     int
 	DecimalPlaces int
@@ -89,6 +92,7 @@ type BaseField struct {
 	Meta             *ModelMeta
 	CustomLookups    map[string]LookupConstructor
 	CustomTransforms map[string]TransformConstructor
+	Extra            map[string]any
 }
 
 func newBaseField(name string, opts ...FieldOption) BaseField {
@@ -141,7 +145,25 @@ func WithUnique() FieldOption {
 }
 
 func WithDBIndex() FieldOption {
-	return func(f *BaseField) { f.DBIndex = true }
+	return func(f *BaseField) {
+		f.DBIndex = true
+		f.DBIndexSet = true
+	}
+}
+
+func WithDBIndexBool(enabled bool) FieldOption {
+	return func(f *BaseField) {
+		f.DBIndex = enabled
+		f.DBIndexSet = true
+	}
+}
+
+func WithDBTablespace(ts string) FieldOption {
+	return func(f *BaseField) { f.DBTablespace = ts }
+}
+
+func WithChoicesFunc(fn func() []Choice) FieldOption {
+	return func(f *BaseField) { f.ChoicesFunc = fn }
 }
 
 func WithEditable(editable bool) FieldOption {
@@ -227,6 +249,15 @@ func WithAutoNowAdd() FieldOption {
 
 func WithChoices(choices ...Choice) FieldOption {
 	return func(f *BaseField) { f.Choices = append(f.Choices, choices...) }
+}
+
+// SetAttributesFromName assigns FieldName, FieldAttname, and DBColumn from name.
+func (f *BaseField) SetAttributesFromName(name string) {
+	f.FieldName = name
+	f.FieldAttname = name
+	if f.DBColumn == "" {
+		f.DBColumn = name
+	}
 }
 
 func (f *BaseField) Name() string          { return f.FieldName }

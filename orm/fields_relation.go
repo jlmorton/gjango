@@ -204,6 +204,32 @@ func WithRelFieldOption(opt FieldOption) RelationOption {
 	}
 }
 
+func WithLimitChoicesTo(q *QNode) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.LimitChoicesTo = q
+		case *OneToOneField:
+			f.LimitChoicesTo = q
+		case *ManyToManyField:
+			f.LimitChoicesTo = q
+		}
+	}
+}
+
+func WithSwappable(enabled bool) RelationOption {
+	return func(v any) {
+		switch f := v.(type) {
+		case *ForeignKey:
+			f.Swappable = enabled
+		case *OneToOneField:
+			f.Swappable = enabled
+		case *ManyToManyField:
+			f.Swappable = enabled
+		}
+	}
+}
+
 // --- ForeignKey ---
 
 // ForeignKey represents Django's ForeignKey (many-to-one relation).
@@ -220,6 +246,7 @@ type ForeignKey struct {
 	RelatedQueryName string
 	DBConstraint     bool
 	ParentLink       bool
+	Swappable        bool
 	LimitChoicesTo   *QNode
 	RemoteRel        ReverseRelation
 }
@@ -301,6 +328,7 @@ func NewForeignKey(name, targetModel string, opts ...RelationOption) *ForeignKey
 		TargetModel:  targetModel,
 		OnDelete:     types.CASCADE,
 		DBConstraint: true,
+		Swappable:    true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -694,6 +722,8 @@ type ManyToManyField struct {
 	RelatedQueryName string
 	DBTable          string
 	DBConstraint     bool
+	Swappable        bool
+	LimitChoicesTo   *QNode
 	RemoteRel        *ManyToManyRel
 }
 
@@ -709,6 +739,7 @@ func NewManyToManyField(name, targetModel string, opts ...RelationOption) *ManyT
 		TargetModel:  targetModel,
 		DBConstraint: true,
 		Symmetrical:  true,
+		Swappable:    true,
 	}
 	for _, opt := range opts {
 		if opt != nil {

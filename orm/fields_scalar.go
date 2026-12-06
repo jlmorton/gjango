@@ -491,11 +491,100 @@ func (f *URLField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
 func (f *URLField) Clone() Field             { cp := *f; return &cp }
 
 // FileField represents Django's FileField (default MaxLength 100).
-type FileField struct{ stringField }
+type FileField struct {
+	stringField
+	UploadTo string
+}
+
+func WithUploadTo(uploadTo string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["upload_to"] = uploadTo
+	}
+}
+
+func WithWidthField(field string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["width_field"] = field
+	}
+}
+
+func WithHeightField(field string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["height_field"] = field
+	}
+}
+
+func WithFilePath(path string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["path"] = path
+	}
+}
+
+func WithFileMatch(match string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["match"] = match
+	}
+}
+
+func WithRecursive(recursive bool) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["recursive"] = recursive
+	}
+}
+
+func WithAllowFiles(allow bool) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["allow_files"] = allow
+	}
+}
+
+func WithAllowFolders(allow bool) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["allow_folders"] = allow
+	}
+}
+
+func WithProtocol(protocol string) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["protocol"] = protocol
+	}
+}
 
 func NewFileField(name string, opts ...FieldOption) *FileField {
 	base := []FieldOption{WithMaxLength(100)}
-	return &FileField{stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "FileField"}}
+	bf := newBaseField(name, append(base, opts...)...)
+	ff := &FileField{stringField: stringField{BaseField: bf, internalType: "FileField"}}
+	if v, ok := bf.Extra["upload_to"].(string); ok {
+		ff.UploadTo = v
+	}
+	return ff
 }
 func (f *FileField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
 func (f *FileField) Clone() Field             { cp := *f; return &cp }
@@ -514,22 +603,99 @@ func (f *FileField) PreSave(model Model, add bool) (any, error) {
 	return v, nil
 }
 
+// ImageField represents Django's ImageField (subclass of FileField).
+type ImageField struct {
+	FileField
+	WidthField  string
+	HeightField string
+}
+
+func NewImageField(name string, opts ...FieldOption) *ImageField {
+	ff := NewFileField(name, opts...)
+	ff.internalType = "ImageField"
+	imf := &ImageField{FileField: *ff}
+	if v, ok := ff.Extra["width_field"].(string); ok {
+		imf.WidthField = v
+	}
+	if v, ok := ff.Extra["height_field"].(string); ok {
+		imf.HeightField = v
+	}
+	return imf
+}
+func (f *ImageField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *ImageField) Clone() Field             { cp := *f; return &cp }
+
+// CommaSeparatedIntegerField represents Django's legacy CommaSeparatedIntegerField.
+type CommaSeparatedIntegerField struct{ stringField }
+
+func NewCommaSeparatedIntegerField(name string, opts ...FieldOption) *CommaSeparatedIntegerField {
+	return &CommaSeparatedIntegerField{stringField: stringField{BaseField: newBaseField(name, opts...), internalType: "CharField"}}
+}
+func (f *CommaSeparatedIntegerField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
+func (f *CommaSeparatedIntegerField) Clone() Field             { cp := *f; return &cp }
+
+// IPAddressField represents Django's legacy IPAddressField.
+type IPAddressField struct{ BaseField }
+
+func NewIPAddressField(name string, opts ...FieldOption) *IPAddressField {
+	return &IPAddressField{BaseField: newBaseField(name, opts...)}
+}
+func (f *IPAddressField) InternalType() string                               { return "IPAddressField" }
+func (f *IPAddressField) GetPrepValue(val any) (any, error)                  { return val, nil }
+func (f *IPAddressField) GetDBPrepValue(val any, _ backend.Backend, _ bool) (any, error) {
+	return val, nil
+}
+func (f *IPAddressField) GetDBPrepSave(val any, _ backend.Backend) (any, error) { return val, nil }
+func (f *IPAddressField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	return fromDBString(val)
+}
+func (f *IPAddressField) PreSave(model Model, add bool) (any, error) {
+	return f.PreSaveValue(model, add)
+}
+func (f *IPAddressField) DBType(b backend.Backend) string {
+	return dbTypeForVendor("GenericIPAddressField", 0, 0, 0, b)
+}
+func (f *IPAddressField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnSpec, error) {
+	return f.buildColumnSpec(f, b), nil
+}
+func (f *IPAddressField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
+func (f *IPAddressField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
+func (f *IPAddressField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *IPAddressField) Clone() Field                                      { cp := *f; return &cp }
+
 // FilePathField represents Django's FilePathField (default MaxLength 100).
 type FilePathField struct {
 	stringField
-	Path      string
-	Match     string
-	Recursive bool
-	AllowFiles bool
+	Path         string
+	Match        string
+	Recursive    bool
+	AllowFiles   bool
 	AllowFolders bool
 }
 
 func NewFilePathField(name string, opts ...FieldOption) *FilePathField {
 	base := []FieldOption{WithMaxLength(100)}
-	return &FilePathField{
-		stringField: stringField{BaseField: newBaseField(name, append(base, opts...)...), internalType: "FilePathField"},
+	bf := newBaseField(name, append(base, opts...)...)
+	fp := &FilePathField{
+		stringField: stringField{BaseField: bf, internalType: "FilePathField"},
 		AllowFiles:  true,
 	}
+	if v, ok := bf.Extra["path"].(string); ok {
+		fp.Path = v
+	}
+	if v, ok := bf.Extra["match"].(string); ok {
+		fp.Match = v
+	}
+	if v, ok := bf.Extra["recursive"].(bool); ok {
+		fp.Recursive = v
+	}
+	if v, ok := bf.Extra["allow_files"].(bool); ok {
+		fp.AllowFiles = v
+	}
+	if v, ok := bf.Extra["allow_folders"].(bool); ok {
+		fp.AllowFolders = v
+	}
+	return fp
 }
 func (f *FilePathField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
 func (f *FilePathField) Clone() Field             { cp := *f; return &cp }
@@ -1276,9 +1442,14 @@ type GenericIPAddressField struct {
 }
 
 func NewGenericIPAddressField(name string, opts ...FieldOption) *GenericIPAddressField {
+	bf := newBaseField(name, opts...)
+	proto := "both"
+	if v, ok := bf.Extra["protocol"].(string); ok && v != "" {
+		proto = v
+	}
 	return &GenericIPAddressField{
-		BaseField: newBaseField(name, opts...),
-		Protocol:  "both",
+		BaseField: bf,
+		Protocol:  proto,
 	}
 }
 func (f *GenericIPAddressField) InternalType() string { return "GenericIPAddressField" }
