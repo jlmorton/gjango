@@ -1127,29 +1127,30 @@ func (c *SQLCompiler) findOrderingName(
 		if rf, ok := joinInfo.FinalField.(RelatedField); ok && parts[len(parts)-1] == rf.Name() {
 			targetMeta := rf.TargetModelMeta()
 			if targetMeta != nil && (len(targetMeta.OrderingExprs) > 0 || len(targetMeta.Ordering) > 0) {
-				seenKey := fmt.Sprintf("%p:%s:%s", targetMeta, alias, rf.Name())
-				if _, already := seen[seenKey]; !already {
-					nextSeen := make(map[string]struct{}, len(seen)+1)
-					for k := range seen {
-						nextSeen[k] = struct{}{}
-					}
-					nextSeen[seenKey] = struct{}{}
-					targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
-					// Promote relation joins to LEFT OUTER if nullable so NULL FKs aren't dropped.
-					if len(joinInfo.Joins) > 1 {
-						promoteNew(joinInfo.Joins[1:])
-					}
-					var out []*OrderBy
-					if len(targetMeta.Ordering) > 0 {
-						for _, subOrd := range targetMeta.Ordering {
-							subItems, err := c.findOrderingName(subOrd, targetMeta, targetAlias, defaultAsc, nextSeen)
-							if err != nil {
-								return nil, err
-							}
-							out = append(out, subItems...)
+				seenKey := fmt.Sprintf("%p:%s", opts, rf.Name())
+				if _, already := seen[seenKey]; already {
+					return nil, dberr.NewFieldError("Infinite loop caused by ordering.", nil)
+				}
+				nextSeen := make(map[string]struct{}, len(seen)+1)
+				for k := range seen {
+					nextSeen[k] = struct{}{}
+				}
+				nextSeen[seenKey] = struct{}{}
+				targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
+				// Promote relation joins to LEFT OUTER if nullable so NULL FKs aren't dropped.
+				if len(joinInfo.Joins) > 1 {
+					promoteNew(joinInfo.Joins[1:])
+				}
+				var out []*OrderBy
+				if len(targetMeta.Ordering) > 0 {
+					for _, subOrd := range targetMeta.Ordering {
+						subItems, err := c.findOrderingName(subOrd, targetMeta, targetAlias, defaultAsc, nextSeen)
+						if err != nil {
+							return nil, err
 						}
-						return out, nil
+						out = append(out, subItems...)
 					}
+					return out, nil
 				}
 			}
 		}

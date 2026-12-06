@@ -3982,7 +3982,8 @@ func (v *ValuesQuerySet) clone() *ValuesQuerySet {
 func (v *ValuesQuerySet) All() *ValuesQuerySet { return v.clone() }
 func (v *ValuesQuerySet) RawQuery() *Query   { return v.base.query }
 func (v *ValuesQuerySet) Err() error         { return v.base.err }
-func (v *ValuesQuerySet) Ordered() bool      { return v != nil && v.base.Ordered() }
+func (v *ValuesQuerySet) Ordered() bool        { return v != nil && v.base.Ordered() }
+func (v *ValuesQuerySet) HasResultCache() bool { return v != nil && v.base.HasResultCache() }
 func (v *ValuesQuerySet) InBulk(_ context.Context, _ []any, _ ...string) (map[any]Model, error) {
 	return nil, dberr.NewFieldError("in_bulk() cannot be used with values() or values_list().", nil)
 }
