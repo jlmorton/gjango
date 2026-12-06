@@ -772,11 +772,19 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 		if fr, ok := q.FilteredRelations[name]; ok && pos == 0 {
 			frPath, frFinal, frTargets, _, err := q.NamesToPath(strings.Split(fr.RelationName, LookupSep), curOpts, allowMany, failOnMissing)
 			if err != nil {
+				if mj, okMJ := err.(*MultiJoinError); okMJ {
+					// Preserve the FilteredRelation alias in NamesWithPath for SplitExclude.
+					if len(mj.NamesWithPath) > 0 {
+						mj.NamesWithPath[0].Name = name
+					}
+					return nil, nil, nil, nil, mj
+				}
 				return nil, nil, nil, nil, err
 			}
 			if len(frPath) > 0 {
 				frPath[len(frPath)-1].FilteredRelation = fr
 			}
+			namesWithPath = append(namesWithPath, NamePath{Name: name, Path: frPath})
 			path = append(path, frPath...)
 			finalField = frFinal
 			targets = frTargets
@@ -834,6 +842,18 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 			finalField = v.Field()
 			if len(stepPath) > 0 {
 				targets = stepPath[len(stepPath)-1].TargetFields
+			}
+		case *GenericRelation:
+			grPath, grErr := v.GetPathInfo(curOpts, nil)
+			if grErr != nil {
+				return nil, nil, nil, nil, grErr
+			}
+			stepPath = append(stepPath, grPath...)
+			if len(stepPath) > 0 {
+				targets = stepPath[len(stepPath)-1].TargetFields
+				if len(targets) > 0 {
+					finalField = targets[0]
+				}
 			}
 		}
 
@@ -965,19 +985,21 @@ func (q *Query) SetupJoins(names []string, opts *ModelMeta, alias string, canReu
 		if step.Direct && step.JoinField != nil {
 			nullable = step.JoinField.IsNull()
 		}
-		var joinFields [][2]Field
-		if step.JoinField != nil {
+		joinFields := step.JoinFields
+		if len(joinFields) == 0 && step.JoinField != nil {
 			joinFields = step.JoinField.GetJoiningFields(!step.Direct)
 		}
 		conn := &Join{
-			TableName:        curOpts.GetConcreteModel().DBTable,
-			ParentAlias:      curAlias,
-			JoinType:         types.INNER,
-			JoinField:        step.JoinField,
-			JoinFields:       joinFields,
-			Direct:           step.Direct,
-			Nullable:         nullable,
-			FilteredRelation: step.FilteredRelation,
+			TableName:         curOpts.GetConcreteModel().DBTable,
+			ParentAlias:       curAlias,
+			JoinType:          types.INNER,
+			JoinField:         step.JoinField,
+			JoinFields:        joinFields,
+			Direct:            step.Direct,
+			Nullable:          nullable,
+			FilteredRelation:  step.FilteredRelation,
+			GenericRel:        step.GenericRel,
+			GenericSourceMeta: step.GenericSourceMeta,
 		}
 		var reuseSet map[string]struct{}
 		if (step.M2M || !step.Direct) && step.FilteredRelation == nil {
@@ -1795,7 +1817,7 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool) {
 		}
 	}
 	if childAlias != "" {
-		if childJoin, ok := q.AliasMap[childAlias].(*Join); ok {
+		if childJoin, ok := q.AliasMap[childAlias].(*Join); ok && childJoin.GenericRel == nil && childJoin.ExtraCondErr == nil && !exprReferencesAlias(childJoin.ExtraCond, initialAlias) {
 			// Promote childAlias to BaseTable
 			q.AliasMap[childAlias] = &BaseTable{TableName: childJoin.TableName, TableAlias: childAlias}
 			delete(q.AliasMap, initialAlias)
@@ -1807,6 +1829,9 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool) {
 			}
 			q.AliasOrder = newOrder
 			q.BaseTable = childAlias
+			if childJoin.ExtraCond != nil {
+				q.Where.Add(childJoin.ExtraCond, types.AND)
+			}
 			if firstStep.JoinField != nil {
 				pairs := firstStep.JoinField.GetJoiningFields(!firstStep.Direct)
 				if len(pairs) > 0 && pairs[0][1] != nil {
@@ -1817,6 +1842,12 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool) {
 				q.Select = []Expression{firstStep.TargetFields[0].GetCol(childAlias)}
 				q.DefaultCols = false
 			}
+		} else if len(namesWithPath) > 0 && len(namesWithPath[0].Path) > 0 && namesWithPath[0].Path[0].JoinField != nil {
+			pairs := namesWithPath[0].Path[0].JoinField.GetJoiningFields(!namesWithPath[0].Path[0].Direct)
+			if len(pairs) > 0 && pairs[0][0] != nil {
+				q.Select = []Expression{pairs[0][0].GetCol(initialAlias)}
+				q.DefaultCols = false
+			}
 		}
 	}
 	var prefixParts []string
@@ -1824,6 +1855,21 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool) {
 		prefixParts = append(prefixParts, np.Name)
 	}
 	return strings.Join(prefixParts, LookupSep), containsLouter
+}
+
+func exprReferencesAlias(expr Expression, alias string) bool {
+	if expr == nil || alias == "" {
+		return false
+	}
+	if col, ok := expr.(*Col); ok {
+		return col.Alias == alias
+	}
+	for _, s := range expr.GetSourceExpressions() {
+		if exprReferencesAlias(s, alias) {
+			return true
+		}
+	}
+	return false
 }
 
 // SplitExclude converts negated multi-valued relation filters (e.g. ~Q(tags__name="go"))
@@ -1936,11 +1982,14 @@ func (q *Query) AddAnnotation(alias string, expr Expression) error {
 
 // AddFilteredRelation validates and registers a FilteredRelation under alias on the Query.
 func (q *Query) AddFilteredRelation(fr *FilteredRelation, alias string) error {
+	if fr != nil && fr.Err != nil {
+		return fr.Err
+	}
 	if err := checkAlias(alias); err != nil {
 		return err
 	}
 	if fr == nil || fr.RelationName == "" {
-		return dberr.NewFieldError("FilteredRelation relation_name cannot be empty.", nil)
+		return dberr.NewFieldError("relation_name cannot be empty.", nil)
 	}
 	if strings.Contains(alias, ".") {
 		return dberr.NewFieldError(fmt.Sprintf("FilteredRelation doesn't support aliases with periods (got '%s').", alias), nil)
@@ -1953,8 +2002,12 @@ func (q *Query) AddFilteredRelation(fr *FilteredRelation, alias string) error {
 
 	relParts := strings.Split(fr.RelationName, LookupSep)
 	if q.Model != nil {
-		relPath, _, _, relRest, err := q.NamesToPath(relParts, q.Model, true, true)
+		relPath, _, _, relRest, err := q.NamesToPath(relParts, q.Model, true, false)
 		if err != nil {
+			return err
+		}
+		if len(relRest) == len(relParts) {
+			_, _, _, _, err = q.NamesToPath(relParts, q.Model, true, true)
 			return err
 		}
 		if len(relRest) > 0 {
@@ -1979,10 +2032,55 @@ func (q *Query) AddFilteredRelation(fr *FilteredRelation, alias string) error {
 	return nil
 }
 
+func valueContainsQuerySet(val any) bool {
+	if val == nil {
+		return false
+	}
+	if isSubqueryRHS(val) {
+		return true
+	}
+	if items, ok := sliceToAny(val); ok {
+		for _, it := range items {
+			if valueContainsQuerySet(it) {
+				return true
+			}
+		}
+	}
+	if expr, ok := val.(Expression); ok {
+		return exprContainsQuerySet(expr)
+	}
+	return false
+}
+
+func exprContainsQuerySet(expr Expression) bool {
+	if expr == nil {
+		return false
+	}
+	switch v := expr.(type) {
+	case *Subquery, *Exists:
+		return true
+	case *InLookup:
+		if valueContainsQuerySet(v.Rhs) {
+			return true
+		}
+	case *BuiltinLookup:
+		if valueContainsQuerySet(v.Rhs) {
+			return true
+		}
+	}
+	for _, s := range expr.GetSourceExpressions() {
+		if exprContainsQuerySet(s) {
+			return true
+		}
+	}
+	return false
+}
+
 func (q *Query) validateFilteredRelationQ(qNode *QNode, relationName string, relPath []PathInfo) error {
 	if qNode == nil {
 		return nil
 	}
+	relationFieldParts := strings.Split(relationName, LookupSep)
 	for _, child := range qNode.Children {
 		switch v := child.(type) {
 		case *QNode:
@@ -1993,22 +2091,39 @@ func (q *Query) validateFilteredRelationQ(qNode *QNode, relationName string, rel
 			if err := q.validateFilteredRelationQ(Q(v), relationName, relPath); err != nil {
 				return err
 			}
+		case Expression:
+			if exprContainsQuerySet(v) {
+				return dberr.NewFieldError("Passing a QuerySet within a FilteredRelation is not supported.", nil)
+			}
 		case Predicate:
+			if valueContainsQuerySet(v.Value) {
+				return dberr.NewFieldError("Passing a QuerySet within a FilteredRelation is not supported.", nil)
+			}
 			parts := strings.Split(v.Path, LookupSep)
-			path, _, _, _, err := q.NamesToPath(parts, q.Model, true, false)
+			_, _, _, rest, err := q.NamesToPath(parts, q.Model, true, false)
 			if err != nil {
 				return err
 			}
-			if len(path) == 0 {
-				return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's condition doesn't support relations outside %q (got %q).", relationName, v.Path), nil)
+			if len(rest) == len(parts) {
+				_, _, _, _, err = q.NamesToPath(parts, q.Model, true, true)
+				return err
 			}
-			if len(path) > len(relPath) {
-				return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's condition doesn't support nested relations deeper than the relation_name (got %q for %q).", v.Path, relationName), nil)
+			lookupFieldParts := parts[:len(parts)-len(rest)]
+			shift := 2
+			if len(rest) > 0 {
+				shift = 1
 			}
-			for i := 0; i < len(path); i++ {
-				if path[i].JoinField != relPath[i].JoinField || path[i].Direct != relPath[i].Direct {
-					return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's condition doesn't support relations outside %q (got %q).", relationName, v.Path), nil)
+			pathLen := len(lookupFieldParts) - shift
+			if pathLen < 0 {
+				pathLen = 0
+			}
+			for idx := 0; idx < pathLen; idx++ {
+				if idx < len(relationFieldParts) && relationFieldParts[idx] != lookupFieldParts[idx] {
+					return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's condition doesn't support relations outside the %q (got %q).", relationName, v.Path), nil)
 				}
+			}
+			if len(lookupFieldParts) > len(relationFieldParts)+1 {
+				return dberr.NewFieldError(fmt.Sprintf("FilteredRelation's condition doesn't support nested relations deeper than the relation_name (got %q for %q).", v.Path, relationName), nil)
 			}
 		}
 	}
@@ -2025,12 +2140,57 @@ func renamePrefixInPath(prefix, replacement, path string) string {
 	return path
 }
 
+func renamePrefixInQItem(prefix, replacement string, item QItem) QItem {
+	switch v := item.(type) {
+	case *QNode:
+		return renamePrefixFromQ(prefix, replacement, v)
+	case KV:
+		return renamePrefixFromQ(prefix, replacement, Q(v))
+	case Predicate:
+		val := v.Value
+		if expr, ok := val.(Expression); ok {
+			val = renamePrefixInExpr(prefix, replacement, expr)
+		}
+		return Predicate{
+			Path:  renamePrefixInPath(prefix, replacement, v.Path),
+			Value: val,
+		}
+	case Expression:
+		return renamePrefixInExpr(prefix, replacement, v)
+	default:
+		return item
+	}
+}
+
 func renamePrefixInExpr(prefix, replacement string, expr Expression) Expression {
 	if expr == nil {
 		return nil
 	}
 	if fExpr, ok := expr.(*FExpr); ok {
 		return F(renamePrefixInPath(prefix, replacement, fExpr.Name))
+	}
+	if w, ok := expr.(*When); ok {
+		cp := *w
+		if cp.Condition != nil {
+			cp.Condition = renamePrefixInQItem(prefix, replacement, cp.Condition)
+		}
+		if cp.CondExpr != nil {
+			cp.CondExpr = renamePrefixInExpr(prefix, replacement, cp.CondExpr)
+		}
+		if cp.Then != nil {
+			cp.Then = renamePrefixInExpr(prefix, replacement, cp.Then)
+		}
+		return &cp
+	}
+	if ew, ok := expr.(*ExpressionWrapper); ok {
+		cp := *ew
+		if cp.Item != nil {
+			cp.Item = renamePrefixInQItem(prefix, replacement, cp.Item)
+		}
+		if cp.Expr != nil {
+			cp.Expr = renamePrefixInExpr(prefix, replacement, cp.Expr)
+		}
+		return &cp
 	}
 	cp := expr.Clone()
 	srcs := cp.GetSourceExpressions()

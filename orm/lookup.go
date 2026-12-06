@@ -148,6 +148,70 @@ func Exact(lhs, rhs any) *BuiltinLookup {
 	return l
 }
 
+// IExact constructs an IExact(lhs, rhs) lookup expression.
+func IExact(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("iexact", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "IExact"
+	return l
+}
+
+// Contains constructs a Contains(lhs, rhs) lookup expression.
+func Contains(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("contains", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "Contains"
+	return l
+}
+
+// IContains constructs an IContains(lhs, rhs) lookup expression.
+func IContains(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("icontains", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "IContains"
+	return l
+}
+
+// StartsWith constructs a StartsWith(lhs, rhs) lookup expression.
+func StartsWith(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("startswith", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "StartsWith"
+	return l
+}
+
+// IStartsWith constructs an IStartsWith(lhs, rhs) lookup expression.
+func IStartsWith(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("istartswith", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "IStartsWith"
+	return l
+}
+
+// EndsWith constructs an EndsWith(lhs, rhs) lookup expression.
+func EndsWith(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("endswith", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "EndsWith"
+	return l
+}
+
+// IEndsWith constructs an IEndsWith(lhs, rhs) lookup expression.
+func IEndsWith(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("iendswith", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "IEndsWith"
+	return l
+}
+
+// Range constructs a Range(lhs, rhs) lookup expression.
+func Range(lhs, rhs any) *RangeLookup {
+	return newRangeLookup(wrapLookupLHS(lhs), rhs)
+}
+
+// Regex constructs a Regex(lhs, rhs) lookup expression.
+func Regex(lhs, rhs any) *RegexLookup {
+	return newRegexLookup("regex", wrapLookupLHS(lhs), rhs)
+}
+
+// IRegex constructs an IRegex(lhs, rhs) lookup expression.
+func IRegex(lhs, rhs any) *RegexLookup {
+	return newRegexLookup("iregex", wrapLookupLHS(lhs), rhs)
+}
+
 // GreaterThan constructs a GreaterThan(lhs, rhs) lookup expression.
 func GreaterThan(lhs, rhs any) *BuiltinLookup {
 	l := newBuiltinLookup("gt", wrapLookupLHS(lhs), rhs)

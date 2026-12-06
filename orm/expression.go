@@ -180,6 +180,13 @@ func (v *Value) GetOutputField() (Field, error) {
 	return inferOutputField(v.Val), nil
 }
 
+func (v *Value) Conditional() bool {
+	if f, err := v.GetOutputField(); err == nil && f != nil && f.InternalType() == "BooleanField" {
+		return true
+	}
+	return false
+}
+
 func inferOutputField(val any) Field {
 	if val == nil {
 		return nil
@@ -1191,6 +1198,13 @@ func (c *Case) GetOutputField() (Field, error) {
 	return nil, nil
 }
 
+func (c *Case) Conditional() bool {
+	if f, err := c.GetOutputField(); err == nil && f != nil && f.InternalType() == "BooleanField" {
+		return true
+	}
+	return false
+}
+
 func (c *Case) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	cp := *c
 	cp.Cases = make([]*When, len(c.Cases))
@@ -1761,6 +1775,12 @@ func (r *Ref) SetSourceExpressions(exprs []Expression) {
 	}
 }
 func (r *Ref) ContainsAggregate() bool { return false }
+func (r *Ref) Conditional() bool {
+	if f, err := r.GetOutputField(); err == nil && f != nil && f.InternalType() == "BooleanField" {
+		return true
+	}
+	return false
+}
 func (r *Ref) ContainsOverClause() bool {
 	return r.Source != nil && r.Source.ContainsOverClause()
 }
@@ -1881,6 +1901,8 @@ func (n *NegatedExpression) GetGroupByCols() []*Col {
 	}
 	return n.Inner.GetGroupByCols()
 }
+
+func (n *NegatedExpression) Conditional() bool { return true }
 
 func isConditionalExpression(expr Expression) bool {
 	switch expr.(type) {

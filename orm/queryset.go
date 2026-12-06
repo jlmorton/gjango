@@ -506,7 +506,7 @@ func (qs *QuerySet[T]) Distinct(fields ...string) *QuerySet[T] {
 	return cp
 }
 
-func validateDeferredFields(meta *ModelMeta, fields []string) error {
+func validateDeferredFields(meta *ModelMeta, q *Query, fields []string) error {
 	if meta == nil {
 		return nil
 	}
@@ -519,6 +519,16 @@ func validateDeferredFields(meta *ModelMeta, fields []string) error {
 					return dberr.NewFieldDoesNotExistError(cur.ObjectName, f, "", nil)
 				}
 				break
+			}
+			if i == 0 && q != nil {
+				if fr, ok := q.FilteredRelations[p]; ok {
+					relPath, _, _, relRest, rErr := q.NamesToPath(strings.Split(fr.RelationName, LookupSep), cur, true, true)
+					if rErr != nil || len(relRest) > 0 || len(relPath) == 0 || relPath[len(relPath)-1].ToOpts == nil {
+						return dberr.NewFieldDoesNotExistError(cur.ObjectName, p, "", rErr)
+					}
+					cur = relPath[len(relPath)-1].ToOpts
+					continue
+				}
 			}
 			item, err := cur.GetAnyField(p)
 			if err != nil {
@@ -561,7 +571,7 @@ func (qs *QuerySet[T]) Only(fields ...string) *QuerySet[T] {
 			return cp
 		}
 	}
-	if err := validateDeferredFields(cp.meta, fields); err != nil {
+	if err := validateDeferredFields(cp.meta, cp.query, fields); err != nil {
 		cp.err = err
 		return cp
 	}
@@ -583,7 +593,7 @@ func (qs *QuerySet[T]) Defer(fields ...string) *QuerySet[T] {
 		cp.query.ClearDeferredLoading()
 		return cp
 	}
-	if err := validateDeferredFields(cp.meta, fields); err != nil {
+	if err := validateDeferredFields(cp.meta, cp.query, fields); err != nil {
 		cp.err = err
 		return cp
 	}
@@ -702,7 +712,9 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 		}
 	}
 
-	// Register FilteredRelations first so subsequent annotations in the same call can reference them.
+	// Register FilteredRelations first (in dependency order) so chained FilteredRelations
+	// and subsequent annotations in the same call can reference them regardless of key sort order.
+	var frKeys []string
 	var exprKeys []string
 	for _, alias := range keys {
 		expr := annotations[alias]
@@ -714,14 +726,30 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 			cp.err = dberr.NewFieldError(fmt.Sprintf("The annotation %q conflicts with a field on the model.", alias), nil)
 			return cp
 		}
-		if fr, ok := any(expr).(*FilteredRelation); ok {
-			if err := cp.query.AddFilteredRelation(fr, alias); err != nil {
-				cp.err = err
-				return cp
-			}
+		if _, ok := any(expr).(*FilteredRelation); ok {
+			frKeys = append(frKeys, alias)
 			continue
 		}
 		exprKeys = append(exprKeys, alias)
+	}
+	for len(frKeys) > 0 {
+		var nextFR []string
+		progressed := false
+		var lastErr error
+		for _, alias := range frKeys {
+			fr := any(annotations[alias]).(*FilteredRelation)
+			if err := cp.query.AddFilteredRelation(fr, alias); err != nil {
+				lastErr = err
+				nextFR = append(nextFR, alias)
+			} else {
+				progressed = true
+			}
+		}
+		if !progressed {
+			cp.err = lastErr
+			return cp
+		}
+		frKeys = nextFR
 	}
 
 	addedAgg := false
@@ -3580,14 +3608,19 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 		}
 		return nil, nil, err
 	}
-	names := make([]string, len(compiler.Select))
+	var visibleIndices []int
+	var names []string
 	for i, si := range compiler.Select {
+		if si.Hidden {
+			continue
+		}
+		visibleIndices = append(visibleIndices, i)
 		if i < len(v.base.query.ValuesSelect) {
-			names[i] = v.base.query.ValuesSelect[i]
+			names = append(names, v.base.query.ValuesSelect[i])
 		} else if si.ColAlias != "" {
-			names[i] = si.ColAlias
+			names = append(names, si.ColAlias)
 		} else {
-			names[i] = fmt.Sprintf("col%d", i+1)
+			names = append(names, fmt.Sprintf("col%d", i+1))
 		}
 	}
 	rows, err := db.QueryContext(ctx, sqlStr, args...)
@@ -3606,23 +3639,25 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 		if err := rows.Scan(ptrs...); err != nil {
 			return nil, nil, db.TranslateError(err)
 		}
-		for i, si := range compiler.Select {
-			if vals[i] == nil {
-				continue
-			}
-			var field Field
-			if si.Target != nil {
-				field = si.Target
-			} else if si.Expr != nil {
-				field, _ = si.Expr.GetOutputField()
-			}
-			if field != nil {
-				if conv, err := field.FromDBValue(vals[i], si.Expr, b); err == nil {
-					vals[i] = conv
+		visibleRow := make([]any, 0, len(visibleIndices))
+		for _, i := range visibleIndices {
+			si := compiler.Select[i]
+			if vals[i] != nil {
+				var field Field
+				if si.Target != nil {
+					field = si.Target
+				} else if si.Expr != nil {
+					field, _ = si.Expr.GetOutputField()
+				}
+				if field != nil {
+					if conv, err := field.FromDBValue(vals[i], si.Expr, b); err == nil {
+						vals[i] = conv
+					}
 				}
 			}
+			visibleRow = append(visibleRow, vals[i])
 		}
-		result = append(result, vals)
+		result = append(result, visibleRow)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, db.TranslateError(err)

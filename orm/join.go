@@ -54,6 +54,7 @@ type FilteredRelation struct {
 	RelationName string
 	Condition    *QNode
 	Alias        string
+	Err          error
 }
 
 // NewFilteredRelation constructs a FilteredRelation for relationName with optional Q condition.
@@ -66,6 +67,47 @@ func NewFilteredRelation(relationName string, condition ...*QNode) *FilteredRela
 		RelationName: relationName,
 		Condition:    cond,
 	}
+}
+
+// NewFilteredRelationAny constructs a FilteredRelation validating that condition is a *QNode or nil.
+func NewFilteredRelationAny(relationName string, condition any) *FilteredRelation {
+	if relationName == "" {
+		return &FilteredRelation{
+			RelationName: relationName,
+			Err:          dberr.NewFieldError("relation_name cannot be empty.", nil),
+		}
+	}
+	if condition == nil {
+		return NewFilteredRelation(relationName)
+	}
+	qn, ok := condition.(*QNode)
+	if !ok {
+		return &FilteredRelation{
+			RelationName: relationName,
+			Err:          dberr.NewFieldError("condition argument must be a Q() instance.", nil),
+		}
+	}
+	return NewFilteredRelation(relationName, qn)
+}
+
+func (fr *FilteredRelation) Equal(other any) bool {
+	o, ok := other.(*FilteredRelation)
+	if !ok || o == nil {
+		return fr == nil
+	}
+	if fr == nil {
+		return false
+	}
+	if fr.RelationName != o.RelationName {
+		return false
+	}
+	if (fr.Condition == nil) != (o.Condition == nil) {
+		return false
+	}
+	if fr.Condition != nil && fr.Condition.String() != o.Condition.String() {
+		return false
+	}
+	return true
 }
 
 func (fr *FilteredRelation) CloneFilteredRelation() *FilteredRelation {
@@ -103,17 +145,19 @@ func (fr *FilteredRelation) AsSQL(compiler *SQLCompiler, b backend.Backend) (str
 
 // Join represents a SQL JOIN between ParentAlias and TableName/TableAlias.
 type Join struct {
-	TableName        string
-	ParentAlias      string
-	TableAlias       string
-	JoinType         types.JoinType
-	JoinField        RelatedField
-	JoinFields       [][2]Field // [0] = parent field, [1] = joined table field
-	Direct           bool
-	Nullable         bool
-	FilteredRelation *FilteredRelation
-	ExtraCond        Expression
-	ExtraCondErr     error
+	TableName         string
+	ParentAlias       string
+	TableAlias        string
+	JoinType          types.JoinType
+	JoinField         RelatedField
+	JoinFields        [][2]Field // [0] = parent field, [1] = joined table field
+	Direct            bool
+	Nullable          bool
+	FilteredRelation  *FilteredRelation
+	GenericRel        *GenericRelation
+	GenericSourceMeta *ModelMeta
+	ExtraCond         Expression
+	ExtraCondErr      error
 }
 
 func (j *Join) GetTableName() string        { return j.TableName }
@@ -145,6 +189,9 @@ func (j *Join) Equals(other *Join) bool {
 		return false
 	}
 	if j.JoinField != other.JoinField || j.Direct != other.Direct {
+		return false
+	}
+	if j.GenericRel != other.GenericRel || j.GenericSourceMeta != other.GenericSourceMeta {
 		return false
 	}
 	if (j.FilteredRelation == nil) != (other.FilteredRelation == nil) {
@@ -203,6 +250,30 @@ func (j *Join) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 		conds = append(conds, fmt.Sprintf("%s.%s = %s.%s", parentRef, qn(lhsField.Column()), tableRef, qn(rhsField.Column())))
 	}
 
+	if j.GenericRel != nil && j.GenericSourceMeta != nil && j.GenericRel.TargetMeta != nil {
+		ctFieldName := j.GenericRel.ContentTypeFieldName
+		if ctFieldName == "" {
+			ctFieldName = "content_type"
+		}
+		if ctField, ferr := j.GenericRel.TargetMeta.GetField(ctFieldName); ferr == nil && ctField != nil {
+			ctSrc := j.GenericSourceMeta
+			if j.GenericRel.ForConcreteModel {
+				ctSrc = j.GenericSourceMeta.GetConcreteModel()
+			}
+			ctTable := ContentTypeMeta.DBTable
+			if j.GenericSourceMeta.registry != nil {
+				if ctM, ok := j.GenericSourceMeta.registry.GetModel("contenttypes", "contenttype"); ok && ctM != nil {
+					ctTable = ctM.DBTable
+				}
+			}
+			ph1 := compiler.NextPlaceholder()
+			ph2 := compiler.NextPlaceholder()
+			conds = append(conds, fmt.Sprintf("%s.%s = (SELECT %s FROM %s WHERE %s = %s AND %s = %s)",
+				tableRef, qn(ctField.Column()), qn("id"), qn(ctTable), qn("app_label"), ph1, qn("model"), ph2))
+			params = append(params, ctSrc.AppLabel, ctSrc.ModelName)
+		}
+	}
+
 	if j.ExtraCondErr != nil {
 		return "", nil, j.ExtraCondErr
 	}
@@ -229,13 +300,16 @@ func (j *Join) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 
 // PathInfo describes a single hop along a relation traversal path.
 type PathInfo struct {
-	FromOpts         *ModelMeta
-	ToOpts           *ModelMeta
-	TargetFields     []Field
-	JoinField        RelatedField
-	M2M              bool
-	Direct           bool
-	FilteredRelation *FilteredRelation
+	FromOpts          *ModelMeta
+	ToOpts            *ModelMeta
+	TargetFields      []Field
+	JoinField         RelatedField
+	JoinFields        [][2]Field
+	M2M               bool
+	Direct            bool
+	FilteredRelation  *FilteredRelation
+	GenericRel        *GenericRelation
+	GenericSourceMeta *ModelMeta
 }
 
 // JoinInfo is returned by Query.SetupJoins.
