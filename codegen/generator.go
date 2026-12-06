@@ -155,6 +155,7 @@ type structFieldData struct {
 	ElemConvertFunc string
 	IsNull          bool
 	IsRelation      bool
+	RelationToField string
 	ConvertFunc     string
 	Comment         string
 	SwitchCases     []string
@@ -188,10 +189,13 @@ type fkHelperData struct {
 	TargetType        string
 	TargetMetaExpr    string
 	TargetFieldGoName string
+	TargetIsNull      bool
 	IDFieldGoName     string
 	IDBaseGoType      string
 	IDIsNull          bool
 	ToFieldName       string
+	IsO2O             bool
+	ReverseAccessor   string
 }
 
 type m2mHelperData struct {
@@ -207,10 +211,17 @@ type revManagerHelperData struct {
 type revO2OHelperData struct {
 	AccessorName      string
 	MethodName        string
+	CachedMethod      string
+	SetMethod         string
 	SourceType        string
 	SourceMetaExpr    string
+	SourceObjectName  string
+	SourceSetMethod   string
 	FKFieldName       string
 	TargetFieldGoName string
+	TargetBaseGoType  string
+	TargetIsNull      bool
+	TargetIsAutoField bool
 }
 
 type fieldRefData struct {
@@ -822,6 +833,10 @@ func buildModelData(
 			cases = append(cases, f.Name)
 		}
 
+		var relToField string
+		if f.Relation != nil && len(f.Relation.ToFields) > 0 && f.Relation.ToFields[0] != "" {
+			relToField = f.Relation.ToFields[0]
+		}
 		sf := &structFieldData{
 			IRName:          f.Name,
 			Attname:         att,
@@ -832,6 +847,7 @@ func buildModelData(
 			ElemConvertFunc: elemConvFunc,
 			IsNull:          f.Null,
 			IsRelation:      f.Relation != nil,
+			RelationToField: relToField,
 			ConvertFunc:     convFunc,
 			Comment:         strings.Join(commentParts, "; "),
 			SwitchCases:     cases,
@@ -1011,8 +1027,8 @@ func buildForwardRelHelpers(
 			continue
 		}
 
-		// Type mismatch safety guard (e.g., if target field is nullable and FK isn't or vice versa).
-		if targetSF.IsNull {
+		// Type mismatch safety guard (e.g., if target field is nullable and FK isn't).
+		if targetSF.IsNull && !idSF.IsNull {
 			continue
 		}
 		if idSF.BaseGoType != targetSF.BaseGoType {
@@ -1032,6 +1048,23 @@ func buildForwardRelHelpers(
 			lookupKey = f.Relation.ToFields[0]
 		}
 
+		isO2O := f.Relation.Kind == "o2o"
+		var revAccessor string
+		if isO2O && !strings.HasSuffix(f.Relation.RelatedName, "+") {
+			revAccessor = f.Relation.RelatedName
+			if revAccessor == "" {
+				if targetRM.IR.DefaultRelatedName != "" {
+					r := strings.NewReplacer(
+						"%(app_label)s", m.AppLabel,
+						"%(class)s", m.ModelName,
+					)
+					revAccessor = r.Replace(targetRM.IR.DefaultRelatedName)
+				} else {
+					revAccessor = m.ModelName
+				}
+			}
+		}
+
 		md.FKHelpers = append(md.FKHelpers, fkHelperData{
 			FieldName:         f.Name,
 			CachedMethod:      cachedMethod,
@@ -1040,10 +1073,13 @@ func buildForwardRelHelpers(
 			TargetType:        targetType,
 			TargetMetaExpr:    targetMeta,
 			TargetFieldGoName: targetSF.GoName,
+			TargetIsNull:      targetSF.IsNull,
 			IDFieldGoName:     idSF.GoName,
 			IDBaseGoType:      idSF.BaseGoType,
 			IDIsNull:          idSF.IsNull,
 			ToFieldName:       lookupKey,
+			IsO2O:             isO2O,
+			ReverseAccessor:   revAccessor,
 		})
 	}
 }
@@ -1128,16 +1164,39 @@ func buildReverseRelHelpers(
 				continue
 			}
 			imps := appImports[targetRM.App.Label]
+			imps["errors"] = importSpec{Path: "errors"}
+			imps["fmt"] = importSpec{Path: "fmt"}
 			srcType := modelTypeRef(targetRM, srcRM, opts, imps)
 			srcMeta := modelMetaRef(targetRM, srcRM, opts, imps)
-			methodName := allocUniqueMemberName(targetRM.UsedMemberNames, toPascalCase(accessor))
+			basePascal := toPascalCase(accessor)
+			methodName := allocUniqueMemberName(targetRM.UsedMemberNames, basePascal)
+			setMethod := allocUniqueMemberName(targetRM.UsedMemberNames, "Set"+basePascal)
+			cachedMethod := allocUniqueMemberName(targetRM.UsedMemberNames, "Cached"+basePascal)
+			var srcSetMethod string
+			for _, fh := range srcRM.Data.FKHelpers {
+				if fh.FieldName == f.Name {
+					srcSetMethod = fh.SetMethod
+					break
+				}
+			}
+			var targetIsAuto bool
+			if tfIR, found := targetRM.IR.FindField(toField); found {
+				targetIsAuto = tfIR.AutoCreated || strings.HasSuffix(tfIR.InternalType, "AutoField")
+			}
 			targetRM.Data.RevO2OHelpers = append(targetRM.Data.RevO2OHelpers, revO2OHelperData{
 				AccessorName:      accessor,
 				MethodName:        methodName,
+				CachedMethod:      cachedMethod,
+				SetMethod:         setMethod,
 				SourceType:        srcType,
 				SourceMetaExpr:    srcMeta,
+				SourceObjectName:  srcRM.IR.ObjectName,
+				SourceSetMethod:   srcSetMethod,
 				FKFieldName:       f.Name,
 				TargetFieldGoName: targetSF.GoName,
+				TargetBaseGoType:  targetSF.BaseGoType,
+				TargetIsNull:      targetSF.IsNull,
+				TargetIsAutoField: targetIsAuto,
 			})
 		}
 	}

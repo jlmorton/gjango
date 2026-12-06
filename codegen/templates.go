@@ -176,7 +176,15 @@ func (m *{{ .StructName }}) SetFieldValue(attname string, val any) error {
 			if mod == nil {
 				val = nil
 			} else {
+				{{- if .RelationToField }}
+				relVal, relErr := mod.GetFieldValue({{ printf "%q" .RelationToField }})
+				if relErr != nil {
+					return relErr
+				}
+				val = relVal
+				{{- else }}
 				val = mod.PK()
+				{{- end }}
 			}
 		}
 		{{- end }}
@@ -258,6 +266,11 @@ func (m *{{ $model.StructName }}) {{ .CachedMethod }}() *{{ .TargetType }} {
 
 // {{ .SetMethod }} sets the related {{ .TargetType }} on {{ .FieldName }} and updates FieldsCache.
 func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .TargetType }}) {
+	{{- if and .IsO2O .ReverseAccessor }}
+	if prev := m.{{ .CachedMethod }}(); prev != nil && prev != obj {
+		prev.State().SetCachedField({{ printf "%q" .ReverseAccessor }}, nil)
+	}
+	{{- end }}
 	if obj == nil {
 		{{- if .IDIsNull }}
 		m.{{ .IDFieldGoName }} = types.None[{{ .IDBaseGoType }}]()
@@ -266,14 +279,27 @@ func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .TargetType }}) {
 		m.{{ .IDFieldGoName }} = zero
 		{{- end }}
 		m.State().SetCachedField({{ printf "%q" .FieldName }}, nil)
+		m.State().DeleteCachedFKVal({{ printf "%q" .FieldName }})
 		return
 	}
-	{{- if .IDIsNull }}
-	m.{{ .IDFieldGoName }} = types.Some(obj.{{ .TargetFieldGoName }})
-	{{- else }}
+	{{- if .TargetIsNull }}
+		{{- if .IDIsNull }}
 	m.{{ .IDFieldGoName }} = obj.{{ .TargetFieldGoName }}
+		{{- else }}
+	m.{{ .IDFieldGoName }} = obj.{{ .TargetFieldGoName }}.V
+		{{- end }}
+	{{- else }}
+		{{- if .IDIsNull }}
+	m.{{ .IDFieldGoName }} = types.Some(obj.{{ .TargetFieldGoName }})
+		{{- else }}
+	m.{{ .IDFieldGoName }} = obj.{{ .TargetFieldGoName }}
+		{{- end }}
 	{{- end }}
 	m.State().SetCachedField({{ printf "%q" .FieldName }}, obj)
+	m.State().SetCachedFKVal({{ printf "%q" .FieldName }}, m.{{ .IDFieldGoName }})
+	{{- if and .IsO2O .ReverseAccessor }}
+	obj.State().SetCachedField({{ printf "%q" .ReverseAccessor }}, m)
+	{{- end }}
 }
 
 // {{ .GetMethod }} returns the related {{ .TargetType }} for {{ .FieldName }}, fetching from db if not cached.
@@ -283,11 +309,15 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 			return nil, nil
 		}
 		if typed, ok := cached.(*{{ .TargetType }}); ok {
+			{{- if and .IsO2O .ReverseAccessor }}
+			typed.State().SetCachedField({{ printf "%q" .ReverseAccessor }}, m)
+			{{- end }}
 			return typed, nil
 		}
 	}
 	{{- if .IDIsNull }}
 	if !m.{{ .IDFieldGoName }}.Valid {
+		m.State().SetCachedField({{ printf "%q" .FieldName }}, nil)
 		return nil, nil
 	}
 	idVal := m.{{ .IDFieldGoName }}.V
@@ -297,11 +327,15 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
-	obj, err := orm.NewManager[*{{ .TargetType }}](db, {{ .TargetMetaExpr }}).Get(ctx, orm.KV{ {{ printf "%q" .ToFieldName }}: idVal })
+	obj, err := orm.NewBaseManager[*{{ .TargetType }}](db, {{ .TargetMetaExpr }}).Get(ctx, orm.KV{ {{ printf "%q" .ToFieldName }}: idVal })
 	if err != nil {
 		return nil, err
 	}
 	m.State().SetCachedField({{ printf "%q" .FieldName }}, obj)
+	m.State().SetCachedFKVal({{ printf "%q" .FieldName }}, m.{{ .IDFieldGoName }})
+	{{- if and .IsO2O .ReverseAccessor }}
+	obj.State().SetCachedField({{ printf "%q" .ReverseAccessor }}, m)
+	{{- end }}
 	return obj, nil
 }
 {{ end }}
@@ -324,24 +358,79 @@ func (m *{{ $model.StructName }}) {{ .MethodName }}(db *conn.DB) (*orm.ManyRelat
 }
 {{ end }}
 {{- range .RevO2OHelpers }}
+// {{ .CachedMethod }} returns the cached reverse OneToOne {{ .SourceType }} for {{ .AccessorName }}, or nil.
+func (m *{{ $model.StructName }}) {{ .CachedMethod }}() *{{ .SourceType }} {
+	if cached, ok := m.State().GetCachedField({{ printf "%q" .AccessorName }}); ok {
+		if typed, ok := cached.(*{{ .SourceType }}); ok {
+			return typed
+		}
+	}
+	return nil
+}
+
+// {{ .SetMethod }} sets the reverse OneToOne {{ .SourceType }} for {{ .AccessorName }} and updates FieldsCache.
+func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .SourceType }}) {
+	if obj == nil {
+		if prev := m.{{ .CachedMethod }}(); prev != nil {
+			{{- if .SourceSetMethod }}
+			prev.{{ .SourceSetMethod }}(nil)
+			{{- else }}
+			_ = prev.SetFieldValue({{ printf "%q" .FKFieldName }}, nil)
+			prev.State().SetCachedField({{ printf "%q" .FKFieldName }}, nil)
+			prev.State().DeleteCachedFKVal({{ printf "%q" .FKFieldName }})
+			{{- end }}
+		}
+		m.State().SetCachedField({{ printf "%q" .AccessorName }}, nil)
+		return
+	}
+	{{- if .SourceSetMethod }}
+	obj.{{ .SourceSetMethod }}(m)
+	{{- else }}
+	_ = obj.SetFieldValue({{ printf "%q" .FKFieldName }}, m)
+	obj.State().SetCachedField({{ printf "%q" .FKFieldName }}, m)
+	m.State().SetCachedField({{ printf "%q" .AccessorName }}, obj)
+	{{- end }}
+}
+
 // {{ .MethodName }} returns the reverse OneToOne {{ .SourceType }} for {{ .AccessorName }}.
 func (m *{{ $model.StructName }}) {{ .MethodName }}(ctx context.Context, db *conn.DB) (*{{ .SourceType }}, error) {
 	if cached, ok := m.State().GetCachedField({{ printf "%q" .AccessorName }}); ok {
 		if cached == nil {
-			return nil, nil
+			return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
 		}
 		if typed, ok := cached.(*{{ .SourceType }}); ok {
 			return typed, nil
 		}
 	}
+	{{- if .TargetIsNull }}
+	if !m.{{ .TargetFieldGoName }}.Valid {
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+	}
+	{{- else if .TargetIsAutoField }}
+	if m.{{ .TargetFieldGoName }} == 0 {
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+	}
+	{{- else if eq .TargetBaseGoType "string" }}
+	if m.State().Adding && m.{{ .TargetFieldGoName }} == "" {
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+	}
+	{{- end }}
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
-	obj, err := orm.NewManager[*{{ .SourceType }}](db, {{ .SourceMetaExpr }}).Get(ctx, orm.KV{ {{ printf "%q" .FKFieldName }}: m.{{ .TargetFieldGoName }} })
+	obj, err := orm.NewBaseManager[*{{ .SourceType }}](db, {{ .SourceMetaExpr }}).Get(ctx, orm.KV{ {{ printf "%q" .FKFieldName }}: m.{{ .TargetFieldGoName }} })
 	if err != nil {
+		if errors.Is(err, dberr.ErrObjectDoesNotExist) {
+			m.State().SetCachedField({{ printf "%q" .AccessorName }}, nil)
+			return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), err)
+		}
 		return nil, err
 	}
 	m.State().SetCachedField({{ printf "%q" .AccessorName }}, obj)
+	obj.State().SetCachedField({{ printf "%q" .FKFieldName }}, m)
+	if fkVal, gErr := obj.GetFieldValue({{ printf "%q" .FKFieldName }}); gErr == nil {
+		obj.State().SetCachedFKVal({{ printf "%q" .FKFieldName }}, fkVal)
+	}
 	return obj, nil
 }
 {{ end }}
