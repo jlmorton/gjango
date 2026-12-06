@@ -12,10 +12,11 @@ import (
 // Manager is a typed model manager modeled on Django 5.2's models.Manager,
 // providing QuerySet construction and delegating all QuerySet methods.
 type Manager[T Model] struct {
-	db    *conn.DB
-	meta  *ModelMeta
-	conns *conn.Connections
-	opts  []QuerySetOption[T]
+	db     *conn.DB
+	meta   *ModelMeta
+	conns  *conn.Connections
+	opts   []QuerySetOption[T]
+	isBase bool
 }
 
 // NewManager constructs a Manager[T] bound to db and meta.
@@ -24,6 +25,17 @@ func NewManager[T Model](db *conn.DB, meta *ModelMeta, opts ...QuerySetOption[T]
 		db:   db,
 		meta: meta,
 		opts: append([]QuerySetOption[T](nil), opts...),
+	}
+}
+
+// NewBaseManager constructs an unfiltered base Manager[T] bound to db and meta,
+// bypassing ModelMeta.DefaultManagerFilter unless ModelMeta.BaseManagerUsesDefault is true.
+func NewBaseManager[T Model](db *conn.DB, meta *ModelMeta, opts ...QuerySetOption[T]) *Manager[T] {
+	return &Manager[T]{
+		db:     db,
+		meta:   meta,
+		opts:   append([]QuerySetOption[T](nil), opts...),
+		isBase: true,
 	}
 }
 
@@ -51,11 +63,26 @@ func (m *Manager[T]) ModelMeta() *ModelMeta {
 
 // GetQuerySet returns a fresh QuerySet[T] for this Manager.
 func (m *Manager[T]) GetQuerySet() *QuerySet[T] {
-	opts := append([]QuerySetOption[T](nil), m.opts...)
-	if m.conns != nil {
-		opts = append(opts, WithQuerySetConnections[T](m.conns))
+	qs := NewQuerySet[T](m.db, m.meta)
+	if m.meta != nil && m.meta.DefaultManagerFilter != nil && (!m.isBase || m.meta.BaseManagerUsesDefault) {
+		filtered := m.meta.DefaultManagerFilter(NewQuerySet[Model](m.db, m.meta))
+		if filtered != nil {
+			if filtered.err != nil {
+				qs.err = filtered.err
+			} else if filtered.query != nil {
+				qs.query = filtered.query.Clone()
+			}
+		}
 	}
-	return NewQuerySet[T](m.db, m.meta, opts...)
+	if m.conns != nil {
+		WithQuerySetConnections[T](m.conns)(qs)
+	}
+	for _, opt := range m.opts {
+		if opt != nil {
+			opt(qs)
+		}
+	}
+	return qs
 }
 
 // Using returns a QuerySet[T] bound to a connection alias (string) or *conn.DB.

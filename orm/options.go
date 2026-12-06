@@ -116,10 +116,12 @@ type ModelMeta struct {
 	DBTablespace       string
 
 	New             func() Model
-	BeforeSave      func(ctx context.Context, model Model, adding bool) error
-	AfterSave       func(ctx context.Context, model Model, created bool) error
-	CustomSave      func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
-	PropertySetters map[string]func(model Model, val any) error
+	BeforeSave             func(ctx context.Context, model Model, adding bool) error
+	AfterSave              func(ctx context.Context, model Model, created bool) error
+	CustomSave             func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
+	PropertySetters        map[string]func(model Model, val any) error
+	DefaultManagerFilter   func(*QuerySet[Model]) *QuerySet[Model]
+	BaseManagerUsesDefault bool
 
 	ConcreteModel *ModelMeta
 	ProxyForModel *ModelMeta
@@ -196,7 +198,7 @@ func (m *ModelMeta) GetAnyField(name string) (any, error) {
 		}
 	}
 	for _, rel := range m.RelatedObjects {
-		if rel.QueryName() == name || rel.AccessorName() == name {
+		if name != "" && (rel.QueryName() == name || rel.AccessorName() == name) {
 			return rel, nil
 		}
 	}

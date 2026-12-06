@@ -71,10 +71,17 @@ func NewRelatedManager(db *conn.DB, instance Model, rel *ManyToOneRel) (*Related
 	tf := fk.resolveTargetField()
 	var targetVal any
 	if tf != nil {
-		var err error
-		targetVal, err = instance.GetFieldValue(tf.Attname())
-		if err != nil || targetVal == nil {
+		v, err := instance.GetFieldValue(tf.Attname())
+		if err != nil {
 			targetVal = instance.PK()
+		} else if u, isNil, uerr := unwrapValue(v); uerr == nil {
+			if isNil {
+				targetVal = nil
+			} else {
+				targetVal = u
+			}
+		} else {
+			targetVal = v
 		}
 	} else {
 		targetVal = instance.PK()
@@ -130,12 +137,15 @@ func (m *RelatedManager) removePrefetchedObjects() {
 // GetQuerySet returns a QuerySet[Model] scoped to instances pointing at m.instance,
 // reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
 func (m *RelatedManager) GetQuerySet() *QuerySet[Model] {
-	qs := NewQuerySet[Model](m.db, m.rel.RelatedModel())
+	qs := NewManager[Model](m.db, m.rel.RelatedModel()).GetQuerySet()
 	if cached, ok := m.instance.State().Prefetched(m.cacheName); ok {
 		qs.resultCache = append([]Model(nil), cached...)
 		qs.hasResultCache = true
 		qs.prefetchDone = true
 		return qs
+	}
+	if m.targetVal == nil {
+		return qs.None()
 	}
 	qs = qs.Filter(KV{m.fk.Name(): m.instance})
 	if m.targetVal != nil && m.db != nil && m.db.Features() != nil && m.db.Features().InterpretsEmptyStringsAsNulls() {
@@ -306,6 +316,7 @@ func (m *RelatedManager) Set(ctx context.Context, objs []Model, opts ...RelatedS
 	if err := m.checkFKVal(); err != nil {
 		return err
 	}
+	m.removePrefetchedObjects()
 	cfg := relatedSetConfig{bulk: true}
 	for _, opt := range opts {
 		if opt != nil {
@@ -505,8 +516,16 @@ func newManyRelatedManager(db *conn.DB, instance Model, rel *ManyToManyRel, reve
 	var sourceVal any
 	if tf != nil {
 		v, err := instance.GetFieldValue(tf.Attname())
-		if err == nil && v != nil {
-			sourceVal = v
+		if err == nil {
+			if u, isNil, uerr := unwrapValue(v); uerr == nil {
+				if isNil {
+					sourceVal = nil
+				} else {
+					sourceVal = u
+				}
+			} else {
+				sourceVal = v
+			}
 		} else {
 			sourceVal = instance.PK()
 		}
@@ -544,7 +563,7 @@ func (m *ManyRelatedManager) hasPrefetchCache() bool {
 // GetQuerySet returns a QuerySet[Model] scoped to related target objects,
 // reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
 func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
-	qs := NewQuerySet[Model](m.db, m.targetModel)
+	qs := NewManager[Model](m.db, m.targetModel).GetQuerySet()
 	if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
 		qs.resultCache = append([]Model(nil), cached...)
 		qs.hasResultCache = true
@@ -563,6 +582,9 @@ func (m *ManyRelatedManager) Exclude(args ...any) *QuerySet[Model]   { return m.
 func (m *ManyRelatedManager) OrderBy(fields ...any) *QuerySet[Model] { return m.GetQuerySet().OrderBy(fields...) }
 
 func (m *ManyRelatedManager) constrainedTarget() *QuerySet[Model] {
+	if m.targetModel != nil && m.targetModel.DefaultManagerFilter != nil {
+		return nil
+	}
 	if !m.targetField.DBConstraint || m.db == nil || m.db.Features() == nil || !m.db.Features().SupportsForeignKeys() {
 		return nil
 	}
@@ -618,6 +640,9 @@ func (m *ManyRelatedManager) AddWithDefaults(ctx context.Context, throughDefault
 	if len(objs) == 0 {
 		return nil
 	}
+	if _, err := m.extractTargetIDs(m.targetField, objs); err != nil {
+		return err
+	}
 	m.removePrefetchedObjects()
 	spFalse := false
 	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
@@ -646,8 +671,16 @@ func (m *ManyRelatedManager) extractTargetIDs(targetField *ForeignKey, objs []an
 			}
 			if targetRH != nil {
 				v, err := mod.GetFieldValue(targetRH.Attname())
-				if err == nil && v != nil {
-					id = v
+				if err == nil {
+					if u, isNil, uerr := unwrapValue(v); uerr == nil {
+						if isNil {
+							id = nil
+						} else {
+							id = u
+						}
+					} else {
+						id = v
+					}
 				} else {
 					id = mod.PK()
 				}
@@ -787,6 +820,7 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 		}
 	}
 	copied := append([]any(nil), objs...)
+	m.removePrefetchedObjects()
 	spFalse := false
 	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
 		if cfg.clear {
