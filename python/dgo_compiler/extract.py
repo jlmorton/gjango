@@ -207,19 +207,34 @@ def _extract_default(value: Any) -> dict[str, Any]:
 
 def _infer_go_type_hint(field: Field) -> str:
     internal_type = field.get_internal_type()
-    if internal_type == "ArrayField" and hasattr(field, "base_field"):
+    is_array = internal_type == "ArrayField" or any(
+        cls.__name__ == "ArrayField" for cls in field.__class__.__mro__
+    )
+    if is_array and hasattr(field, "base_field"):
         base_hint = _infer_go_type_hint(field.base_field)
         return f"[]{base_hint}" if base_hint else "[]any"
     if internal_type == "GeneratedField" and getattr(field, "output_field", None) is not None:
         return _infer_go_type_hint(field.output_field)
-    if internal_type in ("ForeignKey", "OneToOneField"):
+    if (
+        internal_type in ("ForeignKey", "OneToOneField")
+        or (
+            getattr(field, "is_relation", False)
+            and (getattr(field, "many_to_one", False) or getattr(field, "one_to_one", False))
+        )
+    ):
         try:
             target = field.target_field
             if target is not None and target is not field:
                 return _infer_go_type_hint(target)
         except Exception:
             pass
-    return _INTERNAL_TYPE_GO_HINTS.get(internal_type, "")
+    hint = _INTERNAL_TYPE_GO_HINTS.get(internal_type, "")
+    if hint:
+        return hint
+    for cls in field.__class__.__mro__:
+        if cls.__name__ in _INTERNAL_TYPE_GO_HINTS:
+            return _INTERNAL_TYPE_GO_HINTS[cls.__name__]
+    return ""
 
 
 def _format_on_delete(on_delete: Any) -> str:
@@ -286,6 +301,8 @@ def _extract_relation(field: Field) -> dict[str, Any]:
         kind = "o2o"
     elif field.many_to_many:
         kind = "m2m"
+    elif getattr(field, "one_to_many", False) and not getattr(field, "concrete", True):
+        kind = "generic_relation"
     else:
         kind = "fk"
 
@@ -412,6 +429,10 @@ def _extract_field(field: Field, ctx: _CompilerContext) -> dict[str, Any]:
     generated_sql = ctx.generated_sql(field) if generated else ""
     generated_persist = bool(getattr(field, "db_persist", False)) if generated else False
 
+    is_virtual = not bool(getattr(field, "concrete", True)) and not bool(
+        getattr(field, "many_to_many", False)
+    )
+
     out: dict[str, Any] = {
         "name": name,
         "attname": attname,
@@ -428,6 +449,8 @@ def _extract_field(field: Field, ctx: _CompilerContext) -> dict[str, Any]:
         "editable": bool(field.editable),
         "has_default": has_default,
     }
+    if is_virtual:
+        out["virtual"] = True
 
     if max_length is not None:
         out["max_length"] = max_length
@@ -555,6 +578,33 @@ def _extract_constraint(
     return out
 
 
+def _extract_ordering_item(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    # OrderBy(expr, descending=...)
+    if hasattr(item, "expression") and hasattr(item, "descending"):
+        inner = _extract_ordering_item(item.expression)
+        if not inner:
+            return ""
+        if getattr(item, "descending", False) and not inner.startswith("-"):
+            return f"-{inner}"
+        return inner
+    # F("field_name")
+    if hasattr(item, "name") and isinstance(getattr(item, "name", None), str):
+        return item.name
+    # Func transforms such as Lower(F("name")) -> "name__lower"
+    src_exprs = getattr(item, "source_expressions", None)
+    if src_exprs and len(src_exprs) == 1:
+        func_name = (
+            getattr(item, "function", None) or item.__class__.__name__
+        ).lower()
+        if func_name in ("lower", "upper", "trim", "length"):
+            inner = _extract_ordering_item(src_exprs[0])
+            if inner:
+                return f"{inner}__{func_name}"
+    return ""
+
+
 def _extract_model(model: type, ctx: _CompilerContext) -> dict[str, Any]:
     meta = model._meta
     pk = meta.pk
@@ -604,7 +654,9 @@ def _extract_model(model: type, ctx: _CompilerContext) -> dict[str, Any]:
     if composite_pk_fields:
         out["composite_pk_fields"] = composite_pk_fields
     if meta.ordering:
-        out["ordering"] = [str(o) for o in meta.ordering]
+        ordering = [item for o in meta.ordering if (item := _extract_ordering_item(o))]
+        if ordering:
+            out["ordering"] = ordering
     if get_latest_by:
         out["get_latest_by"] = get_latest_by
     if order_with_respect_to:

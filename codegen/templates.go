@@ -193,7 +193,11 @@ func (m *{{ .StructName }}) SetFieldValue(attname string, val any) error {
 		m.{{ .GoName }} = types.Some[any](val)
 		return nil
 		{{- else }}
+		{{- if .SliceElemGoType }}
+		v, err := _dgoToSlice[{{ .SliceElemGoType }}](val, {{ if .ElemConvertFunc }}{{ .ElemConvertFunc }}{{ else }}nil{{ end }})
+		{{- else }}
 		v, err := {{ .ConvertFunc }}(val)
+		{{- end }}
 		if err != nil {
 			return err
 		}
@@ -210,7 +214,11 @@ func (m *{{ .StructName }}) SetFieldValue(attname string, val any) error {
 			m.{{ .GoName }} = zero
 			return nil
 		}
+		{{- if .SliceElemGoType }}
+		v, err := _dgoToSlice[{{ .SliceElemGoType }}](val, {{ if .ElemConvertFunc }}{{ .ElemConvertFunc }}{{ else }}nil{{ end }})
+		{{- else }}
 		v, err := {{ .ConvertFunc }}(val)
+		{{- end }}
 		if err != nil {
 			return err
 		}

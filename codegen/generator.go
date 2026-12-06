@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/go-django-orm/go-django-orm/db/types"
 	"github.com/go-django-orm/go-django-orm/ir"
 )
 
@@ -145,16 +146,18 @@ type modelData struct {
 }
 
 type structFieldData struct {
-	IRName      string
-	Attname     string
-	GoName      string
-	GoType      string
-	BaseGoType  string
-	IsNull      bool
-	IsRelation  bool
-	ConvertFunc string
-	Comment     string
-	SwitchCases []string
+	IRName          string
+	Attname         string
+	GoName          string
+	GoType          string
+	BaseGoType      string
+	SliceElemGoType string
+	ElemConvertFunc string
+	IsNull          bool
+	IsRelation      bool
+	ConvertFunc     string
+	Comment         string
+	SwitchCases     []string
 }
 
 type fieldExprData struct {
@@ -249,6 +252,7 @@ type helperUsage struct {
 	convDuration  bool
 	convDecimal   bool
 	convUUID      bool
+	convSlice     bool
 	mustDecimal   bool
 	mustUUID      bool
 	mustDate      bool
@@ -270,6 +274,7 @@ func (h *helperUsage) merge(o helperUsage) {
 	h.convDuration = h.convDuration || o.convDuration
 	h.convDecimal = h.convDecimal || o.convDecimal
 	h.convUUID = h.convUUID || o.convUUID
+	h.convSlice = h.convSlice || o.convSlice
 	h.mustDecimal = h.mustDecimal || o.mustDecimal
 	h.mustUUID = h.mustUUID || o.mustUUID
 	h.mustDate = h.mustDate || o.mustDate
@@ -492,9 +497,10 @@ func renderAll(schema *ir.SchemaIR, opts Options) (map[string][]byte, string, er
 
 		// Multiple apps in SinglePackage mode: <app>_models_gen.go per app + models_gen.go coordinator.
 		var regFuncs []string
+		usedRegFuncs := make(map[string]bool)
 		var allBuiltins []builtinDefaultData
 		for _, app := range orderedApps {
-			regFnName := "register" + toPascalCase(app.Label) + "Models"
+			regFnName := allocUniqueName(usedRegFuncs, "register"+toPascalCase(app.Label)+"Models")
 			regFuncs = append(regFuncs, regFnName)
 
 			var fd fileData
@@ -751,6 +757,9 @@ func buildModelData(
 
 	for i := range m.Fields {
 		f := &m.Fields[i]
+		if isVirtualField(f) {
+			continue
+		}
 		isM2M := f.Relation != nil && f.Relation.Kind == "m2m"
 		isInherited := isInheritedField(rm, f)
 
@@ -776,8 +785,15 @@ func buildModelData(
 			continue
 		}
 
-		// Concrete scalar / FK / O2O / Generated field.
+		// Concrete scalar / FK / O2O / Generated / Array field.
 		baseType, convFunc, isRich := resolveFieldBaseType(f, allByLabel)
+		var sliceElemGoType, elemConvFunc string
+		if isArrayField(f) && strings.HasPrefix(baseType, "[]") && baseType != "[]byte" {
+			sliceElemGoType = strings.TrimPrefix(baseType, "[]")
+			_, elemConvFunc, _ = resolveFieldBaseType(f.BaseField, allByLabel)
+			hu.convSlice = true
+			markTypeImportsAndHelpers(sliceElemGoType, false, elemConvFunc, imps, hu)
+		}
 		markTypeImportsAndHelpers(baseType, f.Null, convFunc, imps, hu)
 
 		goType := baseType
@@ -807,16 +823,18 @@ func buildModelData(
 		}
 
 		sf := &structFieldData{
-			IRName:      f.Name,
-			Attname:     att,
-			GoName:      goName,
-			GoType:      goType,
-			BaseGoType:  baseType,
-			IsNull:      f.Null,
-			IsRelation:  f.Relation != nil,
-			ConvertFunc: convFunc,
-			Comment:     strings.Join(commentParts, "; "),
-			SwitchCases: cases,
+			IRName:          f.Name,
+			Attname:         att,
+			GoName:          goName,
+			GoType:          goType,
+			BaseGoType:      baseType,
+			SliceElemGoType: sliceElemGoType,
+			ElemConvertFunc: elemConvFunc,
+			IsNull:          f.Null,
+			IsRelation:      f.Relation != nil,
+			ConvertFunc:     convFunc,
+			Comment:         strings.Join(commentParts, "; "),
+			SwitchCases:     cases,
 		}
 		md.StructFields = append(md.StructFields, sf)
 		rm.StructFieldsByAtt[att] = sf
@@ -943,7 +961,7 @@ func buildForwardRelHelpers(
 	md := rm.Data
 	for i := range m.Fields {
 		f := &m.Fields[i]
-		if f.Relation == nil {
+		if f.Relation == nil || isVirtualField(f) {
 			continue
 		}
 		if f.Relation.Kind == "m2m" {
@@ -1042,7 +1060,7 @@ func buildReverseRelHelpers(
 	}
 	for i := range m.Fields {
 		f := &m.Fields[i]
-		if f.Relation == nil {
+		if f.Relation == nil || isVirtualField(f) {
 			continue
 		}
 		if isInheritedField(srcRM, f) {
@@ -1195,7 +1213,37 @@ func allocPkgAlias(pkgName, importPath string, imps map[string]importSpec) strin
 
 // --- Field Type & Constructor Resolution ---
 
+func isVirtualField(f *ir.FieldIR) bool {
+	if f == nil {
+		return true
+	}
+	if f.Virtual || f.InternalType == "CompositePrimaryKey" || f.InternalType == "GenericForeignKey" {
+		return true
+	}
+	if f.Relation != nil && f.Relation.Kind == "generic_relation" {
+		return true
+	}
+	if f.FieldClass == "django.contrib.contenttypes.fields.GenericRelation" {
+		return true
+	}
+	return false
+}
+
+func isArrayField(f *ir.FieldIR) bool {
+	if f == nil || f.BaseField == nil {
+		return false
+	}
+	if f.InternalType == "ArrayField" {
+		return true
+	}
+	return strings.HasPrefix(f.GoTypeHint, "[]") && f.GoTypeHint != "[]byte"
+}
+
 func resolveFieldBaseType(f *ir.FieldIR, allByLabel map[string]*resolvedModel) (baseType, convFunc string, isRich bool) {
+	if isArrayField(f) {
+		elemBase, _, _ := resolveFieldBaseType(f.BaseField, allByLabel)
+		return "[]" + elemBase, "", false
+	}
 	if f.Relation != nil && (f.Relation.Kind == "fk" || f.Relation.Kind == "o2o") {
 		targetKey := strings.ToLower(f.Relation.TargetApp + "." + f.Relation.TargetModel)
 		if targetRM, ok := allByLabel[targetKey]; ok {
@@ -1332,7 +1380,20 @@ func buildConcreteFieldExpr(
 		return buildRelFieldExpr(f, allByLabel, imps, hu), comment
 	}
 
-	fieldOpts := buildFieldOptions(f, false, imps, hu)
+	if isArrayField(f) {
+		baseExpr, _ := buildConcreteFieldExpr(f.BaseField, allByLabel, imps, hu)
+		fieldOpts := buildFieldOptions(f, false, allByLabel, imps, hu)
+		if f.ArraySize != nil && *f.ArraySize > 0 {
+			fieldOpts = append(fieldOpts, fmt.Sprintf("orm.WithArraySize(%d)", *f.ArraySize))
+		}
+		optSuffix := ""
+		if len(fieldOpts) > 0 {
+			optSuffix = ", " + strings.Join(fieldOpts, ", ")
+		}
+		return fmt.Sprintf("orm.NewArrayField(%q, %s%s)", f.Name, baseExpr, optSuffix), comment
+	}
+
+	fieldOpts := buildFieldOptions(f, false, allByLabel, imps, hu)
 	optSuffix := ""
 	if len(fieldOpts) > 0 {
 		optSuffix = ", " + strings.Join(fieldOpts, ", ")
@@ -1477,7 +1538,7 @@ func buildOutputFieldForGenerated(f *ir.FieldIR) string {
 	}
 }
 
-func buildFieldOptions(f *ir.FieldIR, isRelation bool, imps map[string]importSpec, hu *helperUsage) []string {
+func buildFieldOptions(f *ir.FieldIR, isRelation bool, allByLabel map[string]*resolvedModel, imps map[string]importSpec, hu *helperUsage) []string {
 	var opts []string
 	if f.Attname != "" && f.Attname != f.Name && (!isRelation || f.Attname != f.Name+"_id") {
 		opts = append(opts, fmt.Sprintf("orm.WithAttname(%q)", f.Attname))
@@ -1523,7 +1584,7 @@ func buildFieldOptions(f *ir.FieldIR, isRelation bool, imps map[string]importSpe
 		if f.Default.Kind == "null" {
 			opts = append(opts, "orm.WithDefault(nil)")
 		} else {
-			baseType, _, isRich := resolveFieldBaseType(f, nil)
+			baseType, _, isRich := resolveFieldBaseType(f, allByLabel)
 			if defExpr, ok := renderDefaultValueExpr(f.Default, baseType, isRich, imps, hu); ok {
 				opts = append(opts, fmt.Sprintf("orm.WithDefault(%s)", defExpr))
 			}
@@ -1586,7 +1647,7 @@ func buildRelFieldExpr(
 		relOpts = append(relOpts, "orm.WithParentLink()")
 	}
 
-	for _, fo := range buildFieldOptions(f, true, imps, hu) {
+	for _, fo := range buildFieldOptions(f, true, allByLabel, imps, hu) {
 		relOpts = append(relOpts, fmt.Sprintf("orm.WithRelFieldOption(%s)", fo))
 	}
 
@@ -1757,6 +1818,10 @@ func resolveBuiltinCallableDefault(name string) (string, bool) {
 		return "func() any { return types.DateFromTime(time.Now().UTC()) }", true
 	case "datetime.time.now":
 		return "func() any { return types.TimeFromTime(time.Now().UTC()) }", true
+	case "builtins.list":
+		return "func() any { return []any{} }", true
+	case "builtins.dict":
+		return "func() any { return map[string]any{} }", true
 	default:
 		return "", false
 	}
@@ -1767,9 +1832,183 @@ func renderDefaultValueExpr(d *ir.DefaultIR, baseType string, isRich bool, imps 
 		return "", false
 	}
 	_ = isRich
+	if d.Kind == "null" {
+		if baseType == "any" || strings.HasPrefix(baseType, "[]") {
+			return "nil", true
+		}
+		return "", false
+	}
+
+	// Strict target-type coercion so static defaults always match the generated Go struct field type.
+	switch baseType {
+	case "bool":
+		if d.Kind == "bool" {
+			if b, _ := d.Value.(bool); b {
+				return "true", true
+			}
+			return "false", true
+		}
+		return "", false
+	case "int64":
+		switch d.Kind {
+		case "int":
+			if n, ok := asInt64(d.Value); ok {
+				return fmt.Sprintf("int64(%d)", n), true
+			}
+		case "float":
+			if f, ok := asFloat64(d.Value); ok {
+				return fmt.Sprintf("int64(%d)", int64(f)), true
+			}
+		}
+		return "", false
+	case "float64":
+		switch d.Kind {
+		case "float":
+			if d.Value == nil {
+				return "", false
+			}
+			if f, ok := asFloat64(d.Value); ok {
+				return "float64(" + strconv.FormatFloat(f, 'g', -1, 64) + ")", true
+			}
+		case "int":
+			if n, ok := asInt64(d.Value); ok {
+				return fmt.Sprintf("float64(%d)", n), true
+			}
+		}
+		return "", false
+	case "string":
+		switch d.Kind {
+		case "string", "repr", "decimal", "uuid", "date", "time", "datetime":
+			s, _ := d.Value.(string)
+			return strconv.Quote(s), true
+		case "int":
+			if n, ok := asInt64(d.Value); ok {
+				return strconv.Quote(strconv.FormatInt(n, 10)), true
+			}
+		case "float":
+			if f, ok := asFloat64(d.Value); ok {
+				return strconv.Quote(strconv.FormatFloat(f, 'g', -1, 64)), true
+			}
+		case "bool":
+			b, _ := d.Value.(bool)
+			return strconv.Quote(strconv.FormatBool(b)), true
+		case "json":
+			if raw, err := json.Marshal(d.Value); err == nil {
+				return strconv.Quote(string(raw)), true
+			}
+		}
+		return "", false
+	case "types.Decimal":
+		var raw string
+		switch d.Kind {
+		case "decimal", "string":
+			raw, _ = d.Value.(string)
+		case "int":
+			if n, ok := asInt64(d.Value); ok {
+				raw = strconv.FormatInt(n, 10)
+			}
+		case "float":
+			if f, ok := asFloat64(d.Value); ok {
+				raw = strconv.FormatFloat(f, 'g', -1, 64)
+			}
+		}
+		if raw == "" {
+			return "", false
+		}
+		if _, err := types.ParseDecimal(raw); err != nil {
+			return "", false
+		}
+		hu.mustDecimal = true
+		imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
+		return fmt.Sprintf("_dgoMustDecimal(%q)", raw), true
+	case "types.UUID":
+		if d.Kind == "uuid" || d.Kind == "string" {
+			s, _ := d.Value.(string)
+			if _, err := types.ParseUUID(s); err == nil {
+				hu.mustUUID = true
+				imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
+				return fmt.Sprintf("_dgoMustUUID(%q)", s), true
+			}
+		}
+		return "", false
+	case "types.Date":
+		if d.Kind == "date" || d.Kind == "string" {
+			s, _ := d.Value.(string)
+			if _, err := types.ParseDate(s); err == nil {
+				hu.mustDate = true
+				imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
+				return fmt.Sprintf("_dgoMustDate(%q)", s), true
+			}
+		}
+		return "", false
+	case "types.Time":
+		if d.Kind == "time" || d.Kind == "string" {
+			s, _ := d.Value.(string)
+			if _, err := types.ParseTime(s); err == nil {
+				hu.mustTime = true
+				imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
+				return fmt.Sprintf("_dgoMustTime(%q)", s), true
+			}
+		}
+		return "", false
+	case "time.Time":
+		if d.Kind == "datetime" || d.Kind == "date" {
+			s, _ := d.Value.(string)
+			if s != "" {
+				hu.mustDateTime = true
+				imps["time"] = importSpec{Path: "time"}
+				return fmt.Sprintf("_dgoMustDateTime(%q)", s), true
+			}
+		}
+		return "", false
+	case "types.Duration":
+		if d.Kind == "duration" {
+			if secs, ok := asFloat64(d.Value); ok {
+				us := int64(secs * 1e6)
+				imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
+				return fmt.Sprintf("types.DurationFromMicroseconds(%d)", us), true
+			}
+		}
+		return "", false
+	case "[]byte":
+		switch d.Kind {
+		case "bytes":
+			s, _ := d.Value.(string)
+			hu.mustBase64 = true
+			return fmt.Sprintf("_dgoMustBase64(%q)", s), true
+		case "string":
+			s, _ := d.Value.(string)
+			return fmt.Sprintf("[]byte(%q)", s), true
+		}
+		return "", false
+	}
+
+	if strings.HasPrefix(baseType, "[]") {
+		if d.Kind != "json" {
+			return "", false
+		}
+		items, ok := d.Value.([]any)
+		if !ok {
+			return "", false
+		}
+		elemBase := strings.TrimPrefix(baseType, "[]")
+		if len(items) == 0 {
+			return baseType + "{}", true
+		}
+		elemExprs := make([]string, 0, len(items))
+		for _, item := range items {
+			sub := inferDefaultIRFromAny(item)
+			expr, ok := renderDefaultValueExpr(sub, elemBase, false, imps, hu)
+			if !ok {
+				return "", false
+			}
+			elemExprs = append(elemExprs, expr)
+		}
+		return fmt.Sprintf("%s{%s}", baseType, strings.Join(elemExprs, ", ")), true
+	}
+
+	// "any" (JSONField / untyped) accepts any JSON-compatible value.
 	switch d.Kind {
-	case "null":
-		return "nil", true
 	case "bool":
 		b, _ := d.Value.(bool)
 		if b {
@@ -1777,43 +2016,50 @@ func renderDefaultValueExpr(d *ir.DefaultIR, baseType string, isRich bool, imps 
 		}
 		return "false", true
 	case "int":
-		n, ok := asInt64(d.Value)
-		if !ok {
-			return "", false
+		if n, ok := asInt64(d.Value); ok {
+			return fmt.Sprintf("int64(%d)", n), true
 		}
-		if baseType == "float64" {
-			return fmt.Sprintf("float64(%d)", n), true
-		}
-		return fmt.Sprintf("int64(%d)", n), true
+		return "", false
 	case "float":
 		if d.Value == nil {
 			return "", false
 		}
-		f, ok := asFloat64(d.Value)
-		if !ok {
-			return "", false
+		if f, ok := asFloat64(d.Value); ok {
+			return "float64(" + strconv.FormatFloat(f, 'g', -1, 64) + ")", true
 		}
-		return "float64(" + strconv.FormatFloat(f, 'g', -1, 64) + ")", true
+		return "", false
 	case "string":
 		s, _ := d.Value.(string)
 		return strconv.Quote(s), true
 	case "decimal":
 		s, _ := d.Value.(string)
+		if _, err := types.ParseDecimal(s); err != nil {
+			return strconv.Quote(s), true
+		}
 		hu.mustDecimal = true
 		imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
 		return fmt.Sprintf("_dgoMustDecimal(%q)", s), true
 	case "uuid":
 		s, _ := d.Value.(string)
+		if _, err := types.ParseUUID(s); err != nil {
+			return strconv.Quote(s), true
+		}
 		hu.mustUUID = true
 		imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
 		return fmt.Sprintf("_dgoMustUUID(%q)", s), true
 	case "date":
 		s, _ := d.Value.(string)
+		if _, err := types.ParseDate(s); err != nil {
+			return strconv.Quote(s), true
+		}
 		hu.mustDate = true
 		imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
 		return fmt.Sprintf("_dgoMustDate(%q)", s), true
 	case "time":
 		s, _ := d.Value.(string)
+		if _, err := types.ParseTime(s); err != nil {
+			return strconv.Quote(s), true
+		}
 		hu.mustTime = true
 		imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
 		return fmt.Sprintf("_dgoMustTime(%q)", s), true
@@ -1823,13 +2069,12 @@ func renderDefaultValueExpr(d *ir.DefaultIR, baseType string, isRich bool, imps 
 		imps["time"] = importSpec{Path: "time"}
 		return fmt.Sprintf("_dgoMustDateTime(%q)", s), true
 	case "duration":
-		secs, ok := asFloat64(d.Value)
-		if !ok {
-			return "", false
+		if secs, ok := asFloat64(d.Value); ok {
+			us := int64(secs * 1e6)
+			imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
+			return fmt.Sprintf("types.DurationFromMicroseconds(%d)", us), true
 		}
-		us := int64(secs * 1e6)
-		imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
-		return fmt.Sprintf("types.DurationFromMicroseconds(%d)", us), true
+		return "", false
 	case "bytes":
 		s, _ := d.Value.(string)
 		hu.mustBase64 = true
@@ -1841,14 +2086,30 @@ func renderDefaultValueExpr(d *ir.DefaultIR, baseType string, isRich bool, imps 
 		}
 		hu.mustJSON = true
 		return fmt.Sprintf("_dgoMustJSON(%q)", string(raw)), true
-	case "repr":
-		s, _ := d.Value.(string)
-		if baseType == "string" {
-			return strconv.Quote(s), true
-		}
-		return "", false
 	default:
 		return "", false
+	}
+}
+
+func inferDefaultIRFromAny(v any) *ir.DefaultIR {
+	switch x := v.(type) {
+	case nil:
+		return &ir.DefaultIR{Kind: "null", Value: nil}
+	case bool:
+		return &ir.DefaultIR{Kind: "bool", Value: x}
+	case float64:
+		if float64(int64(x)) == x {
+			return &ir.DefaultIR{Kind: "int", Value: x}
+		}
+		return &ir.DefaultIR{Kind: "float", Value: x}
+	case int64:
+		return &ir.DefaultIR{Kind: "int", Value: float64(x)}
+	case int:
+		return &ir.DefaultIR{Kind: "int", Value: float64(x)}
+	case string:
+		return &ir.DefaultIR{Kind: "string", Value: x}
+	default:
+		return &ir.DefaultIR{Kind: "json", Value: v}
 	}
 }
 
@@ -2498,6 +2759,81 @@ func _dgoToUUID(val any) (types.UUID, error) {
 	default:
 		return types.UUID{}, fmt.Errorf("cannot convert %T to types.UUID", val)
 	}
+}
+`)
+	}
+
+	if hu.convSlice {
+		imps["encoding/json"] = importSpec{Path: "encoding/json"}
+		imps["fmt"] = importSpec{Path: "fmt"}
+		imps["reflect"] = importSpec{Path: "reflect"}
+		imps["strings"] = importSpec{Path: "strings"}
+		b.WriteString(`
+func _dgoToSlice[T any](val any, elemConv func(any) (T, error)) ([]T, error) {
+	if val == nil {
+		return nil, nil
+	}
+	if typed, ok := val.([]T); ok {
+		return typed, nil
+	}
+	var rawElems []any
+	switch v := val.(type) {
+	case []any:
+		rawElems = v
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil, nil
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if err := json.Unmarshal([]byte(trimmed), &rawElems); err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, fmt.Errorf("cannot convert string %q to []%T", v, *new(T))
+		}
+	case []byte:
+		trimmed := strings.TrimSpace(string(v))
+		if trimmed == "" {
+			return nil, nil
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if err := json.Unmarshal([]byte(trimmed), &rawElems); err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, fmt.Errorf("cannot convert []byte to []%T", *new(T))
+		}
+	default:
+		rv := reflect.ValueOf(val)
+		if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+			return nil, fmt.Errorf("cannot convert %T to []%T", val, *new(T))
+		}
+		rawElems = make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			rawElems[i] = rv.Index(i).Interface()
+		}
+	}
+	out := make([]T, len(rawElems))
+	for i, elem := range rawElems {
+		if elem == nil {
+			continue
+		}
+		if elemConv == nil {
+			cast, ok := elem.(T)
+			if !ok {
+				return nil, fmt.Errorf("cannot convert element %T to %T", elem, *new(T))
+			}
+			out[i] = cast
+			continue
+		}
+		conv, err := elemConv(elem)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = conv
+	}
+	return out, nil
 }
 `)
 	}

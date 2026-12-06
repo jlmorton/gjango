@@ -1071,6 +1071,7 @@ func TestAllScalarFieldPrepsAndDBTypes(t *testing.T) {
 		{orm.NewFileField("file"), "uploads/a.txt"},
 		{orm.NewFilePathField("fpath"), "/tmp/a.txt"},
 		{orm.NewGeneratedField("gen", orm.NewRawSQL("1 + 1", nil), orm.NewIntegerField(""), true), 2},
+		{orm.NewArrayField("tags", orm.NewCharField("", orm.WithMaxLength(32))), []string{"a", "b,c"}},
 	}
 
 	for _, tc := range fields {
@@ -1093,5 +1094,94 @@ func TestAllScalarFieldPrepsAndDBTypes(t *testing.T) {
 				t.Fatalf("FromDBValue error for %s: %v", tc.f.Name(), err)
 			}
 		})
+	}
+}
+
+func TestArrayFieldPostgresLiteralRoundTrip(t *testing.T) {
+	strArr := orm.NewArrayField("tags", orm.NewCharField("", orm.WithMaxLength(32)))
+	got, err := strArr.FromDBValue(`{alpha,"beta,gamma","quote\"here","",NULL}`, nil, nil)
+	if err != nil {
+		t.Fatalf("FromDBValue failed: %v", err)
+	}
+	elems, ok := got.([]any)
+	if !ok || len(elems) != 5 {
+		t.Fatalf("unexpected elements: %#v", got)
+	}
+	if elems[0] != "alpha" || elems[1] != "beta,gamma" || elems[2] != `quote"here` || elems[3] != "" || elems[4] != nil {
+		t.Fatalf("unexpected decoded values: %#v", elems)
+	}
+
+	empty, err := strArr.FromDBValue(`{}`, nil, nil)
+	if err != nil {
+		t.Fatalf("FromDBValue({}) failed: %v", err)
+	}
+	if e, ok := empty.([]any); !ok || len(e) != 0 {
+		t.Fatalf("expected empty []any, got %#v", empty)
+	}
+
+	intArr := orm.NewArrayField("nums", orm.NewIntegerField(""))
+	gotInts, err := intArr.FromDBValue(`{1,2,-3}`, nil, nil)
+	if err != nil {
+		t.Fatalf("int FromDBValue failed: %v", err)
+	}
+	intElems := gotInts.([]any)
+	if intElems[0] != int64(1) || intElems[1] != int64(2) || intElems[2] != int64(-3) {
+		t.Fatalf("unexpected int elements: %#v", intElems)
+	}
+}
+
+func TestStringTransformsInFilterAndOrderBy(t *testing.T) {
+	b := sqlite3.New()
+	db, err := conn.Open("default", b, ":memory:")
+	if err != nil {
+		t.Fatalf("conn.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	reg := orm.NewRegistry()
+	meta := &orm.ModelMeta{
+		AppLabel:   "testapp",
+		ModelName:  "tag",
+		ObjectName: "Tag",
+		DBTable:    "testapp_tag",
+		Ordering:   []string{"name__lower"},
+		LocalFields: []orm.Field{
+			orm.NewAutoField("id", orm.WithPrimaryKey()),
+			orm.NewCharField("name", orm.WithMaxLength(64)),
+		},
+		New: func() orm.Model { return nil },
+	}
+	meta.New = func() orm.Model { return orm.NewDynamicModel(meta) }
+	if err := reg.Register(meta); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := reg.Finalize(); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	ctx := context.Background()
+	if err := orm.CreateSchema(ctx, db, reg); err != nil {
+		t.Fatalf("CreateSchema: %v", err)
+	}
+	for _, n := range []string{"beta", "Alpha", "  gamma  "} {
+		m := meta.New()
+		_ = m.SetFieldValue("name", n)
+		if err := orm.Save(ctx, db, m); err != nil {
+			t.Fatalf("Save %q: %v", n, err)
+		}
+	}
+	items, err := orm.NewQuerySet[orm.Model](db, meta).List(ctx)
+	if err != nil {
+		t.Fatalf("List with name__lower ordering: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 items, got %d", len(items))
+	}
+	first, _ := items[0].GetFieldValue("name")
+	if first != "  gamma  " {
+		t.Fatalf("expected '  gamma  ' first when ordered by lower, got %v", first)
+	}
+	trimmed, err := orm.NewQuerySet[orm.Model](db, meta).Filter(orm.KV{"name__trim": "gamma"}).Count(ctx)
+	if err != nil || trimmed != 1 {
+		t.Fatalf("Filter name__trim failed: count=%d err=%v", trimmed, err)
 	}
 }
