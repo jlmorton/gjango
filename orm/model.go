@@ -939,6 +939,12 @@ func Equal(a, b Model) bool {
 }
 
 func normalizePKForCompare(v any) any {
+	if u, isNil, err := unwrapValue(v); err == nil {
+		if isNil {
+			return nil
+		}
+		v = u
+	}
 	switch x := v.(type) {
 	case int:
 		return int64(x)

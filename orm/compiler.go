@@ -723,21 +723,38 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 	}
 	var parts []string
 	var params []any
+	var firstCompiler *SQLCompiler
 	useParens := c.Backend != nil && c.Backend.Features().SupportsParenthesesInCompound()
-	for _, sub := range q.CombinedQueries {
-		sc := NewSQLCompiler(sub, c.Backend)
+	for idx, sub := range q.CombinedQueries {
+		subQ := sub.Clone()
+		supportsSliceOrder := c.Backend != nil && c.Backend.Features().SupportsSlicingOrderingInCompound()
+		if !subQ.IsSliced() && !supportsSliceOrder {
+			subQ.ClearOrdering(true, true)
+		}
+		sc := NewSQLCompiler(subQ, c.Backend)
 		sc.ParamOffset = c.ParamCount
 		sc.ParamCount = c.ParamCount
-		sqlStr, p, err := sc.AsSQL(true, false)
+		sqlStr, p, err := sc.AsSQL(true, idx == 0)
 		if err == dberr.ErrEmptyResultSet {
+			if op == "INTERSECT" || op == "INTERSECT ALL" {
+				return "", nil, dberr.ErrEmptyResultSet
+			}
+			if (op == "EXCEPT" || op == "EXCEPT ALL") && idx == 0 {
+				return "", nil, dberr.ErrEmptyResultSet
+			}
 			continue
 		}
 		if err != nil {
 			return "", nil, err
 		}
+		if firstCompiler == nil {
+			firstCompiler = sc
+		}
 		c.ParamCount = sc.ParamCount
 		if useParens {
 			parts = append(parts, "("+sqlStr+")")
+		} else if subQ.IsSliced() && !supportsSliceOrder {
+			parts = append(parts, "SELECT * FROM ("+sqlStr+")")
 		} else {
 			parts = append(parts, sqlStr)
 		}
@@ -746,11 +763,32 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 	if len(parts) == 0 {
 		return "", nil, dberr.ErrEmptyResultSet
 	}
+	if firstCompiler != nil {
+		c.Select = firstCompiler.Select
+		c.KlassInfo = firstCompiler.KlassInfo
+		c.Annotations = firstCompiler.Annotations
+		c.ColCount = firstCompiler.ColCount
+	}
 	combined := strings.Join(parts, " "+op+" ")
-	if ob, err := c.GetOrderBy(); err == nil && len(ob) > 0 {
+	if ob, err := c.GetOrderBy(); err != nil {
+		return "", nil, err
+	} else if len(ob) > 0 {
 		obSQLs := make([]string, 0, len(ob))
 		for _, o := range ob {
-			obSQLs = append(obSQLs, o.SQL)
+			s := o.SQL
+			// Compound queries cannot reference table-qualified columns in trailing ORDER BY on SQLite/standard SQL.
+			if c.Backend == nil || c.Backend.Vendor() == "sqlite" {
+				if obExpr, ok := o.Expr.(*OrderBy); ok {
+					if col, ok := obExpr.Expr.(*Col); ok && col.Target != nil {
+						dir := "ASC"
+						if obExpr.Descending {
+							dir = "DESC"
+						}
+						s = c.Backend.Operations().QuoteName(col.Target.Column()) + " " + dir
+					}
+				}
+			}
+			obSQLs = append(obSQLs, s)
 			params = append(params, o.Params...)
 		}
 		combined += " ORDER BY " + strings.Join(obSQLs, ", ")
@@ -759,6 +797,9 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 		limit := int64(-1)
 		if q.HighMark != nil {
 			limit = *q.HighMark - q.LowMark
+			if limit < 0 {
+				limit = 0
+			}
 		}
 		if lo := c.Backend.Operations().LimitOffsetSQL(limit, q.LowMark); lo != "" {
 			combined += " " + lo

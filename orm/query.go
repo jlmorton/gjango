@@ -828,6 +828,9 @@ func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct
 		return nil, err
 	}
 	targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+	if len(joinList) > 1 {
+		q.PromoteJoins(joinList[1:])
+	}
 	if !allowJoins && len(joinList) > 1 {
 		return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
 	}
@@ -1270,7 +1273,6 @@ func (q *Query) AddOrdering(ordering ...any) error {
 func (q *Query) ClearOrdering(force bool, clearDefault bool) {
 	if force || clearDefault {
 		q.OrderBy = nil
-		q.Reversed = false
 	}
 	if clearDefault {
 		q.DefaultOrdering = false
@@ -1414,7 +1416,10 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 				}
 			}
 		}
-		targets, finalAlias, _ := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+		targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+		if len(joinList) > 1 {
+			q.PromoteJoins(joinList[1:])
+		}
 		for _, t := range targets {
 			expr, err := joinInfo.TransformFunc(t, finalAlias)
 			if err != nil {

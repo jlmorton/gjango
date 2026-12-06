@@ -434,6 +434,7 @@ func (qs *QuerySet[T]) OrderBy(fields ...any) *QuerySet[T] {
 		return cp
 	}
 	cp.query.ClearOrdering(true, len(fields) == 0)
+	cp.query.Reversed = false
 	if len(fields) > 0 {
 		if err := cp.query.AddOrdering(fields...); err != nil {
 			cp.err = err
@@ -1021,10 +1022,10 @@ func (qs *QuerySet[T]) earliest(ctx context.Context, reverse bool, fields ...str
 	}
 
 	cp := qs.clone()
+	cp.query.ClearOrdering(true, true)
 	if reverse {
 		cp.query.Reversed = !cp.query.Reversed
 	}
-	cp.query.ClearOrdering(true, true)
 	if err := cp.query.AddOrdering(orderFields...); err != nil {
 		return zero, err
 	}
