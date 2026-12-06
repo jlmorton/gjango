@@ -103,6 +103,7 @@ type ModelMeta struct {
 	RelatedObjects     []ReverseRelation
 	ReverseManyToMany  []*ManyToManyRel
 	Ordering           []string
+	OrderingExprs      []any // Optional expression ordering items (overrides Ordering when non-empty)
 	GetLatestBy        []string
 	OrderWithRespectTo string
 	UniqueTogether     [][]string
@@ -322,6 +323,8 @@ func (m *ModelMeta) GetPathToParent(parent *ModelMeta) []PathInfo {
 	var path []PathInfo
 	for _, p := range chain {
 		link := cur.Parents[p]
+		prev := cur
+		cur = p
 		if link == nil {
 			continue
 		}
@@ -332,13 +335,12 @@ func (m *ModelMeta) GetPathToParent(parent *ModelMeta) []PathInfo {
 			}
 		}
 		path = append(path, PathInfo{
-			FromOpts:     cur,
+			FromOpts:     prev,
 			ToOpts:       p,
 			TargetFields: []Field{targetField},
 			JoinField:    link,
 			Direct:       true,
 		})
-		cur = p
 	}
 	return path
 }
@@ -497,6 +499,9 @@ func (m *ModelMeta) NonPKConcreteFieldNames() map[string]struct{} {
 	}
 	allowed := make(map[string]struct{})
 	for _, f := range m.ConcreteFields {
+		if f.IsPrimaryKey() {
+			continue
+		}
 		if _, isPK := pkSet[f.Name()]; isPK {
 			continue
 		}

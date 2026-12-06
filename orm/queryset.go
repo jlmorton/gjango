@@ -643,7 +643,13 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 			return cp
 		}
 		if fr, ok := any(expr).(*FilteredRelation); ok {
-			cp.query.FilteredRelations[alias] = fr.Clone()
+			if strings.Contains(alias, ".") {
+				cp.err = dberr.NewFieldError(fmt.Sprintf("FilteredRelation doesn't support aliases with periods (got '%s').", alias), nil)
+				return cp
+			}
+			cloned := fr.CloneFilteredRelation()
+			cloned.Alias = alias
+			cp.query.FilteredRelations[alias] = cloned
 			continue
 		}
 		if err := cp.query.AddAnnotation(alias, expr); err != nil {
@@ -709,6 +715,18 @@ func (qs *QuerySet[T]) Offset(n int64) *QuerySet[T] {
 		return cp
 	}
 	return qs.Slice(n, -1)
+}
+
+// ExtraWithOrderBy adds raw SQL select expressions and extra order_by items (matching Django's QuerySet.extra(select=..., order_by=...)).
+func (qs *QuerySet[T]) ExtraWithOrderBy(selectMap map[string]string, orderBy []string, params ...any) *QuerySet[T] {
+	cp := qs.Extra(selectMap, params...)
+	if cp.err != nil {
+		return cp
+	}
+	if len(orderBy) > 0 {
+		cp.query.ExtraOrderBy = append([]string(nil), orderBy...)
+	}
+	return cp
 }
 
 // Extra adds raw SQL select expressions to the QuerySet (matching Django's QuerySet.extra(select=...)).
@@ -2988,9 +3006,24 @@ func (v *ValuesQuerySet) Get(ctx context.Context, args ...any) (map[string]any, 
 	return items[0], nil
 }
 
+// Update performs a bulk SQL UPDATE on all rows matching the underlying QuerySet.
+func (v *ValuesQuerySet) Update(ctx context.Context, updates KV) (int64, error) {
+	return v.base.Update(ctx, updates)
+}
+
 // First returns the first row map or nil if empty.
 func (v *ValuesQuerySet) First(ctx context.Context) (map[string]any, error) {
-	items, err := v.Limit(1).Maps(ctx)
+	if v.base.err != nil {
+		return nil, v.base.err
+	}
+	ordered := v
+	if !v.base.query.HasOrdering() {
+		if v.base.query.GroupByAll || len(v.base.query.GroupBy) > 0 {
+			return nil, dberr.NewFieldError("Cannot use QuerySet.First() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
+		}
+		ordered = v.OrderBy("pk")
+	}
+	items, err := ordered.Limit(1).Maps(ctx)
 	if err != nil || len(items) == 0 {
 		return nil, err
 	}
@@ -2999,7 +3032,19 @@ func (v *ValuesQuerySet) First(ctx context.Context) (map[string]any, error) {
 
 // Last returns the last row map or nil if empty.
 func (v *ValuesQuerySet) Last(ctx context.Context) (map[string]any, error) {
-	items, err := v.Reverse().Limit(1).Maps(ctx)
+	if v.base.err != nil {
+		return nil, v.base.err
+	}
+	var ordered *ValuesQuerySet
+	if v.base.query.HasOrdering() {
+		ordered = v.Reverse()
+	} else {
+		if v.base.query.GroupByAll || len(v.base.query.GroupBy) > 0 {
+			return nil, dberr.NewFieldError("Cannot use QuerySet.Last() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
+		}
+		ordered = v.OrderBy("-pk")
+	}
+	items, err := ordered.Limit(1).Maps(ctx)
 	if err != nil || len(items) == 0 {
 		return nil, err
 	}

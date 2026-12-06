@@ -33,6 +33,7 @@ type ModelState struct {
 	PendingExprs           map[string]Expression
 	Annotations            map[string]any
 	Extra                  map[string]any
+	UpdateFields           []string
 }
 
 // SetExtra stores an extra() select value on the instance state.
@@ -312,13 +313,18 @@ func (d *DynamicModel) SetPK(val any) error {
 
 // --- Save Options & Logic ---
 
+// ModelBaseMeta is a sentinel ModelMeta representing django.db.models.Model
+// for WithForceInsertParents (matching Django's force_insert=(models.Model,)).
+var ModelBaseMeta = &ModelMeta{ObjectName: "Model"}
+
 type saveConfig struct {
-	forceInsert  bool
-	forceUpdate  bool
-	updateFields []string
-	hasUpdateSet bool
-	raw          bool
-	using        string
+	forceInsertSet bool
+	forceInsertVal any
+	forceUpdate    bool
+	updateFields   []string
+	hasUpdateSet   bool
+	raw            bool
+	using          string
 }
 
 // SaveOption configures Save and SaveBase.
@@ -326,7 +332,28 @@ type SaveOption func(*saveConfig)
 
 // WithForceInsert forces Save to perform an INSERT rather than attempting UPDATE.
 func WithForceInsert() SaveOption {
-	return func(c *saveConfig) { c.forceInsert = true }
+	return func(c *saveConfig) {
+		c.forceInsertSet = true
+		c.forceInsertVal = true
+	}
+}
+
+// WithForceInsertParents configures Django's force_insert=(Parent1, Parent2, ...) tuple semantics.
+// Passing no metas corresponds to force_insert=() (do not force insert).
+func WithForceInsertParents(metas ...*ModelMeta) SaveOption {
+	return func(c *saveConfig) {
+		c.forceInsertSet = true
+		c.forceInsertVal = metas
+	}
+}
+
+// WithForceInsertValue configures force_insert with an arbitrary value (bool, []*ModelMeta, or []any)
+// and validates it according to Django's _validate_force_insert rules.
+func WithForceInsertValue(val any) SaveOption {
+	return func(c *saveConfig) {
+		c.forceInsertSet = true
+		c.forceInsertVal = val
+	}
 }
 
 // WithForceUpdate forces Save to perform an UPDATE and error if 0 rows match.
@@ -382,7 +409,24 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 		}
 	}
 
-	if cfg.forceInsert && (cfg.forceUpdate || (cfg.hasUpdateSet && len(cfg.updateFields) > 0)) {
+	originMeta := model.ModelMeta()
+	concreteMeta := originMeta.GetConcreteModel()
+	state := model.State()
+	using := cfg.using
+	if using == "" {
+		using = db.Alias()
+	}
+
+	var forceInsertTargets []*ModelMeta
+	if !cfg.raw {
+		var err error
+		forceInsertTargets, err = validateForceInsert(originMeta, cfg.forceInsertSet, cfg.forceInsertVal)
+		if err != nil {
+			return err
+		}
+	}
+
+	if len(forceInsertTargets) > 0 && (cfg.forceUpdate || (cfg.hasUpdateSet && len(cfg.updateFields) > 0)) {
 		return dberr.NewFieldError("Cannot force both insert and updating in model saving.", nil)
 	}
 
@@ -392,8 +436,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 			// Empty update_fields is a no-op in Django 5.2.
 			return nil
 		}
-		meta := model.ModelMeta()
-		allowed := meta.NonPKConcreteFieldNames()
+		allowed := originMeta.NonPKConcreteFieldNames()
 		var bad []string
 		updateFieldsSet = make(map[string]struct{}, len(cfg.updateFields))
 		for _, uf := range cfg.updateFields {
@@ -412,17 +455,61 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 				nil,
 			)
 		}
+		state.UpdateFields = append([]string(nil), cfg.updateFields...)
+		defer func() { state.UpdateFields = nil }()
+
+		if !cfg.raw && len(state.DeferredFields) > 0 && using == state.DB {
+			var toRefresh []string
+			for _, f := range originMeta.ConcreteFields {
+				if !state.IsDeferred(f.Attname()) {
+					continue
+				}
+				_, byName := updateFieldsSet[f.Name()]
+				_, byAtt := updateFieldsSet[f.Attname()]
+				if !byName && !byAtt {
+					continue
+				}
+				if val, err := model.GetFieldValue(f.Attname()); err == nil && isDeferredFieldZero(val) {
+					toRefresh = append(toRefresh, f.Attname())
+				}
+			}
+			if len(toRefresh) > 0 {
+				if err := RefreshFromDB(ctx, db, model, WithRefreshFields(toRefresh...), WithFromDB(using)); err != nil {
+					return err
+				}
+			}
+		}
+	} else if !cfg.raw && len(forceInsertTargets) == 0 && len(state.DeferredFields) > 0 && using == state.DB {
+		pkSet := make(map[string]struct{})
+		for _, pf := range originMeta.PKFields() {
+			pkSet[pf.Attname()] = struct{}{}
+		}
+		var loaded []string
+		for _, f := range originMeta.ConcreteFields {
+			if f.IsPrimaryKey() || f.IsGenerated() || f.IsManyToMany() {
+				continue
+			}
+			if _, isPK := pkSet[f.Attname()]; isPK {
+				continue
+			}
+			if !state.IsDeferred(f.Attname()) {
+				loaded = append(loaded, f.Attname())
+			} else if val, err := model.GetFieldValue(f.Attname()); err == nil && !isDeferredFieldZero(val) {
+				loaded = append(loaded, f.Attname())
+			}
+		}
+		if len(loaded) > 0 {
+			updateFieldsSet = make(map[string]struct{}, len(loaded))
+			for _, lf := range loaded {
+				updateFieldsSet[lf] = struct{}{}
+			}
+			state.UpdateFields = loaded
+			defer func() { state.UpdateFields = nil }()
+		}
 	}
 
-	originMeta := model.ModelMeta()
-	concreteMeta := originMeta.GetConcreteModel()
 	if err := prepareRelatedFieldsForSave(model, concreteMeta, updateFieldsSet); err != nil {
 		return err
-	}
-	state := model.State()
-	using := cfg.using
-	if using == "" {
-		using = db.Alias()
 	}
 
 	if !concreteMeta.AutoCreated && concreteMeta.BeforeSave != nil {
@@ -436,7 +523,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 		parentInserted := false
 		if !cfg.raw && len(concreteMeta.Parents) > 0 {
 			var err error
-			parentInserted, err = saveParents(txCtx, db, model, concreteMeta, updateFieldsSet, cfg.forceInsert, make(map[*ModelMeta]bool))
+			parentInserted, err = saveParents(txCtx, db, model, concreteMeta, updateFieldsSet, forceInsertTargets, make(map[*ModelMeta]bool))
 			if err != nil {
 				return err
 			}
@@ -448,7 +535,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 			model,
 			concreteMeta,
 			cfg.raw,
-			cfg.forceInsert || parentInserted,
+			isForceInsertFor(originMeta, forceInsertTargets) || parentInserted,
 			cfg.forceUpdate,
 			originMeta.SelectOnSave,
 			updateFieldsSet,
@@ -602,17 +689,110 @@ func isFKFieldValueEmpty(tf Field, val any) bool {
 	return false
 }
 
+func validateForceInsert(originMeta *ModelMeta, set bool, val any) ([]*ModelMeta, error) {
+	if !set {
+		return nil, nil
+	}
+	switch v := val.(type) {
+	case bool:
+		if !v {
+			return nil, nil
+		}
+		return []*ModelMeta{originMeta}, nil
+	case []*ModelMeta:
+		for _, m := range v {
+			if m == nil {
+				return nil, dberr.NewFieldError("Invalid force_insert member. <nil> must be a model subclass.", nil)
+			}
+			if !isMetaSubclass(originMeta, m) {
+				return nil, dberr.NewFieldError(fmt.Sprintf("Invalid force_insert member. %s must be a base of %s.", m.ObjectName, originMeta.ObjectName), nil)
+			}
+		}
+		return v, nil
+	case []any:
+		out := make([]*ModelMeta, 0, len(v))
+		for _, member := range v {
+			mm, ok := member.(*ModelMeta)
+			if !ok || mm == nil {
+				return nil, dberr.NewFieldError(fmt.Sprintf("Invalid force_insert member. %T must be a model subclass.", member), nil)
+			}
+			if !isMetaSubclass(originMeta, mm) {
+				return nil, dberr.NewFieldError(fmt.Sprintf("Invalid force_insert member. %s must be a base of %s.", mm.ObjectName, originMeta.ObjectName), nil)
+			}
+			out = append(out, mm)
+		}
+		return out, nil
+	default:
+		return nil, dberr.NewFieldError("force_insert must be a bool or tuple.", nil)
+	}
+}
+
+func isMetaSubclass(cls, base *ModelMeta) bool {
+	if cls == nil || base == nil {
+		return false
+	}
+	if base == ModelBaseMeta || cls == base {
+		return true
+	}
+	if cls.Proxy && cls.ProxyForModel != nil && isMetaSubclass(cls.ProxyForModel, base) {
+		return true
+	}
+	for p := range cls.Parents {
+		if isMetaSubclass(p, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func isForceInsertFor(meta *ModelMeta, targets []*ModelMeta) bool {
+	for _, t := range targets {
+		if isMetaSubclass(meta, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeferredFieldZero(val any) bool {
+	if val == nil {
+		return true
+	}
+	if empty, isNull := isNullWrapperEmpty(val); isNull {
+		return empty
+	}
+	return reflect.ValueOf(val).IsZero()
+}
+
 func saveParents(
 	ctx context.Context,
 	db *conn.DB,
 	model Model,
 	meta *ModelMeta,
 	updateFields map[string]struct{},
-	forceInsert bool,
+	forceInsertTargets []*ModelMeta,
 	updatedParents map[*ModelMeta]bool,
 ) (bool, error) {
 	inserted := false
-	for _, parent := range meta.orderedParents() {
+	parents := meta.orderedParents()
+	if len(parents) > 1 {
+		// Process parents whose link field already carries an explicit PK value first
+		// (e.g., diamond MTI where pk sets one parent link and others inherit from shared ancestor).
+		var withLink, withoutLink []*ModelMeta
+		for _, p := range parents {
+			link := meta.Parents[p]
+			if link != nil {
+				linkVal, _ := model.GetFieldValue(link.Attname())
+				if isValueSetForPK(link, linkVal) {
+					withLink = append(withLink, p)
+					continue
+				}
+			}
+			withoutLink = append(withoutLink, p)
+		}
+		parents = append(withLink, withoutLink...)
+	}
+	for _, parent := range parents {
 		link := meta.Parents[parent]
 		if link != nil && parent.PK != nil {
 			parentPK, _ := model.GetFieldValue(parent.PK.Attname())
@@ -624,11 +804,11 @@ func saveParents(
 			}
 		}
 		if prevUpdated, seen := updatedParents[parent]; !seen {
-			parentInserted, err := saveParents(ctx, db, model, parent, updateFields, forceInsert, updatedParents)
+			parentInserted, err := saveParents(ctx, db, model, parent, updateFields, forceInsertTargets, updatedParents)
 			if err != nil {
 				return false, err
 			}
-			updated, err := saveTable(ctx, db, model, parent, false, parentInserted || forceInsert, false, parent.SelectOnSave, updateFields)
+			updated, err := saveTable(ctx, db, model, parent, false, parentInserted || isForceInsertFor(parent, forceInsertTargets), false, parent.SelectOnSave, updateFields)
 			if err != nil {
 				return false, err
 			}
@@ -893,6 +1073,29 @@ func isModelPKSet(model Model, meta *ModelMeta) bool {
 	return true
 }
 
+func isAutoFieldOrParentLink(f Field) bool {
+	seen := make(map[Field]struct{})
+	for cur := f; cur != nil; {
+		if cur.IsAutoField() {
+			return true
+		}
+		if _, ok := seen[cur]; ok {
+			return false
+		}
+		seen[cur] = struct{}{}
+		rf, ok := cur.(RelatedField)
+		if !ok {
+			return false
+		}
+		targets := rf.ForeignRelatedFields()
+		if len(targets) != 1 {
+			return false
+		}
+		cur = targets[0]
+	}
+	return false
+}
+
 func isValueSetForPK(f Field, val any) bool {
 	if val == nil {
 		return false
@@ -907,8 +1110,8 @@ func isValueSetForPK(f Field, val any) bool {
 		}
 		rv = rv.Elem()
 	}
-	// For AutoField / integer PKs in Go, 0 means unset (autoincrement).
-	if f != nil && f.IsAutoField() {
+	// For AutoField / parent-link integer PKs in Go, 0 means unset (autoincrement).
+	if isAutoFieldOrParentLink(f) {
 		switch rv.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			return rv.Int() != 0

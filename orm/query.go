@@ -42,6 +42,7 @@ type Query struct {
 	AnnotationMask     map[string]bool
 	ExtraSelect        map[string]ExtraSelectItem
 	ExtraSelectOrder   []string
+	ExtraOrderBy       []string
 	Select             []Expression
 	DefaultCols        bool
 	AliasCols          bool
@@ -158,6 +159,7 @@ func (q *Query) Clone() *Query {
 		cp.ExtraSelect[k] = ExtraSelectItem{SQL: v.SQL, Params: append([]any(nil), v.Params...)}
 	}
 	cp.ExtraSelectOrder = append([]string(nil), q.ExtraSelectOrder...)
+	cp.ExtraOrderBy = append([]string(nil), q.ExtraOrderBy...)
 	cp.Select = make([]Expression, len(q.Select))
 	for i, s := range q.Select {
 		cp.Select[i] = s.Clone()
@@ -191,7 +193,7 @@ func (q *Query) Clone() *Query {
 	cp.ValuesSelect = append([]string(nil), q.ValuesSelect...)
 	cp.FilteredRelations = make(map[string]*FilteredRelation, len(q.FilteredRelations))
 	for k, v := range q.FilteredRelations {
-		cp.FilteredRelations[k] = v.Clone()
+		cp.FilteredRelations[k] = v.CloneFilteredRelation()
 	}
 	cp.ForUpdateOf = append([]string(nil), q.ForUpdateOf...)
 	cp.CombinedQueries = make([]*Query, len(q.CombinedQueries))
@@ -989,15 +991,29 @@ func (q *Query) TrimJoins(targets []Field, joins []string, path []PathInfo) ([]F
 	return outTargets, outJoins[len(outJoins)-1], outJoins
 }
 
+// hasJoinedColumn reports whether expr or any sub-expression references a joined table alias.
+func hasJoinedColumn(expr Expression, aliasMap map[string]TableOrJoin) bool {
+	if expr == nil {
+		return false
+	}
+	if col, ok := expr.(*Col); ok {
+		if entry, exists := aliasMap[col.Alias]; exists && entry.GetJoinType() != "" {
+			return true
+		}
+	}
+	for _, sub := range expr.GetSourceExpressions() {
+		if hasJoinedColumn(sub, aliasMap) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveRef resolves an F("field") or F("rel__field") or annotation reference.
 func (q *Query) ResolveRef(name string, allowJoins bool, reuse map[string]struct{}, summarize bool) (Expression, error) {
 	if ann, ok := q.Annotations[name]; ok {
-		if !allowJoins {
-			for _, col := range ann.GetGroupByCols() {
-				if entry, ok := q.AliasMap[col.Alias]; ok && entry.GetJoinType() != "" {
-					return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
-				}
-			}
+		if !allowJoins && hasJoinedColumn(ann, q.AliasMap) {
+			return nil, dberr.NewFieldError("Joined field references are not permitted in this query", nil)
 		}
 		if summarize {
 			return NewRef(name, ann), nil
@@ -1804,6 +1820,7 @@ func (q *Query) AddOrdering(ordering ...any) error {
 func (q *Query) ClearOrdering(force bool, clearDefault bool) {
 	if force || clearDefault {
 		q.OrderBy = nil
+		q.ExtraOrderBy = nil
 	}
 	if clearDefault {
 		q.DefaultOrdering = false
@@ -1836,10 +1853,10 @@ func (q *Query) HasOrdering() bool {
 	if q.IsEmpty() {
 		return true
 	}
-	if len(q.OrderBy) > 0 {
+	if len(q.OrderBy) > 0 || len(q.ExtraOrderBy) > 0 {
 		return true
 	}
-	if q.DefaultOrdering && q.Model != nil && len(q.Model.Ordering) > 0 && !q.GroupByAll && len(q.GroupBy) == 0 {
+	if q.DefaultOrdering && q.Model != nil && (len(q.Model.Ordering) > 0 || len(q.Model.OrderingExprs) > 0) && !q.GroupByAll && len(q.GroupBy) == 0 {
 		return true
 	}
 	return false

@@ -53,7 +53,7 @@ func init() {
 	for _, name := range []string{
 		"year", "iso_year", "month", "day", "week", "week_day", "iso_week_day", "quarter",
 		"hour", "minute", "second", "date", "time",
-		"lower", "upper", "trim", "length",
+		"lower", "upper", "trim", "length", "abs",
 	} {
 		n := name
 		RegisterTransform(n, func(lhs Expression) *Transform {
@@ -1028,6 +1028,8 @@ func (t *Transform) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		return fmt.Sprintf("TRIM(%s)", lhsSQL), lhsParams, nil
 	case "length":
 		return fmt.Sprintf("LENGTH(%s)", lhsSQL), lhsParams, nil
+	case "abs":
+		return fmt.Sprintf("ABS(%s)", lhsSQL), lhsParams, nil
 	case "date":
 		sqlStr, params, err = ops.DatetimeCastDateSQL(lhsSQL, lhsParams, t.TZName)
 	case "time":

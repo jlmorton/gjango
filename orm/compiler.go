@@ -148,7 +148,7 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 	var klassInfo *KlassInfo
 
 	if q.DefaultCols && meta != nil && !q.ValuesMode {
-		cols, ki := c.getDefaultCols(meta, q.GetInitialAlias(), 0)
+		cols, ki := c.getDefaultCols(meta, q.GetInitialAlias(), "")
 		klassInfo = ki
 		seenColNames := make(map[string]struct{}, len(cols))
 		for i, col := range cols {
@@ -168,7 +168,7 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 			})
 		}
 		if q.SelectRelatedAll || len(q.SelectRelated) > 0 {
-			c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, &items, klassInfo)
+			c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, "", &items, klassInfo)
 		}
 	} else {
 		for i, expr := range q.Select {
@@ -221,12 +221,22 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 	return items, klassInfo, annIdx, nil
 }
 
-func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, depth int) ([]*Col, *KlassInfo) {
+func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, prefix string) ([]*Col, *KlassInfo) {
 	q := c.Query
 	var cols []*Col
 	var indices []int
 	onlyFields, isDefer := q.DeferredLoading.Fields, q.DeferredLoading.ExistingIsDefer
 	hasDeferredConfig := len(onlyFields) > 0
+
+	hasPrefixOnly := prefix == ""
+	if hasDeferredConfig && !isDefer && prefix != "" {
+		for k := range onlyFields {
+			if strings.HasPrefix(k, prefix) {
+				hasPrefixOnly = true
+				break
+			}
+		}
+	}
 
 	pkNames := make(map[string]struct{})
 	for _, pkf := range meta.PKFields() {
@@ -235,11 +245,22 @@ func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, depth int) (
 	}
 
 	localAlias := alias
-	for idx, f := range meta.ConcreteFields {
-		if hasDeferredConfig && depth == 0 {
-			_, inSet := onlyFields[f.Name()]
+	for _, f := range meta.ConcreteFields {
+		if hasDeferredConfig && (isDefer || hasPrefixOnly) {
+			nameKey := prefix + f.Name()
+			attKey := prefix + f.Attname()
+			_, inSet := onlyFields[nameKey]
 			if !inSet {
-				_, inSet = onlyFields[f.Attname()]
+				_, inSet = onlyFields[attKey]
+			}
+			if !inSet && !isDefer && f.IsRelation() {
+				relPrefix := nameKey + LookupSep
+				for k := range onlyFields {
+					if strings.HasPrefix(k, relPrefix) {
+						inSet = true
+						break
+					}
+				}
 			}
 			_, isPK := pkNames[f.Name()]
 			if isDefer && inSet && !isPK {
@@ -270,7 +291,7 @@ func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, depth int) (
 			colAlias = curAlias
 		}
 		cols = append(cols, f.GetCol(colAlias))
-		indices = append(indices, idx)
+		indices = append(indices, len(cols)-1)
 	}
 	ki := &KlassInfo{
 		Model:        meta,
@@ -285,6 +306,7 @@ func (c *SQLCompiler) appendSelectRelated(
 	relMap map[string]any,
 	selectAll bool,
 	depth int,
+	prefix string,
 	items *[]SelectItem,
 	parentKlass *KlassInfo,
 ) {
@@ -337,7 +359,8 @@ func (c *SQLCompiler) appendSelectRelated(
 		}
 		targetAlias := c.Query.Join(join, nil)
 		startIdx := len(*items)
-		cols, childKI := c.getDefaultCols(fk.TargetMeta, targetAlias, depth+1)
+		nextPrefix := prefix + fk.Name() + LookupSep
+		cols, childKI := c.getDefaultCols(fk.TargetMeta, targetAlias, nextPrefix)
 		childKI.Field = f
 		childKI.SelectFields = make([]int, len(cols))
 		for i, col := range cols {
@@ -349,20 +372,30 @@ func (c *SQLCompiler) appendSelectRelated(
 		}
 		parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
 		if selectAll || len(subMap) > 0 {
-			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, items, childKI)
+			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, nextPrefix, items, childKI)
 		}
 	}
 }
 
-// GetOrderBy compiles the ORDER BY expressions from Query.OrderBy or ModelMeta.Ordering.
+// GetOrderBy compiles the ORDER BY expressions from Query.OrderBy, ExtraOrderBy, or ModelMeta.Ordering.
 func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 	q := c.Query
 	var rawOrdering []any
+	isExtraOrderBy := false
 	if len(q.OrderBy) > 0 {
 		rawOrdering = q.OrderBy
-	} else if q.DefaultOrdering && q.Model != nil && len(q.Model.Ordering) > 0 {
-		for _, o := range q.Model.Ordering {
+	} else if len(q.ExtraOrderBy) > 0 {
+		isExtraOrderBy = true
+		for _, o := range q.ExtraOrderBy {
 			rawOrdering = append(rawOrdering, o)
+		}
+	} else if q.DefaultOrdering && q.Model != nil && !q.GroupByAll && len(q.GroupBy) == 0 {
+		if len(q.Model.OrderingExprs) > 0 {
+			rawOrdering = q.Model.OrderingExprs
+		} else if len(q.Model.Ordering) > 0 {
+			for _, o := range q.Model.Ordering {
+				rawOrdering = append(rawOrdering, o)
+			}
 		}
 	}
 	if len(rawOrdering) == 0 {
@@ -370,6 +403,62 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 	}
 
 	var result []OrderByItem
+	seenExprs := make(map[string]struct{})
+	appendItem := func(item OrderByItem) {
+		if item.SQL == "" {
+			return
+		}
+		if item.Expr != nil {
+			key := stripOrderByDirection(item.SQL) + "|" + fmt.Sprintf("%v", item.Params)
+			if _, seen := seenExprs[key]; seen {
+				return
+			}
+			seenExprs[key] = struct{}{}
+		}
+		result = append(result, item)
+	}
+
+	if isExtraOrderBy {
+		qn := c.Backend.Operations().QuoteName
+		for _, item := range rawOrdering {
+			s, _ := item.(string)
+			if s == "" {
+				continue
+			}
+			desc := false
+			name := s
+			if strings.HasPrefix(name, "-") {
+				desc = true
+				name = name[1:]
+			} else if strings.HasPrefix(name, "+") {
+				name = name[1:]
+			}
+			if q.Reversed {
+				desc = !desc
+			}
+			dir := "ASC"
+			if desc {
+				dir = "DESC"
+			}
+			var colSQL string
+			if _, isExtra := q.ExtraSelect[name]; isExtra {
+				colSQL = qn(name)
+			} else if dot := strings.IndexByte(name, '.'); dot > 0 {
+				colSQL = qn(name[:dot]) + "." + qn(name[dot+1:])
+			} else {
+				colSQL = qn(name)
+			}
+			raw := NewRawSQL(colSQL, nil)
+			ob := NewOrderBy(raw, desc)
+			appendItem(OrderByItem{
+				Expr:       ob,
+				SQL:        fmt.Sprintf("%s %s", colSQL, dir),
+				Descending: desc,
+			})
+		}
+		return result, nil
+	}
+
 	for _, item := range rawOrdering {
 		switch v := item.(type) {
 		case string:
@@ -378,7 +467,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				if c.Backend != nil {
 					randSQL = c.Backend.Operations().RandomFunctionSQL()
 				}
-				result = append(result, OrderByItem{
+				appendItem(OrderByItem{
 					SQL: randSQL,
 				})
 				continue
@@ -394,27 +483,59 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if q.Reversed {
 				desc = !desc
 			}
-			var resolved Expression
 			if ann, ok := q.Annotations[fieldPath]; ok {
-				resolved = NewRef(fieldPath, ann)
-			} else {
-				var err error
-				resolved, err = q.ResolveRef(fieldPath, true, nil, false)
+				ob := NewOrderBy(NewRef(fieldPath, ann), desc)
+				sqlStr, params, err := c.Compile(ob)
 				if err != nil {
 					return nil, err
 				}
+				appendItem(OrderByItem{
+					Expr:       ob,
+					SQL:        sqlStr,
+					Params:     params,
+					Descending: desc,
+				})
+				continue
 			}
-			ob := NewOrderBy(resolved, desc)
-			sqlStr, params, err := c.Compile(ob)
+			if _, ok := q.ExtraSelect[fieldPath]; ok {
+				qn := c.Backend.Operations().QuoteName
+				ob := NewOrderBy(NewRawSQL(qn(fieldPath), nil), desc)
+				sqlStr, params, err := c.Compile(ob)
+				if err != nil {
+					return nil, err
+				}
+				appendItem(OrderByItem{
+					Expr:       ob,
+					SQL:        sqlStr,
+					Params:     params,
+					Descending: desc,
+				})
+				continue
+			}
+			expanded, err := c.findOrderingName(fieldPath, q.GetMeta(), q.GetInitialAlias(), !desc, nil)
 			if err != nil {
 				return nil, err
 			}
-			result = append(result, OrderByItem{
-				Expr:       ob,
-				SQL:        sqlStr,
-				Params:     params,
-				Descending: desc,
-			})
+			for _, ob := range expanded {
+				if ob == nil {
+					randSQL := "RANDOM()"
+					if c.Backend != nil {
+						randSQL = c.Backend.Operations().RandomFunctionSQL()
+					}
+					appendItem(OrderByItem{SQL: randSQL})
+					continue
+				}
+				sqlStr, params, err := c.Compile(ob)
+				if err != nil {
+					return nil, err
+				}
+				appendItem(OrderByItem{
+					Expr:       ob,
+					SQL:        sqlStr,
+					Params:     params,
+					Descending: ob.Descending,
+				})
+			}
 		case *OrderBy:
 			res, err := v.ResolveExpression(q, true, nil, false, false)
 			if err != nil {
@@ -428,7 +549,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if err != nil {
 				return nil, err
 			}
-			result = append(result, OrderByItem{
+			appendItem(OrderByItem{
 				Expr:       obRes,
 				SQL:        sqlStr,
 				Params:     params,
@@ -444,7 +565,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if err != nil {
 				return nil, err
 			}
-			result = append(result, OrderByItem{
+			appendItem(OrderByItem{
 				Expr:       ob,
 				SQL:        sqlStr,
 				Params:     params,
@@ -455,6 +576,90 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 		}
 	}
 	return result, nil
+}
+
+func stripOrderByDirection(sqlStr string) string {
+	for _, suf := range []string{" NULLS FIRST", " NULLS LAST"} {
+		sqlStr = strings.TrimSuffix(sqlStr, suf)
+	}
+	for _, suf := range []string{" ASC", " DESC"} {
+		if strings.HasSuffix(sqlStr, suf) {
+			return strings.TrimSuffix(sqlStr, suf)
+		}
+	}
+	return sqlStr
+}
+
+func (c *SQLCompiler) findOrderingName(
+	name string,
+	opts *ModelMeta,
+	alias string,
+	defaultAsc bool,
+	seen map[string]struct{},
+) ([]*OrderBy, error) {
+	q := c.Query
+	if strings.HasPrefix(name, "-") {
+		defaultAsc = !defaultAsc
+		name = name[1:]
+	} else if strings.HasPrefix(name, "+") {
+		name = name[1:]
+	}
+	if name == "?" {
+		return []*OrderBy{nil}, nil
+	}
+
+	parts := strings.Split(name, LookupSep)
+	joinInfo, err := q.SetupJoins(parts, opts, alias, nil, true)
+	if err != nil {
+		return nil, err
+	}
+
+	// If ordering directly by a relation field name (e.g. "author", not "author_id" or "pk"),
+	// inherit the target model's Meta.Ordering when defined.
+	if len(parts) > 0 && parts[len(parts)-1] != "pk" && !joinInfo.HasTransforms {
+		if rf, ok := joinInfo.FinalField.(RelatedField); ok && parts[len(parts)-1] == rf.Name() {
+			targetMeta := rf.TargetModelMeta()
+			if targetMeta != nil && (len(targetMeta.OrderingExprs) > 0 || len(targetMeta.Ordering) > 0) {
+				seenKey := fmt.Sprintf("%p:%s:%s", targetMeta, alias, rf.Name())
+				if _, already := seen[seenKey]; !already {
+					nextSeen := make(map[string]struct{}, len(seen)+1)
+					for k := range seen {
+						nextSeen[k] = struct{}{}
+					}
+					nextSeen[seenKey] = struct{}{}
+					targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
+					// Promote relation joins to LEFT OUTER if nullable so NULL FKs aren't dropped.
+					if len(joinInfo.Joins) > 1 {
+						q.PromoteJoins(joinInfo.Joins[1:])
+					}
+					var out []*OrderBy
+					if len(targetMeta.Ordering) > 0 {
+						for _, subOrd := range targetMeta.Ordering {
+							subItems, err := c.findOrderingName(subOrd, targetMeta, targetAlias, defaultAsc, nextSeen)
+							if err != nil {
+								return nil, err
+							}
+							out = append(out, subItems...)
+						}
+						return out, nil
+					}
+				}
+			}
+		}
+	}
+
+	targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+	if len(joinList) > 1 {
+		q.PromoteJoins(joinList[1:])
+	}
+	if len(targets) == 0 {
+		return nil, dberr.NewFieldError(fmt.Sprintf("ordering %q resolved to no target columns", name), nil)
+	}
+	expr, err := joinInfo.TransformFunc(targets[0], finalAlias)
+	if err != nil {
+		return nil, err
+	}
+	return []*OrderBy{NewOrderBy(expr, !defaultAsc)}, nil
 }
 
 // GetGroupBy computes GROUP BY items when aggregates or explicit GroupBy are present.
@@ -1094,6 +1299,8 @@ func (c *SQLUpdateCompiler) PreSQLSetup(ctx context.Context, exec backend.Execut
 	selQ.SelectRelated = nil
 	selQ.ClearOrdering(true, true)
 	selQ.ClearSelectClause()
+	selQ.ValuesMode = false
+	selQ.AnnotationMask = make(map[string]bool)
 	meta := selQ.GetMeta()
 	fields := []string{meta.PK.Attname()}
 	type relIdx struct {
@@ -1172,10 +1379,8 @@ func (c *SQLUpdateCompiler) AsSQL() (string, []any, error) {
 				return "", nil, dberr.NewFieldError(fmt.Sprintf("Window expressions are not allowed in update (%s)", field.Name()), nil)
 			}
 			val = res
-		} else if m, ok := val.(Model); ok {
-			if field.IsRelation() {
-				val = m.PK()
-			} else {
+		} else if _, ok := val.(Model); ok {
+			if !field.IsRelation() {
 				return "", nil, dberr.NewFieldError(fmt.Sprintf("Tried to update field %s with a model instance", field.Name()), nil)
 			}
 		}
