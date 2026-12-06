@@ -1632,6 +1632,26 @@ func (m *ModelState) GetField(name string) (*FieldState, bool) {
 		}
 	}
 	if name == "_order" && m.Options.OrderWithRespectTo != "" {
+		if targetField, ok := m.GetField(m.Options.OrderWithRespectTo); ok && targetField.Relation != nil {
+			tk, hasTK := targetField.ResolvedTargetKey(m.AppLabel, m.Name)
+			targetStr := targetField.Relation.TargetModel
+			if hasTK {
+				targetStr = tk.String()
+			}
+			return &FieldState{
+				Name:       "_order",
+				Attname:    "_order",
+				Column:     "_order",
+				Type:       "ForeignKey",
+				HasDefault: true,
+				Default:    0,
+				Relation: &RelationState{
+					Kind:        "fk",
+					TargetModel: targetStr,
+					OnDelete:    types.CASCADE,
+				},
+			}, true
+		}
 		return &FieldState{
 			Name:       "_order",
 			Attname:    "_order",
@@ -1642,6 +1662,56 @@ func (m *ModelState) GetField(name string) (*FieldState, bool) {
 		}, true
 	}
 	return nil, false
+}
+
+// Repr returns Django's ModelState representation "<ModelState: 'app.Name'>".
+func (m *ModelState) Repr() string {
+	return fmt.Sprintf("<ModelState: '%s'>", m.Label())
+}
+
+// Validate performs Django 5.2 sanity checks on ModelState fields and options.
+func (m *ModelState) Validate() error {
+	for _, f := range m.Fields {
+		if f.ORMField != nil && f.ORMField.ModelMeta() != nil {
+			return fmt.Errorf(`ModelState.fields cannot be bound to a model - "%s" is.`, f.Name)
+		}
+	}
+	for _, idx := range m.Options.Indexes {
+		if idx.Name == "" {
+			return fmt.Errorf("Indexes passed to ModelState require a name attribute. <Index: fields=%v> doesn't have one.", idx.Fields)
+		}
+	}
+	return nil
+}
+
+// Equal reports whether m and other represent equivalent model states (independent of field ordering).
+func (m *ModelState) Equal(other *ModelState) bool {
+	if m == nil || other == nil {
+		return m == other
+	}
+	if m.AppLabel != other.AppLabel || m.Name != other.Name {
+		return false
+	}
+	if !reflect.DeepEqual(m.Bases, other.Bases) || !reflect.DeepEqual(m.Managers, other.Managers) {
+		return false
+	}
+	if !reflect.DeepEqual(m.Options, other.Options) {
+		return false
+	}
+	if len(m.Fields) != len(other.Fields) {
+		return false
+	}
+	otherMap := make(map[string]FieldState, len(other.Fields))
+	for _, f := range other.Fields {
+		otherMap[f.Name] = f
+	}
+	for _, f := range m.Fields {
+		of, ok := otherMap[f.Name]
+		if !ok || !f.Equal(of) {
+			return false
+		}
+	}
+	return true
 }
 
 // PrimaryKeyField returns the primary key FieldState (or nil if none/composite).
@@ -2098,7 +2168,13 @@ func ModelStateFromORM(meta *orm.ModelMeta) *ModelState {
 		}
 	}
 	for _, idx := range meta.Indexes {
-		opts.Indexes = append(opts.Indexes, IndexStateFromORM(idx))
+		if idx.Name == "" {
+			cp := idx.Clone()
+			_ = orm.SetIndexName(meta, &cp)
+			opts.Indexes = append(opts.Indexes, IndexStateFromORM(cp))
+		} else {
+			opts.Indexes = append(opts.Indexes, IndexStateFromORM(idx))
+		}
 	}
 	for _, c := range meta.Constraints {
 		opts.Constraints = append(opts.Constraints, ConstraintStateFromORM(c))
@@ -2106,7 +2182,7 @@ func ModelStateFromORM(meta *orm.ModelMeta) *ModelState {
 
 	var fields []FieldState
 	localFields := meta.LocalFields
-	if len(localFields) == 0 {
+	if len(localFields) == 0 && !meta.Proxy {
 		localFields = meta.Fields
 	}
 	for _, f := range localFields {
@@ -2125,15 +2201,15 @@ func ModelStateFromORM(meta *orm.ModelMeta) *ModelState {
 	var bases []string
 	if len(meta.ParentOrder) > 0 {
 		for _, p := range meta.ParentOrder {
-			bases = append(bases, p.Label())
+			bases = append(bases, p.LabelLower())
 		}
 	} else if len(meta.Parents) > 0 {
 		for p := range meta.Parents {
-			bases = append(bases, p.Label())
+			bases = append(bases, p.LabelLower())
 		}
 		sort.Strings(bases)
 	} else if meta.Proxy && meta.ProxyForModel != nil {
-		bases = []string{meta.ProxyForModel.Label()}
+		bases = []string{meta.ProxyForModel.LabelLower()}
 	} else {
 		bases = []string{"models.Model"}
 	}
@@ -2292,23 +2368,31 @@ func (sa *StateApps) GetAppConfig(appLabel string) (*AppConfig, error) {
 	return ac, nil
 }
 
-// GetModels returns all rendered models, optionally filtered to appLabel (pass "" for all apps).
+// GetModels returns all rendered non-auto-created models, optionally filtered to appLabel (pass "" for all apps).
 func (sa *StateApps) GetModels(appLabel string) []*orm.ModelMeta {
 	if sa == nil || sa.Registry == nil {
 		return nil
 	}
 	all := sa.Registry.AllModels()
-	if appLabel == "" {
-		return all
-	}
 	var out []*orm.ModelMeta
 	for _, m := range all {
-		if m.AppLabel == appLabel {
-			out = append(out, m)
+		if m.AutoCreated {
+			continue
 		}
+		if appLabel != "" && m.AppLabel != appLabel {
+			continue
+		}
+		out = append(out, m)
 	}
 	return out
 }
+
+// InvalidBasesError indicates an unresolvable model inheritance base in ProjectState.Apps.
+type InvalidBasesError struct {
+	Message string
+}
+
+func (e *InvalidBasesError) Error() string { return e.Message }
 
 func buildStateApps(state *ProjectState) (*StateApps, error) {
 	reg := orm.NewRegistry()
@@ -2316,6 +2400,53 @@ func buildStateApps(state *ProjectState) (*StateApps, error) {
 
 	keys := state.SortedModelKeys()
 	metaByKey := make(map[ModelKey]*orm.ModelMeta, len(keys))
+
+	// Validate bases exist before instantiating ORM models.
+	for _, k := range keys {
+		ms := state.Models[k]
+		for _, base := range ms.Bases {
+			if base == "" || base == "models.Model" {
+				continue
+			}
+			bk := parseModelRef(ms.AppLabel, base)
+			if _, ok := state.Models[bk]; !ok {
+				return nil, &InvalidBasesError{
+					Message: fmt.Sprintf("Cannot resolve bases for [%s]", ms.Repr()),
+				}
+			}
+		}
+	}
+
+	// Validate relational lazy references against state.Models and state.RealApps.
+	var danglingMsgs []string
+	for _, k := range keys {
+		ms := state.Models[k]
+		for _, f := range ms.Fields {
+			if f.Relation == nil {
+				continue
+			}
+			if tk, ok := f.ResolvedTargetKey(ms.AppLabel, ms.Name); ok {
+				if _, inState := state.Models[tk]; !inState {
+					if _, inReal := state.RealApps[tk.App]; !inReal {
+						danglingMsgs = append(danglingMsgs, fmt.Sprintf(
+							"The field %s.%s.%s was declared with a lazy reference to '%s', but app '%s' doesn't provide model '%s'.",
+							ms.AppLabel, ms.Name, f.Name, tk.String(), tk.App, tk.Model,
+						))
+						if f.IsManyToMany() && f.Relation.Through == "" {
+							throughName := ms.Name + "_" + f.Name
+							danglingMsgs = append(danglingMsgs, fmt.Sprintf(
+								"The field %s.%s.%s was declared with a lazy reference to '%s', but app '%s' doesn't provide model '%s'.",
+								ms.AppLabel, throughName, tk.Model, tk.String(), tk.App, tk.Model,
+							))
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(danglingMsgs) > 0 {
+		return nil, dberr.NewFieldError(strings.Join(danglingMsgs, "\n"), nil)
+	}
 
 	for _, k := range keys {
 		ms := state.Models[k]
@@ -2357,7 +2488,7 @@ func buildStateApps(state *ProjectState) (*StateApps, error) {
 				var ptrField *orm.OneToOneField
 				for _, lf := range meta.LocalFields {
 					if o2o, ok := lf.(*orm.OneToOneField); ok && o2o.ParentLink {
-						if o2o.TargetModel == parentMeta.Label() || strings.EqualFold(o2o.TargetModel, parentMeta.ModelName) {
+						if strings.EqualFold(o2o.TargetModel, parentMeta.Label()) || strings.EqualFold(o2o.TargetModel, parentMeta.ModelName) {
 							ptrField = o2o
 							break
 						}
@@ -2391,10 +2522,12 @@ func resolveBaseMeta(metaByKey map[ModelKey]*orm.ModelMeta, appLabel, base strin
 
 // ProjectState represents the entire project's model state across all apps.
 type ProjectState struct {
-	Models   map[ModelKey]*ModelState
-	RealApps map[string]struct{}
+	Models    map[ModelKey]*ModelState
+	RealApps  map[string]struct{}
+	IsDelayed bool
 
-	apps *StateApps
+	apps      *StateApps
+	relations map[ModelKey]map[ModelKey]map[string]FieldState
 }
 
 // NewProjectState creates an empty ProjectState.
@@ -2411,8 +2544,9 @@ func (s *ProjectState) Clone() *ProjectState {
 		return NewProjectState()
 	}
 	cp := &ProjectState{
-		Models:   make(map[ModelKey]*ModelState, len(s.Models)),
-		RealApps: make(map[string]struct{}, len(s.RealApps)),
+		Models:    make(map[ModelKey]*ModelState, len(s.Models)),
+		RealApps:  make(map[string]struct{}, len(s.RealApps)),
+		IsDelayed: s.IsDelayed,
 	}
 	for k, v := range s.Models {
 		cp.Models[k] = v.Clone()
@@ -2423,11 +2557,144 @@ func (s *ProjectState) Clone() *ProjectState {
 	return cp
 }
 
-// ClearAppsCache invalidates the cached StateApps registry.
+// ClearAppsCache invalidates the cached StateApps registry and cached relation map.
 func (s *ProjectState) ClearAppsCache() {
 	if s != nil {
 		s.apps = nil
+		s.relations = nil
 	}
+}
+
+// HasCachedRelations reports whether ProjectState.Relations has been materialized.
+func (s *ProjectState) HasCachedRelations() bool {
+	return s != nil && s.relations != nil
+}
+
+// ReloadModel marks delayed status and invalidates the rendered StateApps cache.
+func (s *ProjectState) ReloadModel(appLabel, modelName string, delay bool) {
+	if s == nil {
+		return
+	}
+	if delay {
+		s.IsDelayed = true
+	}
+	s.apps = nil
+}
+
+// Equal reports whether s and other contain equivalent models and real apps (ignoring cached apps).
+func (s *ProjectState) Equal(other *ProjectState) bool {
+	if s == nil || other == nil {
+		return s == other
+	}
+	if len(s.RealApps) != len(other.RealApps) || len(s.Models) != len(other.Models) {
+		return false
+	}
+	for app := range s.RealApps {
+		if _, ok := other.RealApps[app]; !ok {
+			return false
+		}
+	}
+	for k, ms := range s.Models {
+		oms, ok := other.Models[k]
+		if !ok || !ms.Equal(oms) {
+			return false
+		}
+	}
+	return true
+}
+
+// Relations returns the reverse relation index mapping:
+// target ModelKey -> source ModelKey -> source field name -> FieldState.
+func (s *ProjectState) Relations() map[ModelKey]map[ModelKey]map[string]FieldState {
+	if s == nil {
+		return nil
+	}
+	if s.relations != nil {
+		return s.relations
+	}
+	rels := make(map[ModelKey]map[ModelKey]map[string]FieldState)
+
+	// Map proxy models to their concrete root model key.
+	concreteOf := make(map[ModelKey]ModelKey, len(s.Models))
+	var proxies []ModelKey
+	for k, ms := range s.Models {
+		if ms.Options.Proxy {
+			proxies = append(proxies, k)
+			cur := ms
+			seen := map[ModelKey]bool{k: true}
+			concreteKey := k
+			for cur != nil && cur.Options.Proxy && len(cur.Bases) > 0 {
+				bk := parseModelRef(cur.AppLabel, cur.Bases[0])
+				if seen[bk] {
+					break
+				}
+				seen[bk] = true
+				concreteKey = bk
+				cur = s.Models[bk]
+			}
+			concreteOf[k] = concreteKey
+		} else {
+			concreteOf[k] = k
+		}
+	}
+
+	resolveTarget := func(sourceKey ModelKey, ref string) ModelKey {
+		var tk ModelKey
+		if ref == "self" {
+			tk = sourceKey
+		} else {
+			tk = parseModelRef(sourceKey.App, ref)
+		}
+		if _, inReal := s.RealApps[tk.App]; !inReal {
+			if c, ok := concreteOf[tk]; ok {
+				return c
+			}
+		}
+		return tk
+	}
+
+	addRel := func(targetKey, sourceKey ModelKey, fieldName string, f FieldState) {
+		bySrc, ok := rels[targetKey]
+		if !ok {
+			bySrc = make(map[ModelKey]map[string]FieldState)
+			rels[targetKey] = bySrc
+		}
+		byField, ok := bySrc[sourceKey]
+		if !ok {
+			byField = make(map[string]FieldState)
+			bySrc[sourceKey] = byField
+		}
+		byField[fieldName] = f
+	}
+
+	for _, k := range s.SortedModelKeys() {
+		ms := s.Models[k]
+		if ms.Options.Proxy {
+			continue
+		}
+		for _, f := range ms.Fields {
+			if f.Relation == nil {
+				continue
+			}
+			if f.Relation.TargetModel != "" {
+				tk := resolveTarget(k, f.Relation.TargetModel)
+				addRel(tk, k, f.Name, f)
+			}
+			if f.Relation.Through != "" {
+				thk := resolveTarget(k, f.Relation.Through)
+				addRel(thk, k, f.Name, f)
+			}
+		}
+	}
+	for _, pk := range proxies {
+		if ck, ok := concreteOf[pk]; ok && ck != pk {
+			if targetMap, exists := rels[ck]; exists {
+				rels[pk] = targetMap
+			}
+		}
+	}
+	s.relations = rels
+	return s.relations
 }
 
 // Apps returns a rendered StateApps registry for this ProjectState.
@@ -2846,4 +3113,130 @@ func ProjectStateFromRegistry(reg *orm.Registry) (*ProjectState, error) {
 		ps.AddModel(ModelStateFromORM(meta))
 	}
 	return ps, nil
+}
+
+// GetRelatedModelsRecursive returns all ModelKeys that have a direct or indirect
+// relationship to meta within reg (matching Django's get_related_models_recursive).
+func GetRelatedModelsRecursive(meta *orm.ModelMeta, reg *orm.Registry) []ModelKey {
+	if meta == nil {
+		return nil
+	}
+	var all []*orm.ModelMeta
+	if reg != nil {
+		all = reg.AllModels()
+	}
+
+	directRelated := func(m *orm.ModelMeta) []*orm.ModelMeta {
+		if m == nil {
+			return nil
+		}
+		var out []*orm.ModelMeta
+		// Direct subclasses (MTI, abstract children, proxy children).
+		for _, cand := range all {
+			if cand == m {
+				continue
+			}
+			isSub := cand.ProxyForModel == m
+			if !isSub {
+				if _, ok := cand.Parents[m]; ok {
+					isSub = true
+				}
+			}
+			if !isSub {
+				for _, p := range cand.ParentOrder {
+					if p == m {
+						isSub = true
+						break
+					}
+				}
+			}
+			if isSub {
+				out = append(out, cand)
+			}
+		}
+		// Forward relations from m (including inherited parents).
+		hasSelfField := false
+		for _, f := range m.Fields {
+			switch rf := f.(type) {
+			case *orm.ForeignKey:
+				if rf.TargetMeta != nil {
+					if rf.ModelMeta() == m || rf.ModelMeta() == nil {
+						hasSelfField = true
+					}
+					out = append(out, rf.TargetMeta)
+				}
+			case *orm.OneToOneField:
+				if rf.TargetMeta != nil {
+					if rf.ModelMeta() == m || rf.ModelMeta() == nil {
+						hasSelfField = true
+					}
+					out = append(out, rf.TargetMeta)
+				}
+			}
+		}
+		for _, m2m := range m.ManyToMany {
+			if m2m.TargetMeta != nil {
+				if m2m.ModelMeta() == m || m2m.ModelMeta() == nil {
+					hasSelfField = true
+				}
+				out = append(out, m2m.TargetMeta)
+			}
+			if m2m.Through != nil {
+				if m2m.ModelMeta() == m || m2m.ModelMeta() == nil {
+					hasSelfField = true
+				}
+				out = append(out, m2m.Through)
+			}
+		}
+		// Reverse relations pointing to m.
+		for _, rr := range m.RelatedObjects {
+			if src := rr.RelatedModel(); src != nil {
+				hasSelfField = true
+				out = append(out, src)
+			}
+		}
+		for _, rm := range m.ReverseManyToMany {
+			if rm.RelatedModelMeta != nil {
+				hasSelfField = true
+				out = append(out, rm.RelatedModelMeta)
+			}
+			if rm.Through != nil {
+				hasSelfField = true
+				out = append(out, rm.Through)
+			}
+		}
+		if m.Proxy && hasSelfField && m.ConcreteModel != nil {
+			out = append(out, m.ConcreteModel)
+		}
+		return out
+	}
+
+	selfKey := NewModelKey(meta.AppLabel, meta.ModelName)
+	seen := make(map[ModelKey]struct{})
+	queue := directRelated(meta)
+	for len(queue) > 0 {
+		relMod := queue[0]
+		queue = queue[1:]
+		if relMod == nil {
+			continue
+		}
+		rk := NewModelKey(relMod.AppLabel, relMod.ModelName)
+		if _, ok := seen[rk]; ok {
+			continue
+		}
+		seen[rk] = struct{}{}
+		queue = append(queue, directRelated(relMod)...)
+	}
+	delete(seen, selfKey)
+	out := make([]ModelKey, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].App != out[j].App {
+			return out[i].App < out[j].App
+		}
+		return out[i].Model < out[j].Model
+	})
+	return out
 }
