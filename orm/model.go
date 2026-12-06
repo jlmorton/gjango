@@ -494,9 +494,14 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 	originMeta := model.ModelMeta()
 	concreteMeta := originMeta.GetConcreteModel()
 	state := model.State()
+	resolvedDB, err := resolveRoutedDB(db, db.Connections(), cfg.using, originMeta, true, model)
+	if err != nil {
+		return err
+	}
+	db = resolvedDB
 	using := cfg.using
 	if using == "" {
-		using = db.Alias()
+		using = dbAliasOrDefault(db)
 	}
 
 	var forceInsertTargets []*ModelMeta
@@ -672,6 +677,11 @@ func prepareRelatedFieldsForSave(ctx context.Context, db *conn.DB, model Model, 
 			continue
 		}
 		relMeta := relModel.ModelMeta()
+		if state.DB != "" && relModel.State().DB != "" {
+			if err := CheckRelationAllowed(model, relModel); err != nil {
+				return err
+			}
+		}
 		if !isModelPKSetForRelation(relModel, relMeta) {
 			if fk.RemoteRel != nil && !fk.RemoteRel.IsMultiple() {
 				if acc := fk.RemoteRel.AccessorName(); acc != "" {
@@ -778,6 +788,11 @@ func prepareRelatedFieldsForSave(ctx context.Context, db *conn.DB, model Model, 
 			continue
 		}
 		relMeta := relModel.ModelMeta()
+		if state.DB != "" && relModel.State().DB != "" {
+			if err := CheckRelationAllowed(model, relModel); err != nil {
+				return err
+			}
+		}
 		if !isModelPKSetForRelation(relModel, relMeta) {
 			return dberr.NewFieldError(fmt.Sprintf("save() prohibited to prevent data loss due to unsaved related object '%s'.", gfk.Name), nil)
 		}
@@ -1524,6 +1539,7 @@ func RefreshFromDBBase(ctx context.Context, db *conn.DB, model Model, opts ...Re
 		}
 	} else {
 		dbInstanceQS = NewQuerySet[Model](db, meta)
+		dbInstanceQS.hintInstance = model
 		if cfg.fromDB != "" {
 			dbInstanceQS = dbInstanceQS.Using(cfg.fromDB)
 		}

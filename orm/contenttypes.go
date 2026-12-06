@@ -83,6 +83,33 @@ var (
 	ctByNameCache = make(map[ctCacheKey]map[ctNameKey]*ContentType)
 )
 
+// ClearContentTypeCache clears the in-memory ContentType lookup caches.
+func ClearContentTypeCache() {
+	ctCacheMu.Lock()
+	defer ctCacheMu.Unlock()
+	ctByIDCache = make(map[ctCacheKey]map[int64]*ContentType)
+	ctByNameCache = make(map[ctCacheKey]map[ctNameKey]*ContentType)
+}
+
+// GetAllObjectsForThisType returns a QuerySet for the model represented by ct.
+func (ct *ContentType) GetAllObjectsForThisType(ctx context.Context, db *conn.DB, reg *Registry) *QuerySet[Model] {
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	targetMeta, ok := reg.GetModel(ct.AppLabel, ct.Model)
+	if !ok || targetMeta == nil {
+		qs := NewQuerySet[Model](db, nil)
+		qs.err = dberr.NewFieldError(fmt.Sprintf("unknown ContentType %s.%s", ct.AppLabel, ct.Model), nil)
+		return qs
+	}
+	return NewManager[Model](db, targetMeta).GetQuerySet()
+}
+
+// GetObjectForThisType fetches a single object of the model represented by ct matching filterArgs.
+func (ct *ContentType) GetObjectForThisType(ctx context.Context, db *conn.DB, reg *Registry, args ...any) (Model, error) {
+	return ct.GetAllObjectsForThisType(ctx, db, reg).Get(ctx, args...)
+}
+
 func cacheContentType(ctx context.Context, db *conn.DB, ct *ContentType) {
 	if db == nil || ct == nil || ct.ID == 0 {
 		return
@@ -493,12 +520,19 @@ func SetGenericForeignKeyObject(ctx context.Context, db *conn.DB, inst Model, gf
 	if targetMeta == nil {
 		return dberr.NewFieldError("SetGenericForeignKeyObject: target has nil ModelMeta", nil)
 	}
+	if err := CheckRelationAllowed(inst, target); err != nil {
+		return err
+	}
 	ctMeta := targetMeta
 	if gfk.ForConcreteModel {
 		ctMeta = targetMeta.GetConcreteModel()
 	}
 	if db != nil {
-		ct, err := GetOrCreateContentTypeForModel(ctx, db, ctMeta)
+		ctDB, err := resolveRoutedDB(db, nil, "", ContentTypeMeta, true, inst)
+		if err != nil {
+			return err
+		}
+		ct, err := GetOrCreateContentTypeForModel(ctx, ctDB, ctMeta)
 		if err != nil {
 			return err
 		}
@@ -614,7 +648,11 @@ func GetGenericForeignKeyObject(ctx context.Context, db *conn.DB, inst Model, gf
 	if reg == nil {
 		reg = DefaultRegistry
 	}
-	ct, err := GetContentTypeByID(ctx, db, reg, ctID)
+	ctDB, err := resolveRoutedDB(db, nil, "", ContentTypeMeta, false, inst)
+	if err != nil {
+		return nil, err
+	}
+	ct, err := GetContentTypeByID(ctx, ctDB, reg, ctID)
 	if err != nil {
 		return nil, err
 	}
@@ -628,7 +666,7 @@ func GetGenericForeignKeyObject(ctx context.Context, db *conn.DB, inst Model, gf
 			pkArg = prep
 		}
 	}
-	relObj, err := NewBaseManager[Model](db, targetMeta).Get(ctx, KV{"pk": pkArg})
+	relObj, err := NewBaseManager[Model](db, targetMeta).GetQuerySetForInstance(inst).Get(ctx, KV{"pk": pkArg})
 	if err != nil {
 		if errors.Is(err, dberr.ErrObjectDoesNotExist) {
 			inst.State().SetCachedField(gfk.Name, nil)

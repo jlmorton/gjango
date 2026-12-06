@@ -1280,7 +1280,9 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 					fieldLabels = append(fieldLabels, humanizeFieldName(pf.Name()))
 				}
 				if !skip && len(filters) == len(pkFields) {
-					exists, err := NewQuerySet[Model](db, m).Filter(filters).Exists(ctx)
+					pkQS := NewQuerySet[Model](db, m)
+					pkQS.hintInstance = instance
+					exists, err := pkQS.Filter(filters).Exists(ctx)
 					if err != nil {
 						return err
 					}
@@ -1317,6 +1319,7 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 				continue
 			}
 			qs := NewQuerySet[Model](db, m).Filter(KV{f.Name(): val})
+			qs.hintInstance = instance
 			if !instance.State().Adding && isModelPKSet(instance, m) {
 				qs = qs.Exclude(KV{"pk": instance.PK()})
 			}
@@ -1371,6 +1374,7 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 				continue
 			}
 			qs := NewQuerySet[Model](db, m).Filter(filters)
+			qs.hintInstance = instance
 			if !instance.State().Adding && isModelPKSet(instance, m) {
 				qs = qs.Exclude(KV{"pk": instance.PK()})
 			}
@@ -1466,7 +1470,9 @@ func FullClean(ctx context.Context, db *conn.DB, instance Model, exclude ...stri
 			if fk.ToField != "" {
 				targetFieldName = fk.ToField
 			}
-			exists, err := NewQuerySet[Model](db, fk.TargetMeta).Filter(KV{targetFieldName: val}).Exists(ctx)
+			fkQS := NewQuerySet[Model](db, fk.TargetMeta)
+			fkQS.hintInstance = instance
+			exists, err := fkQS.Filter(KV{targetFieldName: val}).Exists(ctx)
 			if err != nil {
 				return err
 			}

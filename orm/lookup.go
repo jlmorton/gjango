@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
 )
@@ -381,18 +382,36 @@ func (l *BuiltinLookup) GetGroupByCols() []*Col {
 }
 
 func effectiveDBAlias(q *Query) string {
-	if q == nil || q.UsingAlias == "" {
-		return "default"
+	if q != nil && q.UsingAlias != "" {
+		return q.UsingAlias
 	}
-	return q.UsingAlias
+	if q != nil && DefaultRouter().HasRouters() {
+		if alias, err := DefaultRouter().DBForRead(q.Model, nil); err == nil && alias != "" {
+			return alias
+		}
+	}
+	if q != nil && q.DB != nil && q.DB.Alias() != "" {
+		return q.DB.Alias()
+	}
+	return conn.DefaultAlias
+}
+
+func checkSubqueryDB(subq, outer *Query) error {
+	if subq == nil || subq.UsingAlias == "" {
+		return nil
+	}
+	if subq.UsingAlias != effectiveDBAlias(outer) {
+		return dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
+	}
+	return nil
 }
 
 func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Subquery, error) {
 	if subq == nil {
 		return nil, dberr.NewFieldError("Subquery has nil Query", nil)
 	}
-	if outer != nil && effectiveDBAlias(subq) != effectiveDBAlias(outer) {
-		return nil, dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
+	if err := checkSubqueryDB(subq, outer); err != nil {
+		return nil, err
 	}
 	if lookupName == "exact" && subq.IsSliced() {
 		if subq.HighMark == nil || *subq.HighMark-subq.LowMark != 1 {
@@ -2569,8 +2588,8 @@ func (l *TupleLookup) validateAndPrep(outer *Query) {
 			l.err = dberr.NewFieldError("Subquery has nil Query", nil)
 			return
 		}
-		if outer != nil && effectiveDBAlias(subq) != effectiveDBAlias(outer) {
-			l.err = dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
+		if err := checkSubqueryDB(subq, outer); err != nil {
+			l.err = err
 			return
 		}
 		if l.Name != "in" && l.Name != "exact" {

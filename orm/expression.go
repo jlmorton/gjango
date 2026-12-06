@@ -2175,6 +2175,11 @@ func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[st
 }
 
 func (s *Subquery) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if compiler != nil {
+		if err := checkSubqueryDB(s.Query, compiler.Query); err != nil {
+			return "", nil, err
+		}
+	}
 	subCompiler := NewSQLCompiler(s.Query, b)
 	subCompiler.ParamOffset = compiler.ParamCount
 	subCompiler.ParamCount = compiler.ParamCount

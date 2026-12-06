@@ -118,6 +118,7 @@ type DeleteOption func(*deleteConfig)
 type deleteConfig struct {
 	keepParents bool
 	origin      any
+	using       string
 }
 
 // WithKeepParents preserves multi-table inheritance parent records when deleting a child model.
@@ -128,6 +129,11 @@ func WithKeepParents() DeleteOption {
 // WithDeleteOrigin records the originating object or QuerySet on Collector.
 func WithDeleteOrigin(origin any) DeleteOption {
 	return func(c *deleteConfig) { c.origin = origin }
+}
+
+// WithDeleteUsing specifies the database alias for deletion.
+func WithDeleteUsing(alias string) DeleteOption {
+	return func(c *deleteConfig) { c.using = alias }
 }
 
 // DeleteHook is an optional pre/post delete callback invoked by Collector.
@@ -215,7 +221,30 @@ func DeleteBase(ctx context.Context, db *conn.DB, models []Model, opts ...Delete
 	if len(models) == 0 {
 		return 0, map[string]int64{}, nil
 	}
-	c := NewCollector(db, opts...)
+	var cfg deleteConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var hintModel Model
+	var meta *ModelMeta
+	for _, m := range models {
+		if m != nil {
+			hintModel = m
+			meta = m.ModelMeta()
+			break
+		}
+	}
+	var conns *conn.Connections
+	if db != nil {
+		conns = db.Connections()
+	}
+	resolvedDB, err := resolveRoutedDB(db, conns, cfg.using, meta, true, hintModel)
+	if err != nil {
+		return 0, nil, err
+	}
+	c := NewCollector(resolvedDB, opts...)
 	if err := c.Collect(ctx, models...); err != nil {
 		return 0, nil, err
 	}
