@@ -203,8 +203,14 @@ func (m *Manager[T]) ValuesListFlat(ctx context.Context, field string) ([]any, e
 func (m *Manager[T]) Dates(ctx context.Context, field, kind, order string) ([]types.Date, error) {
 	return m.GetQuerySet().Dates(ctx, field, kind, order)
 }
+func (m *Manager[T]) DatesIterator(ctx context.Context, field, kind, order string) iter.Seq2[types.Date, error] {
+	return m.GetQuerySet().DatesIterator(ctx, field, kind, order)
+}
 func (m *Manager[T]) Datetimes(ctx context.Context, field, kind, order string, tz *time.Location) ([]time.Time, error) {
 	return m.GetQuerySet().Datetimes(ctx, field, kind, order, tz)
+}
+func (m *Manager[T]) DatetimesIterator(ctx context.Context, field, kind, order string, tz *time.Location) iter.Seq2[time.Time, error] {
+	return m.GetQuerySet().DatetimesIterator(ctx, field, kind, order, tz)
 }
 func (m *Manager[T]) Create(ctx context.Context, attrs KV) (T, error) {
 	return m.GetQuerySet().Create(ctx, attrs)

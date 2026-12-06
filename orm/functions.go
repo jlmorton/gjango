@@ -183,7 +183,7 @@ func Cast(expr any, outputField Field) *Func {
 		if outputField == nil {
 			return "", nil, dberr.NewFieldError("Cast requires an outputField", nil)
 		}
-		innerSQL, params, err := compiler.Compile(fn.Expressions[0])
+		innerSQL, params, err := compileFuncArg(compiler, fn.Expressions[0])
 		if err != nil {
 			return "", nil, err
 		}

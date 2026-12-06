@@ -506,6 +506,40 @@ func (qs *QuerySet[T]) Distinct(fields ...string) *QuerySet[T] {
 	return cp
 }
 
+func validateDeferredFields(meta *ModelMeta, fields []string) error {
+	if meta == nil {
+		return nil
+	}
+	for _, f := range fields {
+		parts := strings.Split(f, LookupSep)
+		cur := meta
+		for i, p := range parts {
+			if p == "pk" {
+				if i < len(parts)-1 {
+					return dberr.NewFieldDoesNotExistError(cur.ObjectName, f, "", nil)
+				}
+				break
+			}
+			item, err := cur.GetAnyField(p)
+			if err != nil {
+				return dberr.NewFieldDoesNotExistError(cur.ObjectName, p, "", err)
+			}
+			if i < len(parts)-1 {
+				if rf, ok := item.(RelatedField); ok && rf.TargetModelMeta() != nil {
+					cur = rf.TargetModelMeta()
+					continue
+				}
+				if rr, ok := item.(ReverseRelation); ok && rr.Model() != nil {
+					cur = rr.Model()
+					continue
+				}
+				return dberr.NewFieldDoesNotExistError(cur.ObjectName, p, "", nil)
+			}
+		}
+	}
+	return nil
+}
+
 // Only restricts loaded concrete fields to the specified names.
 func (qs *QuerySet[T]) Only(fields ...string) *QuerySet[T] {
 	cp := qs.clone()
@@ -527,6 +561,10 @@ func (qs *QuerySet[T]) Only(fields ...string) *QuerySet[T] {
 			return cp
 		}
 	}
+	if err := validateDeferredFields(cp.meta, fields); err != nil {
+		cp.err = err
+		return cp
+	}
 	cp.query.AddDeferredLoading(fields, false)
 	return cp
 }
@@ -543,6 +581,10 @@ func (qs *QuerySet[T]) Defer(fields ...string) *QuerySet[T] {
 	}
 	if len(fields) == 0 {
 		cp.query.ClearDeferredLoading()
+		return cp
+	}
+	if err := validateDeferredFields(cp.meta, fields); err != nil {
+		cp.err = err
 		return cp
 	}
 	cp.query.AddDeferredLoading(fields, true)
@@ -1174,6 +1216,71 @@ func (qs *QuerySet[T]) Get(ctx context.Context, args ...any) (T, error) {
 	return zero, dberr.NewMultipleObjectsReturnedError(objName, len(items), msg, nil)
 }
 
+func containsSubqueryExpr(e Expression) bool {
+	if e == nil {
+		return false
+	}
+	if _, ok := e.(*Subquery); ok {
+		return true
+	}
+	for _, src := range e.GetSourceExpressions() {
+		if containsSubqueryExpr(src) {
+			return true
+		}
+	}
+	return false
+}
+
+func refNeedsSubquery(e Expression) bool {
+	if e == nil {
+		return false
+	}
+	if r, ok := e.(*Ref); ok && r.Source != nil {
+		if r.Source.ContainsOverClause() || containsSubqueryExpr(r.Source) {
+			return true
+		}
+	}
+	for _, src := range e.GetSourceExpressions() {
+		if refNeedsSubquery(src) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnorderedAggregationGrouping(q *Query) bool {
+	if q == nil || (!q.GroupByAll && len(q.GroupBy) == 0) {
+		return false
+	}
+	if !q.ValuesMode && len(q.GroupBy) == 0 {
+		return false
+	}
+	meta := q.GetMeta()
+	if meta == nil {
+		return true
+	}
+	pkFields := meta.PKFields()
+	if len(pkFields) == 0 {
+		return true
+	}
+	grouped := make(map[string]struct{})
+	src := q.GroupBy
+	if len(src) == 0 {
+		src = q.Select
+	}
+	for _, expr := range src {
+		if col, ok := expr.(*Col); ok && col.Target != nil {
+			grouped[col.Target.Attname()] = struct{}{}
+		}
+	}
+	for _, pkf := range pkFields {
+		if _, ok := grouped[pkf.Attname()]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // First returns the first object matching the QuerySet, or zero T and nil error if empty.
 func (qs *QuerySet[T]) First(ctx context.Context) (T, error) {
 	var zero T
@@ -1192,7 +1299,7 @@ func (qs *QuerySet[T]) First(ctx context.Context) (T, error) {
 	}
 	ordered := qs
 	if !qs.query.HasOrdering() {
-		if qs.query.GroupByAll || len(qs.query.GroupBy) > 0 {
+		if hasUnorderedAggregationGrouping(qs.query) {
 			return zero, dberr.NewFieldError("Cannot use QuerySet.First() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
 		}
 		ordered = qs.OrderBy("pk")
@@ -1217,7 +1324,7 @@ func (qs *QuerySet[T]) Last(ctx context.Context) (T, error) {
 	if qs.query.HasOrdering() {
 		ordered = qs.Reverse()
 	} else {
-		if qs.query.GroupByAll || len(qs.query.GroupBy) > 0 {
+		if hasUnorderedAggregationGrouping(qs.query) {
 			return zero, dberr.NewFieldError("Cannot use QuerySet.Last() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
 		}
 		ordered = qs.OrderBy("-pk")
@@ -1359,31 +1466,117 @@ func (qs *QuerySet[T]) Aggregate(ctx context.Context, aggs map[string]Expression
 	return executeAggregate(ctx, db, qs.query, aggs)
 }
 
-func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[string]Expression) (map[string]any, error) {
-	q := base.Clone()
-	if q.IsEmpty() {
-		out := make(map[string]any, len(aggs))
-		for k, expr := range aggs {
-			if agg, ok := expr.(*Aggregate); ok && agg.Function == "COUNT" {
-				if agg.HasAggDefault && agg.Default != nil {
-					out[k] = agg.Default
-				} else {
-					out[k] = int64(0)
+func aggEmptyResultSetValue(expr Expression) (any, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	switch e := expr.(type) {
+	case *Value:
+		return e.Val, true
+	case *Aggregate:
+		if e.HasAggDefault && e.Default != nil {
+			return aggEmptyResultSetValue(e.Default)
+		}
+		if e.Function == "COUNT" {
+			return int64(0), true
+		}
+		return nil, true
+	case *Func:
+		if strings.EqualFold(e.Function, "COALESCE") {
+			for _, arg := range e.Expressions {
+				v, ok := aggEmptyResultSetValue(arg)
+				if !ok {
+					return nil, false
 				}
-			} else {
-				out[k] = nil
+				if v != nil {
+					return v, true
+				}
+			}
+			return nil, true
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+func collectReferencedAliases(e Expression, out map[string]struct{}) {
+	if e == nil {
+		return
+	}
+	switch v := e.(type) {
+	case *Ref:
+		if v == nil {
+			return
+		}
+		out[v.Refs] = struct{}{}
+		collectReferencedAliases(v.Source, out)
+	case *FExpr:
+		if v == nil {
+			return
+		}
+		parts := strings.Split(v.Name, LookupSep)
+		out[parts[0]] = struct{}{}
+		out[v.Name] = struct{}{}
+	case *WhereNode:
+		if v == nil {
+			return
+		}
+		for _, ch := range v.Children {
+			collectReferencedAliases(ch, out)
+		}
+	case *BuiltinLookup:
+		if v == nil {
+			return
+		}
+		collectReferencedAliases(v.Lhs, out)
+		if v.RhsIsExpr {
+			if re, ok := v.Rhs.(Expression); ok {
+				collectReferencedAliases(re, out)
 			}
 		}
-		return out, nil
+	case *InLookup:
+		if v == nil {
+			return
+		}
+		collectReferencedAliases(v.Lhs, out)
+		if v.RhsIsExpr {
+			if re, ok := v.Rhs.(Expression); ok {
+				collectReferencedAliases(re, out)
+			}
+		}
+		if items, ok := sliceToAny(v.Rhs); ok {
+			for _, it := range items {
+				if ie, ok := it.(Expression); ok {
+					collectReferencedAliases(ie, out)
+				}
+			}
+		}
+	default:
+		rv := reflect.ValueOf(e)
+		if rv.Kind() == reflect.Ptr && rv.IsNil() {
+			return
+		}
+		for _, src := range e.GetSourceExpressions() {
+			collectReferencedAliases(src, out)
+		}
 	}
+}
+
+func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[string]Expression) (map[string]any, error) {
+	q := base.Clone()
 
 	keys := make([]string, 0, len(aggs))
 	for k := range aggs {
+		if err := checkAlias(k); err != nil {
+			return nil, err
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
 	resolvedAggs := make(map[string]Expression, len(aggs))
+	var deferredKeys []string
+	var deferredErrs = make(map[string]error)
 	for _, k := range keys {
 		expr := aggs[k]
 		if expr == nil {
@@ -1391,12 +1584,56 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 		}
 		res, err := expr.ResolveExpression(q, true, nil, true, false)
 		if err != nil {
+			if errors.Is(err, dberr.ErrFieldDoesNotExist) {
+				deferredKeys = append(deferredKeys, k)
+				deferredErrs[k] = err
+				continue
+			}
 			return nil, err
 		}
 		if !res.ContainsAggregate() {
 			return nil, dberr.NewFieldError(fmt.Sprintf("%s is not an aggregate expression", k), nil)
 		}
 		resolvedAggs[k] = res
+	}
+
+	if len(deferredKeys) > 0 {
+		resolveQ := q.Clone()
+		for k, r := range resolvedAggs {
+			resolveQ.Annotations[k] = r
+		}
+		for _, k := range deferredKeys {
+			expr := aggs[k]
+			res, err := expr.ResolveExpression(resolveQ, true, nil, false, false)
+			if err != nil {
+				return nil, err
+			}
+			if !res.ContainsAggregate() {
+				return nil, dberr.NewFieldError(fmt.Sprintf("%s is not an aggregate expression", k), nil)
+			}
+			resolvedAggs[k] = res
+		}
+	}
+
+	if q.IsEmpty() {
+		out := make(map[string]any, len(aggs))
+		allStatic := true
+		for _, k := range keys {
+			val, ok := aggEmptyResultSetValue(resolvedAggs[k])
+			if !ok {
+				allStatic = false
+				break
+			}
+			out[k] = val
+		}
+		if allStatic {
+			return out, nil
+		}
+		for i, ch := range q.Where.Children {
+			if _, ok := ch.(*NothingNode); ok {
+				q.Where.Children[i] = NewRawSQL("0 = 1", nil)
+			}
+		}
 	}
 
 	hasExistingAgg := false
@@ -1418,6 +1655,14 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 		(qualify != nil && len(qualify.Children) > 0) ||
 		q.Distinct ||
 		q.Combinator != ""
+	if !needsSubquery {
+		for _, r := range resolvedAggs {
+			if refNeedsSubquery(r) {
+				needsSubquery = true
+				break
+			}
+		}
+	}
 
 	if needsSubquery {
 		inner := q.Clone()
@@ -1427,9 +1672,45 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 		if !inner.IsSliced() && len(inner.DistinctFields) == 0 {
 			inner.ClearOrdering(true, true)
 		}
+
+		referenced := make(map[string]struct{})
+		for _, r := range resolvedAggs {
+			collectReferencedAliases(r, referenced)
+		}
+		collectReferencedAliases(having, referenced)
+		collectReferencedAliases(qualify, referenced)
+		for _, g := range inner.GroupBy {
+			collectReferencedAliases(g, referenced)
+		}
+
+		// Prune unreferenced aggregate annotations from the subquery SELECT.
+		if len(inner.Annotations) > 0 {
+			if inner.AnnotationMask == nil {
+				inner.AnnotationMask = make(map[string]bool, len(inner.AnnotationOrder))
+				for _, ak := range inner.AnnotationOrder {
+					inner.AnnotationMask[ak] = true
+				}
+			}
+			for _, ak := range inner.AnnotationOrder {
+				if _, isRef := referenced[ak]; !isRef {
+					if inner.Annotations[ak] != nil && inner.Annotations[ak].ContainsAggregate() {
+						inner.AnnotationMask[ak] = false
+					}
+				}
+			}
+		}
+
 		if !inner.Distinct && inner.Combinator == "" {
-			if inner.DefaultCols && hasExistingAgg && inner.Model != nil && inner.Model.PK != nil {
+			if inner.DefaultCols && hasExistingAgg && inner.Model != nil && inner.Model.PK != nil && len(inner.GroupBy) == 0 {
 				inner.GroupBy = []Expression{inner.Model.PK.GetCol(inner.GetInitialAlias())}
+				for _, ak := range inner.AnnotationOrder {
+					if inner.AnnotationMask == nil || inner.AnnotationMask[ak] {
+						ann := inner.Annotations[ak]
+						if ann != nil && !ann.ContainsAggregate() {
+							inner.GroupBy = append(inner.GroupBy, ann)
+						}
+					}
+				}
 			}
 			if !hasExistingAgg && !inner.GroupByAll && len(inner.GroupBy) == 0 && len(inner.Annotations) == 0 && !inner.ValuesMode {
 				// Select minimal column (1 or PK) if only COUNT(*) is requested, else default cols.
@@ -1460,9 +1741,30 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 	}
 
 	// Direct single-SELECT aggregation (no subquery needed)
+	for _, k := range keys {
+		res, err := aggs[k].ResolveExpression(q, true, nil, false, false)
+		if err != nil {
+			// Check deferred pass with sibling aggregates if ResolveExpression failed on q
+			resolveQ := q.Clone()
+			for okKey, r := range resolvedAggs {
+				if okKey != k {
+					resolveQ.Annotations[okKey] = r
+				}
+			}
+			if res2, err2 := aggs[k].ResolveExpression(resolveQ, true, nil, false, false); err2 == nil {
+				res = res2
+			} else {
+				return nil, err
+			}
+		}
+		resolvedAggs[k] = res
+	}
 	q.ClearSelectClause()
 	q.ClearOrdering(true, true)
 	q.ClearSelectRelated()
+	q.IsSummaryOnly = true
+	q.GroupBy = nil
+	q.GroupByAll = false
 	q.Annotations = make(map[string]Expression, len(keys))
 	q.AnnotationOrder = nil
 	q.AnnotationMask = nil
@@ -1556,94 +1858,194 @@ func (qs *QuerySet[T]) toModelQS() *QuerySet[Model] {
 	}
 }
 
-// Dates returns distinct truncated types.Date values for field, ordered by order ("ASC" or "DESC").
-func (qs *QuerySet[T]) Dates(ctx context.Context, field, kind, order string) ([]types.Date, error) {
+func (qs *QuerySet[T]) prepareDatesQuery(field, kind, order string) (*conn.DB, *Query, error) {
 	if qs.err != nil {
-		return nil, qs.err
+		return nil, nil, qs.err
 	}
 	switch kind {
 	case "year", "month", "week", "day":
 	default:
-		return nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', or 'day'.", nil)
+		return nil, nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', or 'day'.", nil)
 	}
 	if order == "" {
 		order = "ASC"
 	}
 	if !strings.EqualFold(order, "ASC") && !strings.EqualFold(order, "DESC") {
-		return nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
+		return nil, nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
 	}
 	db, err := qs.resolveDB()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dq, err := qs.query.Dates(field, kind, strings.ToUpper(order))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rows, err := executeRawSelect(ctx, db, dq)
-	if err != nil {
-		return nil, err
-	}
-	df := NewDateField("")
-	out := make([]types.Date, 0, len(rows))
-	for _, r := range rows {
-		if len(r) == 0 || r[0] == nil {
-			continue
-		}
-		conv, err := df.FromDBValue(r[0], nil, db.Backend())
-		if err != nil {
-			return nil, err
-		}
-		if d, ok := conv.(types.Date); ok {
-			out = append(out, d)
-		}
-	}
-	return out, nil
+	return db, dq, nil
 }
 
-// Datetimes returns distinct truncated time.Time values for field in tz, ordered by order ("ASC" or "DESC").
-func (qs *QuerySet[T]) Datetimes(ctx context.Context, field, kind, order string, tz *time.Location) ([]time.Time, error) {
+func (qs *QuerySet[T]) prepareDatetimesQuery(field, kind, order string, tz *time.Location) (*conn.DB, *Query, error) {
 	if qs.err != nil {
-		return nil, qs.err
+		return nil, nil, qs.err
 	}
 	switch kind {
 	case "year", "month", "week", "day", "hour", "minute", "second":
 	default:
-		return nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', 'day', 'hour', 'minute', or 'second'.", nil)
+		return nil, nil, dberr.NewFieldError("'kind' must be one of 'year', 'month', 'week', 'day', 'hour', 'minute', or 'second'.", nil)
 	}
 	if order == "" {
 		order = "ASC"
 	}
 	if !strings.EqualFold(order, "ASC") && !strings.EqualFold(order, "DESC") {
-		return nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
+		return nil, nil, dberr.NewFieldError("'order' must be either 'ASC' or 'DESC'.", nil)
 	}
 	db, err := qs.resolveDB()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dq, err := qs.query.Datetimes(field, kind, strings.ToUpper(order), tz)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rows, err := executeRawSelect(ctx, db, dq)
-	if err != nil {
-		return nil, err
-	}
-	dtf := NewDateTimeField("")
-	out := make([]time.Time, 0, len(rows))
-	for _, r := range rows {
-		if len(r) == 0 || r[0] == nil {
-			continue
-		}
-		conv, err := dtf.FromDBValue(r[0], nil, db.Backend())
+	return db, dq, nil
+}
+
+// Dates returns distinct truncated types.Date values for field, ordered by order ("ASC" or "DESC").
+func (qs *QuerySet[T]) Dates(ctx context.Context, field, kind, order string) ([]types.Date, error) {
+	var out []types.Date
+	for d, err := range qs.DatesIterator(ctx, field, kind, order) {
 		if err != nil {
 			return nil, err
 		}
-		if t, ok := conv.(time.Time); ok {
-			out = append(out, t)
-		}
+		out = append(out, d)
+	}
+	if out == nil {
+		out = []types.Date{}
 	}
 	return out, nil
+}
+
+// DatesIterator returns a lazy iter.Seq2[types.Date, error] streaming distinct truncated types.Date values.
+func (qs *QuerySet[T]) DatesIterator(ctx context.Context, field, kind, order string) iter.Seq2[types.Date, error] {
+	return func(yield func(types.Date, error) bool) {
+		var zero types.Date
+		db, dq, err := qs.prepareDatesQuery(field, kind, order)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		df := NewDateField("")
+		streamSingleColumn(ctx, db, dq, func(raw any) error {
+			if raw == nil {
+				return nil
+			}
+			conv, err := df.FromDBValue(raw, nil, db.Backend())
+			if err != nil {
+				return err
+			}
+			if d, ok := conv.(types.Date); ok {
+				if !yield(d, nil) {
+					return errStopIteration
+				}
+			}
+			return nil
+		}, func(err error) {
+			yield(zero, err)
+		})
+	}
+}
+
+// Datetimes returns distinct truncated time.Time values for field in tz, ordered by order ("ASC" or "DESC").
+func (qs *QuerySet[T]) Datetimes(ctx context.Context, field, kind, order string, tz *time.Location) ([]time.Time, error) {
+	var out []time.Time
+	for dt, err := range qs.DatetimesIterator(ctx, field, kind, order, tz) {
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dt)
+	}
+	if out == nil {
+		out = []time.Time{}
+	}
+	return out, nil
+}
+
+// DatetimesIterator returns a lazy iter.Seq2[time.Time, error] streaming distinct truncated time.Time values.
+func (qs *QuerySet[T]) DatetimesIterator(ctx context.Context, field, kind, order string, tz *time.Location) iter.Seq2[time.Time, error] {
+	return func(yield func(time.Time, error) bool) {
+		var zero time.Time
+		db, dq, err := qs.prepareDatetimesQuery(field, kind, order, tz)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		dtf := NewDateTimeField("")
+		streamSingleColumn(ctx, db, dq, func(raw any) error {
+			if raw == nil {
+				return nil
+			}
+			conv, err := dtf.FromDBValue(raw, nil, db.Backend())
+			if err != nil {
+				return err
+			}
+			if t, ok := conv.(time.Time); ok {
+				if !yield(t, nil) {
+					return errStopIteration
+				}
+			}
+			return nil
+		}, func(err error) {
+			yield(zero, err)
+		})
+	}
+}
+
+var errStopIteration = errors.New("stop iteration")
+
+func streamSingleColumn(ctx context.Context, db *conn.DB, q *Query, onRow func(any) error, onErr func(error)) {
+	compiler := NewSQLCompiler(q, db.Backend())
+	sqlStr, args, err := compiler.AsSQL(true, true)
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return
+		}
+		onErr(err)
+		return
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, args...)
+	if err != nil {
+		onErr(err)
+		return
+	}
+	defer rows.Close()
+	cols := len(compiler.Select)
+	if cols == 0 {
+		sqlCols, _ := rows.Columns()
+		cols = len(sqlCols)
+	}
+	if cols == 0 {
+		return
+	}
+	for rows.Next() {
+		vals := make([]any, cols)
+		ptrs := make([]any, cols)
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			onErr(db.TranslateError(err))
+			return
+		}
+		if err := onRow(vals[0]); err != nil {
+			if err != errStopIteration {
+				onErr(err)
+			}
+			return
+		}
+	}
+	if err := rows.Err(); err != nil {
+		onErr(db.TranslateError(err))
+	}
 }
 
 // Create instantiates, populates, and force-inserts a new model row into the database.
@@ -2841,10 +3243,51 @@ func newValuesQuerySet(base *QuerySet[Model], fields ...string) *ValuesQuerySet 
 	if v.base.err != nil {
 		return v
 	}
+	if q := v.base.query; q != nil && q.GroupByAll && len(q.GroupBy) == 0 && q.DefaultCols && q.Model != nil {
+		for _, pkf := range q.Model.PKFields() {
+			q.GroupBy = append(q.GroupBy, pkf.GetCol(q.GetInitialAlias()))
+		}
+	}
+	if err := v.maskAnnotationsForValues(fields); err != nil {
+		v.base.err = err
+		return v
+	}
 	if err := v.applyFields(); err != nil {
 		v.base.err = err
 	}
 	return v
+}
+
+func (v *ValuesQuerySet) maskAnnotationsForValues(fields []string) error {
+	if len(fields) == 0 || v.base == nil || v.base.query == nil {
+		return nil
+	}
+	q := v.base.query
+	mask := make(map[string]bool)
+	for _, f := range fields {
+		parts := strings.Split(f, LookupSep)
+		matched := false
+		for i := len(parts); i >= 1; i-- {
+			cand := strings.Join(parts[:i], LookupSep)
+			if _, ok := q.Annotations[cand]; ok {
+				if q.AnnotationMask != nil {
+					if selected, exists := q.AnnotationMask[cand]; exists && !selected {
+						return dberr.NewFieldError(fmt.Sprintf("Cannot select the '%s' alias. Use annotate() to promote it.", cand), nil)
+					}
+				}
+				mask[cand] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			if _, ok := q.Annotations[f]; ok {
+				mask[f] = true
+			}
+		}
+	}
+	q.AnnotationMask = mask
+	return nil
 }
 
 func (v *ValuesQuerySet) applyFields() error {
@@ -2989,6 +3432,10 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 	}
 	cp.fields = append([]string(nil), fields...)
 	if cp.base.err == nil {
+		if err := cp.maskAnnotationsForValues(fields); err != nil {
+			cp.base.err = err
+			return cp
+		}
 		if err := cp.applyFields(); err != nil {
 			cp.base.err = err
 		}
@@ -2998,6 +3445,17 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 func (v *ValuesQuerySet) Alias(aliases map[string]Expression) *ValuesQuerySet {
 	cp := v.clone()
 	cp.base = cp.base.Alias(aliases)
+	return cp
+}
+func (v *ValuesQuerySet) Union(others ...*ValuesQuerySet) *ValuesQuerySet {
+	cp := v.clone()
+	qsOthers := make([]*QuerySet[Model], 0, len(others))
+	for _, o := range others {
+		if o != nil {
+			qsOthers = append(qsOthers, o.base)
+		}
+	}
+	cp.base = cp.base.Union(qsOthers...)
 	return cp
 }
 func (v *ValuesQuerySet) Count(ctx context.Context) (int64, error)  { return v.base.Count(ctx) }
@@ -3161,7 +3619,7 @@ func (v *ValuesQuerySet) First(ctx context.Context) (map[string]any, error) {
 	}
 	ordered := v
 	if !v.base.query.HasOrdering() {
-		if v.base.query.GroupByAll || len(v.base.query.GroupBy) > 0 {
+		if hasUnorderedAggregationGrouping(v.base.query) {
 			return nil, dberr.NewFieldError("Cannot use QuerySet.First() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
 		}
 		ordered = v.OrderBy("pk")
@@ -3182,7 +3640,7 @@ func (v *ValuesQuerySet) Last(ctx context.Context) (map[string]any, error) {
 	if v.base.query.HasOrdering() {
 		ordered = v.Reverse()
 	} else {
-		if v.base.query.GroupByAll || len(v.base.query.GroupBy) > 0 {
+		if hasUnorderedAggregationGrouping(v.base.query) {
 			return nil, dberr.NewFieldError("Cannot use QuerySet.Last() on an unordered queryset performing aggregation. Add an ordering with OrderBy().", nil)
 		}
 		ordered = v.OrderBy("-pk")

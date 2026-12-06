@@ -325,6 +325,7 @@ func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Su
 		if cloned.Model != nil && cloned.Model.PK != nil {
 			cloned.Select = []Expression{cloned.Model.PK.GetCol(cloned.GetInitialAlias())}
 			cloned.DefaultCols = false
+			cloned.AnnotationMask = make(map[string]bool)
 		}
 	}
 	return NewSubquery(cloned), nil
@@ -538,6 +539,11 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 			return fmt.Sprintf("JSON_EXTRACT(%s, '$')", ph), []any{val}, nil
 		}
 	}
+	if b != nil && b.Vendor() == "sqlite" && l.Lhs != nil && isBinaryComparisonLookup(l.Name) {
+		if outField, err := l.Lhs.GetOutputField(); err == nil && outField != nil && outField.InternalType() == "DecimalField" {
+			ph = fmt.Sprintf("(CAST(%s AS NUMERIC))", ph)
+		}
+	}
 	return ph, []any{val}, nil
 }
 
@@ -647,17 +653,76 @@ func (l *InLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[string
 	if err != nil {
 		return nil, err
 	}
-	return &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}, nil
+	inL := &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if !inL.RhsIsExpr {
+		if items, ok := sliceToAny(inL.Rhs); ok {
+			hasExpr := false
+			for _, it := range items {
+				if _, isExpr := it.(Expression); isExpr {
+					hasExpr = true
+					break
+				}
+			}
+			if hasExpr {
+				resolved := make([]any, len(items))
+				for i, it := range items {
+					if expr, isExpr := it.(Expression); isExpr {
+						r, err := expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+						if err != nil {
+							return nil, err
+						}
+						resolved[i] = r
+					} else {
+						resolved[i] = it
+					}
+				}
+				inL.Rhs = resolved
+			}
+		}
+	}
+	return inL, nil
 }
 
 func (l *InLookup) RelabeledClone(changeMap map[string]string) Expression {
 	res := l.BuiltinLookup.RelabeledClone(changeMap)
-	return &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	inL := &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if !inL.RhsIsExpr {
+		if items, ok := sliceToAny(inL.Rhs); ok {
+			cloned := make([]any, len(items))
+			changed := false
+			for i, it := range items {
+				if expr, isExpr := it.(Expression); isExpr {
+					cloned[i] = expr.RelabeledClone(changeMap)
+					changed = true
+				} else {
+					cloned[i] = it
+				}
+			}
+			if changed {
+				inL.Rhs = cloned
+			}
+		}
+	}
+	return inL
 }
 
 func (l *InLookup) Clone() Expression {
 	res := l.BuiltinLookup.Clone()
-	return &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	inL := &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if !inL.RhsIsExpr {
+		if items, ok := sliceToAny(inL.Rhs); ok {
+			cloned := make([]any, len(items))
+			for i, it := range items {
+				if expr, isExpr := it.(Expression); isExpr {
+					cloned[i] = expr.Clone()
+				} else {
+					cloned[i] = it
+				}
+			}
+			inL.Rhs = cloned
+		}
+	}
+	return inL
 }
 
 func (l *InLookup) And(other Expression) *WhereNode {
