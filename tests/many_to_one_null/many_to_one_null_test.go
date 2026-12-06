@@ -255,7 +255,7 @@ func TestManyToOneNullTests(t *testing.T) {
 		c := NewCar()
 		c.Make = types.Some("Ford")
 		_, err := c.Drivers(db)
-		assertFieldErrorContains(t, err, "Car instance needs to have a primary key value before this relationship can be used.")
+		assertFieldErrorContains(t, err, "'Car' instance needs to have a primary key value before this relationship can be used.")
 	})
 
 	tc.RunCtx("ManyToOneNullTests/test_related_null_to_field_related_managers", func(t *testing.T, ctx context.Context, db *conn.DB) {

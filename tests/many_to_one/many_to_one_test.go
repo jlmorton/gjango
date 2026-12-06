@@ -837,7 +837,7 @@ func TestManyToOneTests(t *testing.T) {
 		th := NewThird()
 		th.Name = "testing"
 		_, err = th.ChildSet(db)
-		assertFieldErrorContains(t, err, "Third instance needs to have a primary key value before this relationship can be used.")
+		assertFieldErrorContains(t, err, "'Third' instance needs to have a primary key value before this relationship can be used.")
 
 		ormtest.AssertNoError(t, th.Save(ctx, db))
 		thChildren, err := th.ChildSet(db)
