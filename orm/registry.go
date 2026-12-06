@@ -286,7 +286,7 @@ func (r *Registry) Finalize() error {
 				}
 				gr.TargetMeta = resolved
 			}
-			if gr.TargetMeta != nil && gr.RelatedQueryName != "" {
+			if gr.TargetMeta != nil && gr.RelatedQueryName != "" && !m.Abstract && (gr.SourceMeta == nil || gr.SourceMeta == m) {
 				gr.TargetMeta.ReverseGenericRelations = append(gr.TargetMeta.ReverseGenericRelations, &GenericRel{
 					SourceMeta:      m,
 					GenericRelation: gr,

@@ -563,7 +563,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 		}
 	}
 
-	if err := prepareRelatedFieldsForSave(model, concreteMeta, updateFieldsSet); err != nil {
+	if err := prepareRelatedFieldsForSave(ctx, db, model, concreteMeta, updateFieldsSet); err != nil {
 		return err
 	}
 
@@ -621,7 +621,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 	return nil
 }
 
-func prepareRelatedFieldsForSave(model Model, meta *ModelMeta, updateFields map[string]struct{}) error {
+func prepareRelatedFieldsForSave(ctx context.Context, db *conn.DB, model Model, meta *ModelMeta, updateFields map[string]struct{}) error {
 	state := model.State()
 	for _, f := range meta.LocalConcreteFields {
 		if updateFields != nil {
@@ -688,6 +688,63 @@ func prepareRelatedFieldsForSave(model Model, meta *ModelMeta, updateFields map[
 			state.DeleteCachedFKVal(f.Name())
 		}
 	}
+	for _, gfk := range meta.GenericForeignKeys {
+		if gfk == nil {
+			continue
+		}
+		if updateFields != nil {
+			ctBase := strings.TrimSuffix(gfk.ContentTypeFieldName, "_id")
+			_, hasCT := updateFields[ctBase]
+			_, hasCTID := updateFields[ctBase+"_id"]
+			_, hasFK := updateFields[gfk.ObjectIDFieldName]
+			if !hasCT && !hasCTID && !hasFK {
+				continue
+			}
+		}
+		cached, ok := state.GetCachedField(gfk.Name)
+		if !ok || cached == nil {
+			continue
+		}
+		relModel, isModel := cached.(Model)
+		if !isModel || isNilModel(relModel) {
+			continue
+		}
+		relMeta := relModel.ModelMeta()
+		if !isModelPKSetForRelation(relModel, relMeta) {
+			return dberr.NewFieldError(fmt.Sprintf("save() prohibited to prevent data loss due to unsaved related object '%s'.", gfk.Name), nil)
+		}
+		if db != nil && relMeta != nil {
+			ctRaw, err := model.GetFieldValue(gfk.ContentTypeFieldName)
+			if err == nil {
+				ctUnwrapped, ctNil, _ := unwrapValue(ctRaw)
+				var ctID int64
+				if !ctNil && ctUnwrapped != nil {
+					ctID, _ = toInt64Value(ctUnwrapped)
+				}
+				if ctNil || ctID == 0 {
+					ctMeta := relMeta
+					if gfk.ForConcreteModel {
+						ctMeta = relMeta.GetConcreteModel()
+					}
+					ct, ctErr := GetOrCreateContentTypeForModel(ctx, db, ctMeta)
+					if ctErr != nil {
+						return ctErr
+					}
+					if err := model.SetFieldValue(gfk.ContentTypeFieldName, ct.ID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if fkRaw, err := model.GetFieldValue(gfk.ObjectIDFieldName); err == nil {
+			fkField, _ := meta.GetField(gfk.ObjectIDFieldName)
+			if isFKFieldValueEmpty(fkField, fkRaw) {
+				if err := model.SetFieldValue(gfk.ObjectIDFieldName, relModel.PK()); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -700,24 +757,37 @@ func isNilModel(m Model) bool {
 }
 
 func isModelPKSetForRelation(m Model, meta *ModelMeta) bool {
-	if m == nil || meta == nil || !isModelPKSet(m, meta) {
+	if m == nil || meta == nil {
 		return false
 	}
-	if m.State().Adding {
+	if !m.State().Adding {
 		for _, pf := range meta.PKFields() {
 			val, err := m.GetFieldValue(pf.Attname())
-			if err != nil {
+			if err != nil || val == nil {
 				return false
 			}
-			if u, isNil, err := unwrapValue(val); err == nil {
-				if isNil {
-					return false
-				}
-				val = u
-			}
-			if s, ok := val.(string); ok && s == "" {
+			if _, isNil, err := unwrapValue(val); err == nil && isNil {
 				return false
 			}
+		}
+		return len(meta.PKFields()) > 0
+	}
+	if !isModelPKSet(m, meta) {
+		return false
+	}
+	for _, pf := range meta.PKFields() {
+		val, err := m.GetFieldValue(pf.Attname())
+		if err != nil {
+			return false
+		}
+		if u, isNil, err := unwrapValue(val); err == nil {
+			if isNil {
+				return false
+			}
+			val = u
+		}
+		if s, ok := val.(string); ok && s == "" {
+			return false
 		}
 	}
 	return true

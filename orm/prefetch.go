@@ -43,6 +43,35 @@ func Prefetch(lookup string, queryset ...any) *PrefetchSpec {
 	}
 }
 
+// GenericPrefetch constructs a *PrefetchSpec for a GenericForeignKey with per-model QuerySets.
+func GenericPrefetch(lookup string, querysets []AnyQuerySet) *PrefetchSpec {
+	var specErr error
+	seenModels := make(map[*ModelMeta]struct{}, len(querysets))
+	for _, qs := range querysets {
+		if qs == nil {
+			continue
+		}
+		if qs.RawQuery() != nil && qs.RawQuery().ValuesMode {
+			specErr = dberr.NewFieldError("Prefetch querysets cannot use raw(), values(), and values_list().", nil)
+			break
+		}
+		if meta := qs.ModelMeta(); meta != nil {
+			cm := meta.GetConcreteModel()
+			if _, exists := seenModels[cm]; exists {
+				specErr = dberr.NewFieldError("Only one queryset is allowed for each content type.", nil)
+				break
+			}
+			seenModels[cm] = struct{}{}
+		}
+	}
+	return &PrefetchSpec{
+		PrefetchThrough: lookup,
+		PrefetchTo:      lookup,
+		Querysets:       append([]AnyQuerySet(nil), querysets...),
+		Err:             specErr,
+	}
+}
+
 // PrefetchedAs reads typed prefetched models from m.State().Prefetched(name) (or FieldsCache).
 func PrefetchedAs[T Model](m Model, name string) ([]T, bool) {
 	if m == nil {
@@ -184,14 +213,18 @@ func prefetchRelatedObjects(ctx context.Context, db *conn.DB, instances []Model,
 			}
 
 			var customQS AnyQuerySet
+			var customQSs []AnyQuerySet
 			if isLeaf && lookup.Queryset != nil {
 				customQS = lookup.Queryset
 				if customQS.RawQuery() != nil && customQS.RawQuery().ValuesMode {
 					return dberr.NewFieldError("Prefetch querysets cannot use raw(), values(), and values_list().", nil)
 				}
 			}
+			if isLeaf && len(lookup.Querysets) > 0 {
+				customQSs = lookup.Querysets
+			}
 
-			fetchedList, additionalLookups, err := prefetchOneLevel(ctx, db, objList, relItem, lookup.PrefetchThrough, toAttr, asAttr, isLeaf, customQS)
+			fetchedList, additionalLookups, err := prefetchOneLevel(ctx, db, objList, relItem, lookup.PrefetchThrough, toAttr, asAttr, isLeaf, customQS, customQSs)
 			if err != nil {
 				return err
 			}
@@ -234,6 +267,7 @@ func prefetchOneLevel(
 	asAttr bool,
 	isLeaf bool,
 	customQS AnyQuerySet,
+	customQSs []AnyQuerySet,
 ) ([]Model, []*PrefetchSpec, error) {
 	switch rel := relItem.(type) {
 	case *ForeignKey:
@@ -252,7 +286,7 @@ func prefetchOneLevel(
 	case *ManyToManyRel:
 		return prefetchM2M(ctx, db, instances, rel, true, toAttr, asAttr, customQS)
 	case *GenericForeignKey:
-		return prefetchGenericFK(ctx, db, instances, rel, toAttr, asAttr, customQS)
+		return prefetchGenericFK(ctx, db, instances, rel, toAttr, asAttr, customQS, customQSs)
 	case *GenericRelation:
 		return prefetchGenericRelation(ctx, db, instances, rel, toAttr, asAttr, customQS)
 	case *GenericRel:
@@ -863,10 +897,19 @@ func prefetchGenericFK(
 	cacheName string,
 	asAttr bool,
 	customQS AnyQuerySet,
+	customQSs []AnyQuerySet,
 ) ([]Model, []*PrefetchSpec, error) {
 	storeKey := gfk.Name
 	if asAttr {
 		storeKey = cacheName
+	}
+
+	customByModel := make(map[*ModelMeta]AnyQuerySet, len(customQSs))
+	for _, cqs := range customQSs {
+		if cqs != nil && cqs.ModelMeta() != nil {
+			customByModel[cqs.ModelMeta()] = cqs
+			customByModel[cqs.ModelMeta().GetConcreteModel()] = cqs
+		}
 	}
 
 	var toFetch []Model
@@ -943,7 +986,15 @@ func prefetchGenericFK(
 		if !ok || targetMeta == nil {
 			return nil, nil, dberr.NewFieldError(fmt.Sprintf("unknown ContentType %s.%s", ct.AppLabel, ct.Model), nil)
 		}
-		qs := buildPrefetchBaseQS(db, targetMeta, customQS, false)
+		modelQS := customQS
+		if len(customByModel) > 0 {
+			if specific, ok := customByModel[targetMeta]; ok {
+				modelQS = specific
+			} else if specific, ok := customByModel[targetMeta.GetConcreteModel()]; ok {
+				modelQS = specific
+			}
+		}
+		qs := buildPrefetchBaseQS(db, targetMeta, modelQS, true)
 		qs.prefetchLookups = nil
 		pkField := targetMeta.PK
 		prepPKs := make([]any, 0, len(pks))
@@ -994,64 +1045,105 @@ func prefetchGenericRelation(
 
 	var toFetch []Model
 	var alreadyCached []Model
-	var pks []any
-	seenPK := make(map[string]struct{})
 	for _, inst := range instances {
 		if cached, ok := inst.State().Prefetched(storeKey); ok {
 			alreadyCached = append(alreadyCached, cached...)
 			continue
 		}
 		toFetch = append(toFetch, inst)
-		pkStr := normalizePKString(inst.PK())
-		if pkStr == "" {
-			continue
-		}
-		if _, seen := seenPK[pkStr]; !seen {
-			seenPK[pkStr] = struct{}{}
-			pks = append(pks, inst.PK())
-		}
 	}
 
 	if len(toFetch) == 0 {
 		return alreadyCached, nil, nil
 	}
-	if len(pks) == 0 {
+
+	type ctGroup struct {
+		ctID  int64
+		gr    *GenericRelation
+		pks   []any
+		seen  map[string]struct{}
+	}
+	groupsByCT := make(map[int64]*ctGroup)
+	var ctOrder []int64
+	instCT := make(map[Model]int64, len(toFetch))
+	var targetMeta *ModelMeta
+
+	for _, inst := range toFetch {
+		pkStr := normalizePKString(inst.PK())
+		if pkStr == "" {
+			continue
+		}
+		srcMeta := inst.ModelMeta()
+		instGR := gr
+		if srcMeta != nil {
+			if found := srcMeta.GetGenericRelation(gr.Name); found != nil {
+				instGR = found
+			}
+		}
+		if targetMeta == nil {
+			tm := instGR.TargetMeta
+			if tm == nil && srcMeta != nil && srcMeta.registry != nil {
+				if r, err := srcMeta.registry.resolveTargetLocked(srcMeta.AppLabel, srcMeta, instGR.TargetModel); err == nil {
+					tm = r
+					instGR.TargetMeta = r
+				}
+			}
+			targetMeta = tm
+		}
+		ctSource := srcMeta
+		if instGR.ForConcreteModel && srcMeta != nil {
+			ctSource = srcMeta.GetConcreteModel()
+		}
+		ct, err := GetOrCreateContentTypeForModel(ctx, db, ctSource)
+		if err != nil {
+			return nil, nil, err
+		}
+		instCT[inst] = ct.ID
+		grp, ok := groupsByCT[ct.ID]
+		if !ok {
+			grp = &ctGroup{
+				ctID: ct.ID,
+				gr:   instGR,
+				seen: make(map[string]struct{}),
+			}
+			groupsByCT[ct.ID] = grp
+			ctOrder = append(ctOrder, ct.ID)
+		}
+		if _, exists := grp.seen[pkStr]; !exists {
+			grp.seen[pkStr] = struct{}{}
+			grp.pks = append(grp.pks, inst.PK())
+		}
+	}
+
+	if len(ctOrder) == 0 {
 		for _, inst := range toFetch {
 			inst.State().SetPrefetched(storeKey, []Model{})
 		}
 		return alreadyCached, nil, nil
 	}
-
-	sourceMeta := instances[0].ModelMeta()
-	targetMeta := gr.TargetMeta
-	if targetMeta == nil && sourceMeta != nil && sourceMeta.registry != nil {
-		if r, err := sourceMeta.registry.resolveTargetLocked(sourceMeta.AppLabel, sourceMeta, gr.TargetModel); err == nil {
-			targetMeta = r
-			gr.TargetMeta = r
-		}
-	}
 	if targetMeta == nil {
 		return nil, nil, dberr.NewFieldError(fmt.Sprintf("GenericRelation %q target %q is not resolved", gr.Name, gr.TargetModel), nil)
-	}
-
-	ctSource := sourceMeta
-	if gr.ForConcreteModel {
-		ctSource = sourceMeta.GetConcreteModel()
-	}
-	ct, err := GetOrCreateContentTypeForModel(ctx, db, ctSource)
-	if err != nil {
-		return nil, nil, err
 	}
 
 	qs := buildPrefetchBaseQS(db, targetMeta, customQS, false)
 	additionalLookups := clonePrefetchSpecs(qs.PrefetchLookups())
 	qs.prefetchLookups = nil
 
-	ctLookup := strings.TrimSuffix(gr.ContentTypeFieldName, "_id") + LookupSep + "pk"
-	if err := qs.query.AddQWithReuse(Q(KV{
-		ctLookup:                      ct.ID,
-		gr.ObjectIDFieldName + "__in": pks,
-	}), true); err != nil {
+	var orQ *QNode
+	for _, ctID := range ctOrder {
+		grp := groupsByCT[ctID]
+		ctLookup := strings.TrimSuffix(grp.gr.ContentTypeFieldName, "_id") + LookupSep + "pk"
+		clause := Q(KV{
+			ctLookup:                          ctID,
+			grp.gr.ObjectIDFieldName + "__in": grp.pks,
+		})
+		if orQ == nil {
+			orQ = clause
+		} else {
+			orQ = Or(orQ, clause)
+		}
+	}
+	if err := qs.query.AddQWithReuse(orQ, true); err != nil {
 		return nil, nil, err
 	}
 	relModels, err := qs.Fetch(ctx)
@@ -1059,14 +1151,25 @@ func prefetchGenericRelation(
 		return nil, nil, err
 	}
 
-	grouped := make(map[string][]Model)
+	type ctPKKey struct {
+		ctID int64
+		pk   string
+	}
+	grouped := make(map[ctPKKey][]Model)
 	for _, rm := range relModels {
+		ctRaw, _ := rm.GetFieldValue(gr.ContentTypeFieldName)
+		ctUnwrapped, ctNil, _ := unwrapValue(ctRaw)
+		var ctID int64
+		if !ctNil && ctUnwrapped != nil {
+			ctID, _ = toInt64Value(ctUnwrapped)
+		}
 		v, _ := rm.GetFieldValue(gr.ObjectIDFieldName)
-		k := normalizePKString(v)
+		k := ctPKKey{ctID: ctID, pk: normalizePKString(v)}
 		grouped[k] = append(grouped[k], rm)
 	}
 	for _, inst := range toFetch {
-		k := normalizePKString(inst.PK())
+		ctID := instCT[inst]
+		k := ctPKKey{ctID: ctID, pk: normalizePKString(inst.PK())}
 		list := grouped[k]
 		if list == nil {
 			list = []Model{}

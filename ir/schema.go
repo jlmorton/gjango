@@ -108,6 +108,9 @@ type RelationIR struct {
 	DBConstraint       bool     `json:"db_constraint"`
 	ParentLink         bool     `json:"parent_link,omitempty"`
 	LimitChoicesToDesc string   `json:"limit_choices_to_desc,omitempty"`
+	ContentTypeField   string   `json:"content_type_field,omitempty"`
+	ObjectIDField      string   `json:"object_id_field,omitempty"`
+	ForConcreteModel   *bool    `json:"for_concrete_model,omitempty"`
 }
 
 // DefaultIR captures a static field default value in a JSON-safe, type-tagged form.

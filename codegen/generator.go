@@ -126,10 +126,11 @@ type modelData struct {
 	DefaultRelatedName   string
 	SelectOnSave         bool
 	StructFields         []*structFieldData
-	LocalFieldExprs      []fieldExprData
-	M2MFieldExprs        []fieldExprData
-	GenericRelationExprs []string
-	IndexExprs           []string
+	LocalFieldExprs        []fieldExprData
+	M2MFieldExprs          []fieldExprData
+	GenericRelationExprs   []string
+	GenericForeignKeyExprs []string
+	IndexExprs             []string
 	ConstraintExprs      []string
 	StaticInitFields     []staticInitData
 	CallableInitFields   []callableInitData
@@ -800,7 +801,38 @@ func buildModelData(
 		if f.Relation != nil && f.Relation.Kind == "generic_relation" {
 			if !m.Proxy && !isInheritedField(rm, f) {
 				targetLabel := resolveTargetLabel(f.Relation.TargetApp, f.Relation.TargetModel, allByLabel)
-				md.GenericRelationExprs = append(md.GenericRelationExprs, fmt.Sprintf("orm.NewGenericRelation(%q, %q)", f.Name, targetLabel))
+				optsArgs := []string{fmt.Sprintf("%q", f.Name), fmt.Sprintf("%q", targetLabel)}
+				if f.Relation.ContentTypeField != "" {
+					optsArgs = append(optsArgs, fmt.Sprintf("orm.WithGenericContentTypeField(%q)", f.Relation.ContentTypeField))
+				}
+				if f.Relation.ObjectIDField != "" {
+					optsArgs = append(optsArgs, fmt.Sprintf("orm.WithGenericObjectIDField(%q)", f.Relation.ObjectIDField))
+				}
+				if f.Relation.ForConcreteModel != nil && !*f.Relation.ForConcreteModel {
+					optsArgs = append(optsArgs, "orm.WithForConcreteModel(false)")
+				}
+				if f.Relation.RelatedQueryName != "" {
+					optsArgs = append(optsArgs, fmt.Sprintf("orm.WithGenericRelatedQueryName(%q)", f.Relation.RelatedQueryName))
+				}
+				md.GenericRelationExprs = append(md.GenericRelationExprs, fmt.Sprintf("orm.NewGenericRelation(%s)", strings.Join(optsArgs, ", ")))
+			}
+			continue
+		}
+		if f.Relation != nil && f.Relation.Kind == "generic_foreign_key" {
+			if !m.Proxy && !isInheritedField(rm, f) {
+				ctField := f.Relation.ContentTypeField
+				if ctField == "" {
+					ctField = "content_type"
+				}
+				fkField := f.Relation.ObjectIDField
+				if fkField == "" {
+					fkField = "object_id"
+				}
+				optsArgs := []string{fmt.Sprintf("%q", f.Name), fmt.Sprintf("%q", ctField), fmt.Sprintf("%q", fkField)}
+				if f.Relation.ForConcreteModel != nil && !*f.Relation.ForConcreteModel {
+					optsArgs = append(optsArgs, "orm.WithGFKForConcreteModel(false)")
+				}
+				md.GenericForeignKeyExprs = append(md.GenericForeignKeyExprs, fmt.Sprintf("orm.NewGenericForeignKey(%s)", strings.Join(optsArgs, ", ")))
 			}
 			continue
 		}

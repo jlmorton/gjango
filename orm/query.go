@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
 )
@@ -28,6 +29,7 @@ type Query struct {
 	Model              *ModelMeta
 	Registry           *Registry
 	Config             *Config
+	DB                 *conn.DB
 	AliasMap           map[string]TableOrJoin
 	AliasOrder         []string
 	AliasRefcount      map[string]int
@@ -320,6 +322,16 @@ func (q *Query) Join(join *Join, reuse map[string]struct{}) string {
 	alias, _ := q.TableAlias(join.TableName, true, join.FilteredRelation)
 	j := *join
 	j.TableAlias = alias
+	if j.JoinField != nil {
+		if provider, ok := j.JoinField.(ExtraJoinConditionProvider); ok {
+			extraCond, extraErr := provider.ExtraJoinCondition(q, j.TableAlias, j.ParentAlias)
+			if extraErr != nil {
+				j.ExtraCondErr = extraErr
+			} else if extraCond != nil {
+				j.ExtraCond = extraCond
+			}
+		}
+	}
 	if j.JoinType != "" {
 		parentLouter := false
 		if j.ParentAlias != "" {
@@ -842,11 +854,36 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 			if len(stepPath) > 0 {
 				targets = stepPath[len(stepPath)-1].TargetFields
 			}
+		case *GenericRelation:
+			jf, jErr := newGenericRelationJoinField(v, curOpts)
+			if jErr != nil {
+				return nil, nil, nil, nil, jErr
+			}
+			stepPath = append(stepPath, jf.GetReversePathInfo(nil)...)
+			finalField = jf
+			if len(stepPath) > 0 {
+				targets = stepPath[len(stepPath)-1].TargetFields
+			}
+		case *GenericRel:
+			jf, jErr := newGenericRelJoinField(v, curOpts)
+			if jErr != nil {
+				return nil, nil, nil, nil, jErr
+			}
+			if jf.linkMeta != nil && jf.linkMeta != curOpts.GetConcreteModel() {
+				stepPath = append(stepPath, curOpts.GetConcreteModel().GetPathToParent(jf.linkMeta)...)
+			}
+			stepPath = append(stepPath, jf.GetReversePathInfo(nil)...)
+			finalField = jf
+			if len(stepPath) > 0 {
+				targets = stepPath[len(stepPath)-1].TargetFields
+			}
+		case *GenericForeignKey:
+			return nil, nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("Field '%s' does not generate an automatic reverse relation and therefore cannot be used for reverse querying. If it is a GenericForeignKey, consider adding a GenericRelation.", v.Name), nil)
 		}
 
 		namesWithPath = append(namesWithPath, NamePath{Name: name, Path: stepPath})
 		for _, p := range stepPath {
-			if !allowMany && (p.M2M || !p.Direct) {
+			if !allowMany && (p.M2M || (!p.Direct && !p.SingleValued)) {
 				return nil, nil, nil, nil, &MultiJoinError{
 					Index:         pos + 1,
 					NamesWithPath: namesWithPath,
@@ -879,6 +916,31 @@ func (q *Query) availableFieldChoices(opts *ModelMeta) []string {
 		for _, rel := range opts.RelatedObjects {
 			if !rel.IsHidden() {
 				add(rel.QueryName())
+			}
+		}
+		for _, gr := range opts.GenericRelations {
+			if gr != nil {
+				add(gr.Name)
+			}
+		}
+		for _, gfk := range opts.GenericForeignKeys {
+			if gfk != nil {
+				add(gfk.Name)
+			}
+		}
+		for _, rgr := range opts.ReverseGenericRelations {
+			if rgr != nil && rgr.GenericRelation != nil && rgr.GenericRelation.RelatedQueryName != "" {
+				add(rgr.GenericRelation.RelatedQueryName)
+			}
+		}
+		for _, p := range opts.GetParentList() {
+			if p == nil {
+				continue
+			}
+			for _, rgr := range p.ReverseGenericRelations {
+				if rgr != nil && rgr.GenericRelation != nil && rgr.GenericRelation.RelatedQueryName != "" {
+					add(rgr.GenericRelation.RelatedQueryName)
+				}
 			}
 		}
 	}
@@ -1778,60 +1840,120 @@ func (q *Query) buildFilterPredicate(
 }
 
 // TrimStart trims leading single-valued hops in a subquery for split_exclude.
-func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool) {
+func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool, Field) {
 	if len(namesWithPath) == 0 {
-		return "", false
+		return "", false, nil
 	}
-	lastNP := namesWithPath[len(namesWithPath)-1]
-	if len(lastNP.Path) == 0 {
-		return "", false
+	var allPaths []PathInfo
+	for _, np := range namesWithPath {
+		allPaths = append(allPaths, np.Path...)
 	}
-	// Replace base table with the first hop's target table and correlate on joining column.
-	firstStep := lastNP.Path[0]
-	initialAlias := q.GetInitialAlias()
-	var childAlias string
-	for _, a := range q.AliasOrder {
-		if a != initialAlias {
-			childAlias = a
+	if len(allPaths) == 0 {
+		return "", false, nil
+	}
+
+	containsLouter := false
+	trimmedPaths := 0
+	var multiStep PathInfo
+	for idx, p := range allPaths {
+		multiStep = p
+		if p.M2M || (!p.Direct && !p.SingleValued) {
 			break
 		}
+		if idx+1 < len(q.AliasOrder) {
+			if nextJoin, ok := q.AliasMap[q.AliasOrder[idx+1]]; ok && nextJoin.GetJoinType() == types.LOUTER {
+				containsLouter = true
+			}
+		}
+		if idx < len(q.AliasOrder) {
+			q.UnrefAlias(q.AliasOrder[idx], 1)
+		}
+		trimmedPaths = idx + 1
 	}
-	containsLouter := false
-	for _, a := range q.AliasOrder {
-		if entry, ok := q.AliasMap[a]; ok && entry.GetJoinType() == types.LOUTER {
-			containsLouter = true
+
+	var prefixParts []string
+	rem := trimmedPaths
+	for _, np := range namesWithPath {
+		if rem-len(np.Path) < 0 {
+			break
+		}
+		prefixParts = append(prefixParts, np.Name)
+		rem -= len(np.Path)
+	}
+	if rem == 0 && len(prefixParts) == 0 && multiStep.JoinField != nil {
+		if frf := multiStep.JoinField.ForeignRelatedFields(); len(frf) > 0 && frf[0] != nil {
+			prefixParts = append(prefixParts, frf[0].Name())
 		}
 	}
-	if childAlias != "" {
-		if childJoin, ok := q.AliasMap[childAlias].(*Join); ok {
-			// Promote childAlias to BaseTable
-			q.AliasMap[childAlias] = &BaseTable{TableName: childJoin.TableName, TableAlias: childAlias}
-			delete(q.AliasMap, initialAlias)
-			var newOrder []string
-			for _, a := range q.AliasOrder {
-				if a != initialAlias {
-					newOrder = append(newOrder, a)
-				}
+
+	var outerCorrField Field
+	if trimmedPaths > 0 && len(allPaths) > 0 {
+		prevStep := allPaths[trimmedPaths-1]
+		if prevStep.JoinField != nil {
+			pairs := prevStep.JoinField.GetJoiningFields(!prevStep.Direct)
+			if len(pairs) > 0 {
+				outerCorrField = pairs[0][0]
 			}
-			q.AliasOrder = newOrder
-			q.BaseTable = childAlias
-			if firstStep.JoinField != nil {
-				pairs := firstStep.JoinField.GetJoiningFields(!firstStep.Direct)
-				if len(pairs) > 0 && pairs[0][1] != nil {
-					q.Select = []Expression{pairs[0][1].GetCol(childAlias)}
+		}
+	} else if multiStep.JoinField != nil {
+		pairs := multiStep.JoinField.GetJoiningFields(!multiStep.Direct)
+		if len(pairs) > 0 {
+			outerCorrField = pairs[0][0]
+		}
+	}
+
+	if trimmedPaths+1 < len(q.AliasOrder) {
+		firstJoinAlias := q.AliasOrder[trimmedPaths+1]
+		prevAlias := q.AliasOrder[trimmedPaths]
+		if firstJoin, ok := q.AliasMap[firstJoinAlias].(*Join); ok {
+			if firstJoin.JoinType != types.LOUTER && firstJoin.FilteredRelation == nil {
+				q.UnrefAlias(prevAlias, 1)
+				if firstJoin.ExtraCond != nil {
+					if q.Where == nil {
+						q.Where = NewWhereNode()
+					}
+					q.Where.Add(firstJoin.ExtraCond, types.AND)
+				}
+				if multiStep.JoinField != nil {
+					pairs := multiStep.JoinField.GetJoiningFields(!multiStep.Direct)
+					if len(pairs) > 0 && pairs[0][1] != nil {
+						q.Select = []Expression{pairs[0][1].GetCol(firstJoinAlias)}
+						q.DefaultCols = false
+					}
+				} else if len(multiStep.TargetFields) > 0 {
+					q.Select = []Expression{multiStep.TargetFields[0].GetCol(firstJoinAlias)}
 					q.DefaultCols = false
 				}
-			} else if len(firstStep.TargetFields) > 0 {
-				q.Select = []Expression{firstStep.TargetFields[0].GetCol(childAlias)}
-				q.DefaultCols = false
+			} else {
+				if multiStep.JoinField != nil {
+					pairs := multiStep.JoinField.GetJoiningFields(!multiStep.Direct)
+					if len(pairs) > 0 && pairs[0][0] != nil {
+						q.Select = []Expression{pairs[0][0].GetCol(prevAlias)}
+						q.DefaultCols = false
+					}
+				}
 			}
 		}
 	}
-	var prefixParts []string
-	for _, np := range namesWithPath {
-		prefixParts = append(prefixParts, np.Name)
+
+	var newOrder []string
+	for _, a := range q.AliasOrder {
+		if q.AliasRefcount[a] > 0 {
+			newOrder = append(newOrder, a)
+		} else {
+			delete(q.AliasMap, a)
+		}
 	}
-	return strings.Join(prefixParts, LookupSep), containsLouter
+	q.AliasOrder = newOrder
+	if len(q.AliasOrder) > 0 {
+		firstAlias := q.AliasOrder[0]
+		if entry, ok := q.AliasMap[firstAlias]; ok {
+			q.AliasMap[firstAlias] = &BaseTable{TableName: entry.GetTableName(), TableAlias: firstAlias}
+			q.BaseTable = firstAlias
+		}
+	}
+
+	return strings.Join(prefixParts, LookupSep), containsLouter, outerCorrField
 }
 
 // SplitExclude converts negated multi-valued relation filters (e.g. ~Q(tags__name="go"))
@@ -1840,6 +1962,7 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 	inner := NewQuery(q.Model)
 	inner.Registry = q.Registry
 	inner.Config = q.Config
+	inner.DB = q.DB
 	inner.FilteredRelations = q.FilteredRelations
 
 	rhs := pred.Value
@@ -1852,7 +1975,7 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 	inner.ClearOrdering(true, true)
 
 	// Build correlation column on the inner multi-valued table before outer aliases are bumped.
-	trimmedPrefix, containsLouter := inner.TrimStart(namesWithPath)
+	trimmedPrefix, containsLouter, outerField := inner.TrimStart(namesWithPath)
 	if len(inner.Select) == 0 && len(namesWithPath) > 0 {
 		lastPath := namesWithPath[len(namesWithPath)-1].Path
 		if len(lastPath) > 0 {
@@ -1869,8 +1992,7 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 	if len(inner.Select) > 0 {
 		if innerCol, ok := inner.Select[0].(*Col); ok {
 			outerAlias := q.GetInitialAlias()
-			var outerField Field
-			if len(namesWithPath) > 0 && len(namesWithPath[0].Path) > 0 {
+			if outerField == nil && len(namesWithPath) > 0 && len(namesWithPath[0].Path) > 0 {
 				pairs := namesWithPath[0].Path[0].JoinField.GetJoiningFields(!namesWithPath[0].Path[0].Direct)
 				if len(pairs) > 0 {
 					outerField = pairs[0][0]

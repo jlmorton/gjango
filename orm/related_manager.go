@@ -4,11 +4,45 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
 )
+
+// RelatedManagerOption configures RelatedManager, ManyRelatedManager, and GenericRelatedObjectManager.
+type RelatedManagerOption func(*relatedManagerConfig)
+
+type relatedManagerConfig struct {
+	isBase        bool
+	managerFilter func(*QuerySet[Model]) *QuerySet[Model]
+}
+
+// WithRelatedManagerBase bypasses the target model's DefaultManagerFilter.
+func WithRelatedManagerBase() RelatedManagerOption {
+	return func(c *relatedManagerConfig) { c.isBase = true }
+}
+
+// WithRelatedManagerFilter overrides the target model's manager queryset filter
+// (mirroring Django's rel(manager="...") syntax).
+func WithRelatedManagerFilter(fn func(*QuerySet[Model]) *QuerySet[Model]) RelatedManagerOption {
+	return func(c *relatedManagerConfig) { c.managerFilter = fn }
+}
+
+func buildRelatedManagerTargetQS(db *conn.DB, targetMeta *ModelMeta, cfg relatedManagerConfig) *QuerySet[Model] {
+	if cfg.managerFilter != nil {
+		qs := NewBaseManager[Model](db, targetMeta).GetQuerySet()
+		if filtered := cfg.managerFilter(qs); filtered != nil {
+			return filtered
+		}
+		return qs
+	}
+	if cfg.isBase {
+		return NewBaseManager[Model](db, targetMeta).GetQuerySet()
+	}
+	return NewManager[Model](db, targetMeta).GetQuerySet()
+}
 
 // RelatedSetOption configures RelatedManager.Set and ManyRelatedManager.Set (and Add).
 type RelatedSetOption func(*relatedSetConfig)
@@ -51,10 +85,17 @@ type RelatedManager struct {
 	targetField Field
 	targetVal   any
 	cacheName   string
+	mgrCfg      relatedManagerConfig
 }
 
 // NewRelatedManager constructs a RelatedManager for instance and reverse relation rel.
-func NewRelatedManager(db *conn.DB, instance Model, rel *ManyToOneRel) (*RelatedManager, error) {
+func NewRelatedManager(db *conn.DB, instance Model, rel *ManyToOneRel, opts ...RelatedManagerOption) (*RelatedManager, error) {
+	var cfg relatedManagerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	if instance == nil {
 		return nil, dberr.NewFieldError("RelatedManager requires a non-nil model instance", nil)
 	}
@@ -98,11 +139,19 @@ func NewRelatedManager(db *conn.DB, instance Model, rel *ManyToOneRel) (*Related
 		targetField: tf,
 		targetVal:   targetVal,
 		cacheName:   cacheName,
+		mgrCfg:      cfg,
 	}, nil
 }
 
+// WithManagerFilter returns a copy of m applying fn instead of the default manager filter.
+func (m *RelatedManager) WithManagerFilter(fn func(*QuerySet[Model]) *QuerySet[Model]) *RelatedManager {
+	cp := *m
+	cp.mgrCfg.managerFilter = fn
+	return &cp
+}
+
 // NewRelatedManagerByName looks up a reverse ManyToOneRel by accessor or query name on instance and builds a RelatedManager.
-func NewRelatedManagerByName(db *conn.DB, instance Model, relName string) (*RelatedManager, error) {
+func NewRelatedManagerByName(db *conn.DB, instance Model, relName string, opts ...RelatedManagerOption) (*RelatedManager, error) {
 	if instance == nil || instance.ModelMeta() == nil {
 		return nil, dberr.NewFieldError("instance and ModelMeta must not be nil", nil)
 	}
@@ -110,7 +159,7 @@ func NewRelatedManagerByName(db *conn.DB, instance Model, relName string) (*Rela
 	for _, r := range meta.RelatedObjects {
 		if m2o, ok := r.(*ManyToOneRel); ok {
 			if m2o.AccessorName() == relName || m2o.QueryName() == relName {
-				return NewRelatedManager(db, instance, m2o)
+				return NewRelatedManager(db, instance, m2o, opts...)
 			}
 		}
 	}
@@ -137,12 +186,14 @@ func (m *RelatedManager) removePrefetchedObjects() {
 // GetQuerySet returns a QuerySet[Model] scoped to instances pointing at m.instance,
 // reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
 func (m *RelatedManager) GetQuerySet() *QuerySet[Model] {
-	qs := NewManager[Model](m.db, m.rel.RelatedModel()).GetQuerySet()
-	if cached, ok := m.instance.State().Prefetched(m.cacheName); ok {
-		qs.resultCache = append([]Model(nil), cached...)
-		qs.hasResultCache = true
-		qs.prefetchDone = true
-		return qs
+	qs := buildRelatedManagerTargetQS(m.db, m.rel.RelatedModel(), m.mgrCfg)
+	if m.mgrCfg.managerFilter == nil && !m.mgrCfg.isBase {
+		if cached, ok := m.instance.State().Prefetched(m.cacheName); ok {
+			qs.resultCache = append([]Model(nil), cached...)
+			qs.hasResultCache = true
+			qs.prefetchDone = true
+			return qs
+		}
 	}
 	if m.targetVal == nil {
 		return qs.None()
@@ -429,35 +480,36 @@ type ManyRelatedManager struct {
 	symmetrical       bool
 	coreFilters       KV
 	sourceVal         any
+	mgrCfg            relatedManagerConfig
 }
 
 // NewManyRelatedManager constructs a forward ManyRelatedManager for instance and m2m field.
-func NewManyRelatedManager(db *conn.DB, instance Model, m2m *ManyToManyField) (*ManyRelatedManager, error) {
+func NewManyRelatedManager(db *conn.DB, instance Model, m2m *ManyToManyField, opts ...RelatedManagerOption) (*ManyRelatedManager, error) {
 	if m2m == nil || m2m.RemoteRel == nil {
 		return nil, dberr.NewFieldError("ManyToManyField must be finalized before constructing ManyRelatedManager", nil)
 	}
-	return newManyRelatedManager(db, instance, m2m.RemoteRel, false)
+	return newManyRelatedManager(db, instance, m2m.RemoteRel, false, opts...)
 }
 
 // NewReverseManyRelatedManager constructs a reverse ManyRelatedManager for instance and rel.
-func NewReverseManyRelatedManager(db *conn.DB, instance Model, rel *ManyToManyRel) (*ManyRelatedManager, error) {
-	return newManyRelatedManager(db, instance, rel, true)
+func NewReverseManyRelatedManager(db *conn.DB, instance Model, rel *ManyToManyRel, opts ...RelatedManagerOption) (*ManyRelatedManager, error) {
+	return newManyRelatedManager(db, instance, rel, true, opts...)
 }
 
 // NewM2MManager resolves either a forward ManyToManyField or reverse ManyToManyRel by name on instance.
-func NewM2MManager(db *conn.DB, instance Model, name string) (*ManyRelatedManager, error) {
+func NewM2MManager(db *conn.DB, instance Model, name string, opts ...RelatedManagerOption) (*ManyRelatedManager, error) {
 	if instance == nil || instance.ModelMeta() == nil {
 		return nil, dberr.NewFieldError("instance and ModelMeta must not be nil", nil)
 	}
 	meta := instance.ModelMeta()
 	for _, mf := range meta.ManyToMany {
 		if mf.Name() == name {
-			return NewManyRelatedManager(db, instance, mf)
+			return NewManyRelatedManager(db, instance, mf, opts...)
 		}
 	}
 	for _, r := range meta.ReverseManyToMany {
 		if r.AccessorName() == name || r.QueryName() == name {
-			return NewReverseManyRelatedManager(db, instance, r)
+			return NewReverseManyRelatedManager(db, instance, r, opts...)
 		}
 	}
 	for _, p := range meta.GetParentList() {
@@ -466,14 +518,20 @@ func NewM2MManager(db *conn.DB, instance Model, name string) (*ManyRelatedManage
 		}
 		for _, r := range p.ReverseManyToMany {
 			if r.AccessorName() == name || r.QueryName() == name {
-				return NewReverseManyRelatedManager(db, instance, r)
+				return NewReverseManyRelatedManager(db, instance, r, opts...)
 			}
 		}
 	}
 	return nil, dberr.NewFieldDoesNotExistError(meta.ObjectName, name, "", nil)
 }
 
-func newManyRelatedManager(db *conn.DB, instance Model, rel *ManyToManyRel, reverse bool) (*ManyRelatedManager, error) {
+func newManyRelatedManager(db *conn.DB, instance Model, rel *ManyToManyRel, reverse bool, opts ...RelatedManagerOption) (*ManyRelatedManager, error) {
+	var cfg relatedManagerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	if instance == nil {
 		return nil, dberr.NewFieldError("ManyRelatedManager requires a non-nil model instance", nil)
 	}
@@ -521,6 +579,7 @@ func newManyRelatedManager(db *conn.DB, instance Model, rel *ManyToManyRel, reve
 		mgr.targetField = fromFK
 		mgr.symmetrical = false
 	}
+	mgr.mgrCfg = cfg
 
 	tf := mgr.sourceField.resolveTargetField()
 	var sourceVal any
@@ -570,15 +629,24 @@ func (m *ManyRelatedManager) hasPrefetchCache() bool {
 	return ok
 }
 
+// WithManagerFilter returns a copy of m applying fn instead of the default manager filter.
+func (m *ManyRelatedManager) WithManagerFilter(fn func(*QuerySet[Model]) *QuerySet[Model]) *ManyRelatedManager {
+	cp := *m
+	cp.mgrCfg.managerFilter = fn
+	return &cp
+}
+
 // GetQuerySet returns a QuerySet[Model] scoped to related target objects,
 // reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
 func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
-	qs := NewManager[Model](m.db, m.targetModel).GetQuerySet()
-	if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
-		qs.resultCache = append([]Model(nil), cached...)
-		qs.hasResultCache = true
-		qs.prefetchDone = true
-		return qs
+	qs := buildRelatedManagerTargetQS(m.db, m.targetModel, m.mgrCfg)
+	if m.mgrCfg.managerFilter == nil && !m.mgrCfg.isBase {
+		if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
+			qs.resultCache = append([]Model(nil), cached...)
+			qs.hasResultCache = true
+			qs.prefetchDone = true
+			return qs
+		}
 	}
 	return qs.nextIsSticky().Filter(m.coreFilters)
 }
@@ -592,7 +660,7 @@ func (m *ManyRelatedManager) Exclude(args ...any) *QuerySet[Model]   { return m.
 func (m *ManyRelatedManager) OrderBy(fields ...any) *QuerySet[Model] { return m.GetQuerySet().OrderBy(fields...) }
 
 func (m *ManyRelatedManager) constrainedTarget() *QuerySet[Model] {
-	if m.targetModel != nil && m.targetModel.DefaultManagerFilter != nil {
+	if m.mgrCfg.managerFilter != nil || (m.targetModel != nil && m.targetModel.DefaultManagerFilter != nil && !m.mgrCfg.isBase) {
 		return nil
 	}
 	if !m.targetField.DBConstraint || m.db == nil || m.db.Features() == nil || !m.db.Features().SupportsForeignKeys() {
@@ -866,6 +934,23 @@ func (m *ManyRelatedManager) buildRemoveFilters(removedIDs []any) *QNode {
 	return qNode
 }
 
+func (m *ManyRelatedManager) hasTargetManagerFilter() bool {
+	return m.mgrCfg.managerFilter != nil || (m.targetModel != nil && m.targetModel.DefaultManagerFilter != nil && !m.mgrCfg.isBase)
+}
+
+func (m *ManyRelatedManager) visibleTargetIDs(ctx context.Context, candidateIDs []any) ([]any, error) {
+	targetRH := m.targetField.resolveTargetField()
+	targetAtt := "pk"
+	if targetRH != nil {
+		targetAtt = targetRH.Attname()
+	}
+	qs := m.GetQuerySet()
+	if len(candidateIDs) > 0 {
+		qs = qs.Filter(KV{"pk__in": candidateIDs})
+	}
+	return qs.ValuesListFlat(ctx, targetAtt)
+}
+
 // Remove unlinks objs (Models or PKs) from m.instance.
 func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 	if len(objs) == 0 {
@@ -881,6 +966,16 @@ func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 	}
 	spFalse := false
 	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		if m.hasTargetManagerFilter() {
+			visible, vErr := m.visibleTargetIDs(txCtx, ids)
+			if vErr != nil {
+				return vErr
+			}
+			ids = visible
+			if len(ids) == 0 {
+				return nil
+			}
+		}
 		mustSendSignals := hasM2MChangedListeners(m.through)
 		if mustSendSignals {
 			if err := sendM2MChanged(m.newM2MEvent(txCtx, "pre_remove", ids)); err != nil {
@@ -902,14 +997,25 @@ func (m *ManyRelatedManager) Remove(ctx context.Context, objs ...any) error {
 func (m *ManyRelatedManager) Clear(ctx context.Context) error {
 	spFalse := false
 	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		m.removePrefetchedObjects()
+		var ids []any
+		if m.hasTargetManagerFilter() {
+			visible, vErr := m.visibleTargetIDs(txCtx, nil)
+			if vErr != nil {
+				return vErr
+			}
+			ids = visible
+			if len(ids) == 0 {
+				return nil
+			}
+		}
 		mustSendSignals := hasM2MChangedListeners(m.through)
 		if mustSendSignals {
 			if err := sendM2MChanged(m.newM2MEvent(txCtx, "pre_clear", nil)); err != nil {
 				return err
 			}
 		}
-		m.removePrefetchedObjects()
-		filters := m.buildRemoveFilters(nil)
+		filters := m.buildRemoveFilters(ids)
 		if _, _, err := NewQuerySet[Model](m.db, m.through).Filter(filters).Delete(txCtx); err != nil {
 			return err
 		}
@@ -1041,6 +1147,411 @@ func (m *ManyRelatedManager) UpdateOrCreate(ctx context.Context, params KV, opts
 		}
 	}
 	return obj, created, nil
+}
+
+// --- GenericRelatedObjectManager (GenericRelation) ---
+
+// GenericRelatedObjectManager manages the one-to-many relation created by a GenericRelation.
+type GenericRelatedObjectManager struct {
+	db                *conn.DB
+	instance          Model
+	gr                *GenericRelation
+	targetMeta        *ModelMeta
+	ctSource          *ModelMeta
+	prefetchCacheName string
+	mgrCfg            relatedManagerConfig
+}
+
+// NewGenericRelatedManager constructs a GenericRelatedObjectManager for instance and gr.
+func NewGenericRelatedManager(db *conn.DB, instance Model, gr *GenericRelation, opts ...RelatedManagerOption) (*GenericRelatedObjectManager, error) {
+	if instance == nil || instance.ModelMeta() == nil {
+		return nil, dberr.NewFieldError("GenericRelatedObjectManager requires a non-nil model instance", nil)
+	}
+	if gr == nil {
+		return nil, dberr.NewFieldError("GenericRelatedObjectManager requires a non-nil GenericRelation", nil)
+	}
+	srcMeta := instance.ModelMeta()
+	if !isModelPKSetForRelation(instance, srcMeta) {
+		return nil, dberr.NewFieldError(fmt.Sprintf("'%s' instance needs to have a primary key value before this relationship can be used.", srcMeta.ObjectName), nil)
+	}
+	targetMeta := gr.TargetMeta
+	if targetMeta == nil && srcMeta.registry != nil {
+		if resolved, err := srcMeta.registry.resolveTargetLocked(srcMeta.AppLabel, srcMeta, gr.TargetModel); err == nil {
+			targetMeta = resolved
+			gr.TargetMeta = resolved
+		}
+	}
+	if targetMeta == nil {
+		return nil, dberr.NewFieldError(fmt.Sprintf("GenericRelation %q target %q is not resolved", gr.Name, gr.TargetModel), nil)
+	}
+	var cfg relatedManagerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	ctSource := srcMeta
+	if gr.ForConcreteModel {
+		ctSource = srcMeta.GetConcreteModel()
+	}
+	return &GenericRelatedObjectManager{
+		db:                db,
+		instance:          instance,
+		gr:                gr,
+		targetMeta:        targetMeta,
+		ctSource:          ctSource,
+		prefetchCacheName: gr.Name,
+		mgrCfg:            cfg,
+	}, nil
+}
+
+// NewGenericRelatedManagerByName looks up a GenericRelation by name on instance and builds a manager.
+func NewGenericRelatedManagerByName(db *conn.DB, instance Model, name string, opts ...RelatedManagerOption) (*GenericRelatedObjectManager, error) {
+	if instance == nil || instance.ModelMeta() == nil {
+		return nil, dberr.NewFieldError("instance and ModelMeta must not be nil", nil)
+	}
+	meta := instance.ModelMeta()
+	gr := meta.GetGenericRelation(name)
+	if gr == nil {
+		return nil, dberr.NewFieldDoesNotExistError(meta.ObjectName, name, "", nil)
+	}
+	return NewGenericRelatedManager(db, instance, gr, opts...)
+}
+
+func (m *GenericRelatedObjectManager) String() string {
+	objName := ""
+	if m.instance != nil && m.instance.ModelMeta() != nil {
+		objName = m.instance.ModelMeta().ObjectName
+	}
+	return fmt.Sprintf("GenericRelatedObjectManager(%s.%s)", objName, m.gr.Name)
+}
+
+// WithManagerFilter returns a copy of m applying fn instead of the target's default manager filter.
+func (m *GenericRelatedObjectManager) WithManagerFilter(fn func(*QuerySet[Model]) *QuerySet[Model]) *GenericRelatedObjectManager {
+	cp := *m
+	cp.mgrCfg.managerFilter = fn
+	return &cp
+}
+
+func (m *GenericRelatedObjectManager) ctRelName() string {
+	return strings.TrimSuffix(m.gr.ContentTypeFieldName, "_id")
+}
+
+func (m *GenericRelatedObjectManager) ctAttname() string {
+	return m.ctRelName() + "_id"
+}
+
+func (m *GenericRelatedObjectManager) removePrefetchedObjects() {
+	if m.instance.State().PrefetchedObjectsCache != nil {
+		delete(m.instance.State().PrefetchedObjectsCache, m.prefetchCacheName)
+	}
+}
+
+func (m *GenericRelatedObjectManager) resolveCT(ctx context.Context) (*ContentType, error) {
+	if m.db == nil {
+		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	return GetOrCreateContentTypeForModel(ctx, m.db, m.ctSource)
+}
+
+// GetQuerySet returns a QuerySet[Model] scoped to related target objects,
+// reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
+func (m *GenericRelatedObjectManager) GetQuerySet() *QuerySet[Model] {
+	qs := buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg)
+	if m.mgrCfg.managerFilter == nil && !m.mgrCfg.isBase {
+		if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
+			qs.resultCache = append([]Model(nil), cached...)
+			qs.hasResultCache = true
+			qs.prefetchDone = true
+			return qs
+		}
+	}
+	ct, err := m.resolveCT(context.Background())
+	if err != nil {
+		qs.err = err
+		return qs
+	}
+	return qs.nextIsSticky().Filter(KV{
+		m.ctRelName() + LookupSep + "pk": ct.ID,
+		m.gr.ObjectIDFieldName:           m.instance.PK(),
+	})
+}
+
+func (m *GenericRelatedObjectManager) All() *QuerySet[Model] { return m.GetQuerySet() }
+func (m *GenericRelatedObjectManager) Fetch(ctx context.Context) ([]Model, error) {
+	return m.GetQuerySet().Fetch(ctx)
+}
+func (m *GenericRelatedObjectManager) Get(ctx context.Context, args ...any) (Model, error) {
+	return m.GetQuerySet().Get(ctx, args...)
+}
+func (m *GenericRelatedObjectManager) First(ctx context.Context) (Model, error) {
+	return m.GetQuerySet().First(ctx)
+}
+func (m *GenericRelatedObjectManager) Filter(args ...any) *QuerySet[Model] {
+	return m.GetQuerySet().Filter(args...)
+}
+func (m *GenericRelatedObjectManager) Exclude(args ...any) *QuerySet[Model] {
+	return m.GetQuerySet().Exclude(args...)
+}
+func (m *GenericRelatedObjectManager) OrderBy(fields ...any) *QuerySet[Model] {
+	return m.GetQuerySet().OrderBy(fields...)
+}
+func (m *GenericRelatedObjectManager) Count(ctx context.Context) (int64, error) {
+	return m.GetQuerySet().Count(ctx)
+}
+func (m *GenericRelatedObjectManager) Exists(ctx context.Context) (bool, error) {
+	return m.GetQuerySet().Exists(ctx)
+}
+
+func (m *GenericRelatedObjectManager) parseObjsAndOpts(args []any) ([]Model, relatedSetConfig, error) {
+	cfg := relatedSetConfig{bulk: true}
+	var objs []Model
+	for _, a := range args {
+		switch v := a.(type) {
+		case RelatedSetOption:
+			if v != nil {
+				v(&cfg)
+			}
+		case Model:
+			objs = append(objs, v)
+		case nil:
+			return nil, cfg, dberr.NewFieldError(fmt.Sprintf("'%s' instance expected, got <nil>", m.targetMeta.ObjectName), nil)
+		default:
+			return nil, cfg, dberr.NewFieldError(fmt.Sprintf("'%s' instance expected, got %T", m.targetMeta.ObjectName, a), nil)
+		}
+	}
+	if !cfg.bulkSet {
+		cfg.bulk = true
+	}
+	return objs, cfg, nil
+}
+
+// Add associates target objs with m.instance by setting their content_type and object_id.
+func (m *GenericRelatedObjectManager) Add(ctx context.Context, args ...any) error {
+	objs, cfg, err := m.parseObjsAndOpts(args)
+	if err != nil {
+		return err
+	}
+	m.removePrefetchedObjects()
+	if len(objs) == 0 {
+		return nil
+	}
+	ct, err := m.resolveCT(ctx)
+	if err != nil {
+		return err
+	}
+	expectedConcrete := m.targetMeta.GetConcreteModel()
+	checkAndSet := func(obj Model) error {
+		if obj == nil || isNilModel(obj) || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
+			return dberr.NewFieldError(fmt.Sprintf("'%s' instance expected, got %T", m.targetMeta.ObjectName, obj), nil)
+		}
+		if err := obj.SetFieldValue(m.gr.ContentTypeFieldName, ct.ID); err != nil {
+			return err
+		}
+		return obj.SetFieldValue(m.gr.ObjectIDFieldName, m.instance.PK())
+	}
+
+	if cfg.bulk {
+		pks := make([]any, 0, len(objs))
+		for _, obj := range objs {
+			if obj == nil || isNilModel(obj) || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
+				return dberr.NewFieldError(fmt.Sprintf("'%s' instance expected, got %T", m.targetMeta.ObjectName, obj), nil)
+			}
+			if obj.State().Adding || !isModelPKSetForRelation(obj, obj.ModelMeta()) {
+				return dberr.NewFieldError(fmt.Sprintf("%v instance isn't saved. Use bulk=False or save the object first.", obj), nil)
+			}
+			if err := checkAndSet(obj); err != nil {
+				return err
+			}
+			pks = append(pks, obj.PK())
+		}
+		_, err := NewBaseManager[Model](m.db, m.targetMeta).
+			Filter(KV{"pk__in": pks}).
+			Update(ctx, KV{
+				m.ctAttname():          ct.ID,
+				m.gr.ObjectIDFieldName: m.instance.PK(),
+			})
+		return err
+	}
+
+	spFalse := false
+	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		for _, obj := range objs {
+			if err := checkAndSet(obj); err != nil {
+				return err
+			}
+			if err := Save(txCtx, m.db, obj); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (m *GenericRelatedObjectManager) clearQuerySet(ctx context.Context, qs *QuerySet[Model], bulk bool) error {
+	m.removePrefetchedObjects()
+	if bulk {
+		_, _, err := qs.Delete(ctx)
+		return err
+	}
+	objs, err := qs.Fetch(ctx)
+	if err != nil {
+		return err
+	}
+	spFalse := false
+	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		for _, obj := range objs {
+			if _, _, err := Delete(txCtx, m.db, obj); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Remove deletes the specified target objs from this GenericRelation (matching Django's GenericRelatedObjectManager.remove).
+func (m *GenericRelatedObjectManager) Remove(ctx context.Context, args ...any) error {
+	objs, cfg, err := m.parseObjsAndOpts(args)
+	if err != nil {
+		return err
+	}
+	if len(objs) == 0 {
+		return nil
+	}
+	pks := make([]any, 0, len(objs))
+	for _, obj := range objs {
+		pks = append(pks, obj.PK())
+	}
+	m.removePrefetchedObjects()
+	return m.clearQuerySet(ctx, m.Filter(KV{"pk__in": pks}), cfg.bulk)
+}
+
+// Clear deletes all target objs in this GenericRelation.
+func (m *GenericRelatedObjectManager) Clear(ctx context.Context, opts ...RelatedSetOption) error {
+	cfg := relatedSetConfig{bulk: true}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if !cfg.bulkSet {
+		cfg.bulk = true
+	}
+	m.removePrefetchedObjects()
+	return m.clearQuerySet(ctx, m.GetQuerySet(), cfg.bulk)
+}
+
+// Set replaces the related objects for m.instance with objs.
+func (m *GenericRelatedObjectManager) Set(ctx context.Context, objs []Model, opts ...RelatedSetOption) error {
+	cfg := relatedSetConfig{bulk: true}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if !cfg.bulkSet {
+		cfg.bulk = true
+	}
+	copied := append([]Model(nil), objs...)
+	m.removePrefetchedObjects()
+	spFalse := false
+	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
+		if cfg.clear {
+			if err := m.Clear(txCtx, WithBulk(cfg.bulk)); err != nil {
+				return err
+			}
+			args := make([]any, 0, len(copied)+1)
+			args = append(args, WithBulk(cfg.bulk))
+			for _, o := range copied {
+				args = append(args, o)
+			}
+			return m.Add(txCtx, args...)
+		}
+
+		oldObjs, err := m.GetQuerySet().Fetch(txCtx)
+		if err != nil {
+			return err
+		}
+		oldMap := make(map[string]Model, len(oldObjs))
+		for _, old := range oldObjs {
+			oldMap[pkKey(old.ModelMeta(), old)] = old
+		}
+		var newObjs []Model
+		for _, obj := range copied {
+			k := pkKey(obj.ModelMeta(), obj)
+			if _, exists := oldMap[k]; exists {
+				delete(oldMap, k)
+			} else {
+				newObjs = append(newObjs, obj)
+			}
+		}
+		if len(oldMap) > 0 {
+			remArgs := make([]any, 0, len(oldMap))
+			for _, old := range oldMap {
+				remArgs = append(remArgs, old)
+			}
+			if err := m.Remove(txCtx, remArgs...); err != nil {
+				return err
+			}
+		}
+		if len(newObjs) > 0 {
+			addArgs := make([]any, 0, len(newObjs)+1)
+			addArgs = append(addArgs, WithBulk(cfg.bulk))
+			for _, o := range newObjs {
+				addArgs = append(addArgs, o)
+			}
+			return m.Add(txCtx, addArgs...)
+		}
+		return nil
+	})
+}
+
+// Create creates a new target object associated with m.instance.
+func (m *GenericRelatedObjectManager) Create(ctx context.Context, attrs KV) (Model, error) {
+	m.removePrefetchedObjects()
+	ct, err := m.resolveCT(ctx)
+	if err != nil {
+		return nil, err
+	}
+	merged := make(KV, len(attrs)+2)
+	maps.Copy(merged, attrs)
+	merged[m.ctAttname()] = ct.ID
+	merged[m.gr.ObjectIDFieldName] = m.instance.PK()
+	return buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg).Create(ctx, merged)
+}
+
+// GetOrCreate looks up or creates a target object associated with m.instance.
+func (m *GenericRelatedObjectManager) GetOrCreate(ctx context.Context, params KV, opts ...GetOrCreateOption) (Model, bool, error) {
+	ct, err := m.resolveCT(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	merged := make(KV, len(params)+2)
+	maps.Copy(merged, params)
+	merged[m.ctAttname()] = ct.ID
+	merged[m.gr.ObjectIDFieldName] = m.instance.PK()
+	obj, created, err := buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg).GetOrCreate(ctx, merged, opts...)
+	if err == nil && created {
+		m.removePrefetchedObjects()
+	}
+	return obj, created, err
+}
+
+// UpdateOrCreate looks up and updates or creates a target object associated with m.instance.
+func (m *GenericRelatedObjectManager) UpdateOrCreate(ctx context.Context, params KV, opts ...GetOrCreateOption) (Model, bool, error) {
+	ct, err := m.resolveCT(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	merged := make(KV, len(params)+2)
+	maps.Copy(merged, params)
+	merged[m.ctAttname()] = ct.ID
+	merged[m.gr.ObjectIDFieldName] = m.instance.PK()
+	obj, created, err := buildRelatedManagerTargetQS(m.db, m.targetMeta, m.mgrCfg).UpdateOrCreate(ctx, merged, opts...)
+	if err == nil {
+		m.removePrefetchedObjects()
+	}
+	return obj, created, err
 }
 
 // Ensure types import isn't unused if types.CASCADE etc. aren't referenced directly here.

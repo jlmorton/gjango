@@ -38,6 +38,7 @@ type PrefetchSpec struct {
 	PrefetchThrough string
 	PrefetchTo      string
 	Queryset        AnyQuerySet
+	Querysets       []AnyQuerySet
 	ToAttr          string
 	Err             error
 }
@@ -75,6 +76,14 @@ func (p *PrefetchSpec) clone() *PrefetchSpec {
 	cp := *p
 	if p.Queryset != nil {
 		cp.Queryset = p.Queryset.CloneAny()
+	}
+	if len(p.Querysets) > 0 {
+		cp.Querysets = make([]AnyQuerySet, len(p.Querysets))
+		for i, qs := range p.Querysets {
+			if qs != nil {
+				cp.Querysets[i] = qs.CloneAny()
+			}
+		}
 	}
 	return &cp
 }
@@ -245,13 +254,16 @@ type QuerySet[T Model] struct {
 
 // NewQuerySet constructs a new QuerySet rooted at meta using db.
 func NewQuerySet[T Model](db *conn.DB, meta *ModelMeta, opts ...QuerySetOption[T]) *QuerySet[T] {
+	q := NewQuery(meta)
+	q.DB = db
 	qs := &QuerySet[T]{
 		meta:  meta,
 		db:    db,
-		query: NewQuery(meta),
+		query: q,
 	}
 	if db != nil {
 		qs.usingAlias = db.Alias()
+		q.UsingAlias = db.Alias()
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -892,7 +904,10 @@ func (qs *QuerySet[T]) UsingDB(db *conn.DB) *QuerySet[T] {
 		cp.usingAlias = db.Alias()
 		if cp.query != nil {
 			cp.query.UsingAlias = db.Alias()
+			cp.query.DB = db
 		}
+	} else if cp.query != nil {
+		cp.query.DB = nil
 	}
 	return cp
 }
@@ -2119,7 +2134,7 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 	}
 
 	inst := newModelForMeta(qs.meta)
-	if err := applyModelAttrs(inst, qs.meta, attrs); err != nil {
+	if err := applyModelAttrsWithDB(ctx, db, inst, qs.meta, attrs); err != nil {
 		return zero, err
 	}
 	for _, pkf := range qs.meta.PKFields() {
@@ -2148,6 +2163,10 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 }
 
 func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
+	return applyModelAttrsWithDB(context.Background(), nil, inst, meta, attrs)
+}
+
+func applyModelAttrsWithDB(ctx context.Context, db *conn.DB, inst Model, meta *ModelMeta, attrs KV) error {
 	for _, rel := range meta.RelatedObjects {
 		acc := rel.AccessorName()
 		if acc == "" {
@@ -2189,6 +2208,20 @@ func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
 		}
 		f, err := meta.GetField(k)
 		if err != nil {
+			if gfk := meta.GetGenericForeignKey(k); gfk != nil {
+				var target Model
+				if val != nil {
+					m, ok := val.(Model)
+					if !ok {
+						return dberr.NewFieldError(fmt.Sprintf("Cannot assign %T to GenericForeignKey %q", val, k), nil)
+					}
+					target = m
+				}
+				if gfkErr := SetGenericForeignKeyObject(ctx, db, inst, gfk, target); gfkErr != nil {
+					return gfkErr
+				}
+				continue
+			}
 			if handled, propErr := meta.SetProperty(inst, k, val); handled {
 				if propErr != nil {
 					return propErr
@@ -2293,7 +2326,7 @@ func (qs *QuerySet[T]) extractModelParams(params KV, defaults KV) (KV, error) {
 		if k == "pk" && qs.meta != nil && qs.meta.PK != nil {
 			continue
 		}
-		if _, err := qs.meta.GetField(k); err != nil && !qs.meta.HasPropertySetter(k) {
+		if _, err := qs.meta.GetField(k); err != nil && qs.meta.GetGenericForeignKey(k) == nil && !qs.meta.HasPropertySetter(k) {
 			invalid = append(invalid, k)
 		}
 	}
@@ -2433,7 +2466,7 @@ func (qs *QuerySet[T]) UpdateOrCreate(ctx context.Context, params KV, opts ...Ge
 			updateDefaults = cfg.defaultsFn()
 		}
 		resolvedUpdates := resolveCallablesKV(updateDefaults)
-		if err := applyModelAttrs(obj, writeQS.meta, resolvedUpdates); err != nil {
+		if err := applyModelAttrsWithDB(txCtx, db, obj, writeQS.meta, resolvedUpdates); err != nil {
 			return err
 		}
 
@@ -2718,6 +2751,36 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 						if err := obj.SetFieldValue(fk.Attname(), relVal); err != nil {
 							return nil, err
 						}
+					}
+				}
+			}
+		}
+		for _, gfk := range concrete.GenericForeignKeys {
+			if gfk == nil {
+				continue
+			}
+			if cached, ok := obj.State().GetCachedField(gfk.Name); ok && cached != nil {
+				if relModel, ok := cached.(Model); ok && !isNilModel(relModel) {
+					relMeta := relModel.ModelMeta()
+					if relMeta == nil || !isModelPKSetForRelation(relModel, relMeta) {
+						return nil, dberr.NewFieldError(
+							fmt.Sprintf("bulk_create() prohibited to prevent data loss due to unsaved related object '%s'.", gfk.Name),
+							nil,
+						)
+					}
+					ctMeta := relMeta
+					if gfk.ForConcreteModel {
+						ctMeta = relMeta.GetConcreteModel()
+					}
+					ct, ctErr := GetOrCreateContentTypeForModel(ctx, db, ctMeta)
+					if ctErr != nil {
+						return nil, ctErr
+					}
+					if err := obj.SetFieldValue(gfk.ContentTypeFieldName, ct.ID); err != nil {
+						return nil, err
+					}
+					if err := obj.SetFieldValue(gfk.ObjectIDFieldName, relModel.PK()); err != nil {
+						return nil, err
 					}
 				}
 			}

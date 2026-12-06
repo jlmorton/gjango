@@ -225,8 +225,39 @@ func (m *ModelMeta) GetAnyField(name string) (any, error) {
 				return rel, nil
 			}
 		}
+		for _, rgr := range p.ReverseGenericRelations {
+			if rgr != nil && rgr.GenericRelation != nil && rgr.GenericRelation.RelatedQueryName == name && name != "" {
+				return rgr, nil
+			}
+		}
 	}
 	return nil, dberr.NewFieldDoesNotExistError(m.ObjectName, name, "", nil)
+}
+
+// GetGenericRelation looks up a GenericRelation on m by name (including inherited ones).
+func (m *ModelMeta) GetGenericRelation(name string) *GenericRelation {
+	if m == nil {
+		return nil
+	}
+	for _, gr := range m.GenericRelations {
+		if gr != nil && gr.Name == name {
+			return gr
+		}
+	}
+	return nil
+}
+
+// GetGenericForeignKey looks up a GenericForeignKey on m by name (including inherited ones).
+func (m *ModelMeta) GetGenericForeignKey(name string) *GenericForeignKey {
+	if m == nil {
+		return nil
+	}
+	for _, gfk := range m.GenericForeignKeys {
+		if gfk != nil && gfk.Name == name {
+			return gfk
+		}
+	}
+	return nil
 }
 
 // GetPrefetchField looks up a forward field, query relation, or reverse accessor name
@@ -508,6 +539,18 @@ func (m *ModelMeta) Normalize() {
 			f.SetModelMeta(m)
 		}
 	}
+	if !m.Abstract && !m.Proxy {
+		for _, gr := range m.GenericRelations {
+			if gr != nil && gr.SourceMeta == nil {
+				gr.SourceMeta = m
+			}
+		}
+		for _, gfk := range m.GenericForeignKeys {
+			if gfk != nil && gfk.ModelMeta == nil {
+				gfk.ModelMeta = m
+			}
+		}
+	}
 
 	m.rebuildFieldCollections()
 }
@@ -518,6 +561,66 @@ func (m *ModelMeta) rebuildFieldCollections() {
 	var concrete []Field
 	var localConcrete []Field
 	var m2mList []*ManyToManyField
+
+	seenGR := make(map[string]struct{})
+	var allGRs []*GenericRelation
+	addGR := func(gr *GenericRelation) {
+		if gr == nil || gr.Name == "" {
+			return
+		}
+		if _, removed := m.RemovedFields[gr.Name]; removed {
+			return
+		}
+		if _, exists := seenGR[gr.Name]; exists {
+			return
+		}
+		seenGR[gr.Name] = struct{}{}
+		allGRs = append(allGRs, gr)
+	}
+
+	seenGFK := make(map[string]struct{})
+	var allGFKs []*GenericForeignKey
+	addGFK := func(gfk *GenericForeignKey) {
+		if gfk == nil || gfk.Name == "" {
+			return
+		}
+		if _, removed := m.RemovedFields[gfk.Name]; removed {
+			return
+		}
+		if _, exists := seenGFK[gfk.Name]; exists {
+			return
+		}
+		seenGFK[gfk.Name] = struct{}{}
+		allGFKs = append(allGFKs, gfk)
+	}
+
+	for _, gr := range m.GenericRelations {
+		addGR(gr)
+	}
+	for _, gfk := range m.GenericForeignKeys {
+		addGFK(gfk)
+	}
+	if m.Proxy && m.ConcreteModel != nil && m.ConcreteModel != m {
+		for _, gr := range m.ConcreteModel.GenericRelations {
+			addGR(gr)
+		}
+		for _, gfk := range m.ConcreteModel.GenericForeignKeys {
+			addGFK(gfk)
+		}
+	}
+	for _, p := range m.GetParentList() {
+		if p == nil {
+			continue
+		}
+		for _, gr := range p.GenericRelations {
+			addGR(gr)
+		}
+		for _, gfk := range p.GenericForeignKeys {
+			addGFK(gfk)
+		}
+	}
+	m.GenericRelations = allGRs
+	m.GenericForeignKeys = allGFKs
 
 	addField := func(f Field, isLocal bool) {
 		if f == nil {

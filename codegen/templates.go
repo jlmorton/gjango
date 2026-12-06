@@ -84,6 +84,13 @@ var {{ .MetaVarName }} = &orm.ModelMeta{
 	{{- end }}
 	},
 {{- end }}
+{{- if .GenericForeignKeyExprs }}
+	GenericForeignKeys: []*orm.GenericForeignKey{
+	{{- range .GenericForeignKeyExprs }}
+		{{ . }},
+	{{- end }}
+	},
+{{- end }}
 {{- if .IndexExprs }}
 	Indexes: []orm.IndexDef{
 	{{- range .IndexExprs }}
