@@ -148,7 +148,7 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 	var klassInfo *KlassInfo
 
 	if q.DefaultCols && meta != nil && !q.ValuesMode {
-		cols, ki := c.getDefaultCols(meta, q.GetInitialAlias(), 0)
+		cols, ki := c.getDefaultCols(meta, q.GetInitialAlias(), "")
 		klassInfo = ki
 		seenColNames := make(map[string]struct{}, len(cols))
 		for i, col := range cols {
@@ -168,7 +168,7 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 			})
 		}
 		if q.SelectRelatedAll || len(q.SelectRelated) > 0 {
-			c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, &items, klassInfo)
+			c.appendSelectRelated(meta, q.GetInitialAlias(), q.SelectRelated, q.SelectRelatedAll, 0, "", &items, klassInfo)
 		}
 	} else {
 		for i, expr := range q.Select {
@@ -221,12 +221,22 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 	return items, klassInfo, annIdx, nil
 }
 
-func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, depth int) ([]*Col, *KlassInfo) {
+func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, prefix string) ([]*Col, *KlassInfo) {
 	q := c.Query
 	var cols []*Col
 	var indices []int
 	onlyFields, isDefer := q.DeferredLoading.Fields, q.DeferredLoading.ExistingIsDefer
 	hasDeferredConfig := len(onlyFields) > 0
+
+	hasPrefixOnly := prefix == ""
+	if hasDeferredConfig && !isDefer && prefix != "" {
+		for k := range onlyFields {
+			if strings.HasPrefix(k, prefix) {
+				hasPrefixOnly = true
+				break
+			}
+		}
+	}
 
 	pkNames := make(map[string]struct{})
 	for _, pkf := range meta.PKFields() {
@@ -235,11 +245,22 @@ func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, depth int) (
 	}
 
 	localAlias := alias
-	for idx, f := range meta.ConcreteFields {
-		if hasDeferredConfig && depth == 0 {
-			_, inSet := onlyFields[f.Name()]
+	for _, f := range meta.ConcreteFields {
+		if hasDeferredConfig && (isDefer || hasPrefixOnly) {
+			nameKey := prefix + f.Name()
+			attKey := prefix + f.Attname()
+			_, inSet := onlyFields[nameKey]
 			if !inSet {
-				_, inSet = onlyFields[f.Attname()]
+				_, inSet = onlyFields[attKey]
+			}
+			if !inSet && !isDefer && f.IsRelation() {
+				relPrefix := nameKey + LookupSep
+				for k := range onlyFields {
+					if strings.HasPrefix(k, relPrefix) {
+						inSet = true
+						break
+					}
+				}
 			}
 			_, isPK := pkNames[f.Name()]
 			if isDefer && inSet && !isPK {
@@ -270,7 +291,7 @@ func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, depth int) (
 			colAlias = curAlias
 		}
 		cols = append(cols, f.GetCol(colAlias))
-		indices = append(indices, idx)
+		indices = append(indices, len(cols)-1)
 	}
 	ki := &KlassInfo{
 		Model:        meta,
@@ -285,6 +306,7 @@ func (c *SQLCompiler) appendSelectRelated(
 	relMap map[string]any,
 	selectAll bool,
 	depth int,
+	prefix string,
 	items *[]SelectItem,
 	parentKlass *KlassInfo,
 ) {
@@ -337,7 +359,8 @@ func (c *SQLCompiler) appendSelectRelated(
 		}
 		targetAlias := c.Query.Join(join, nil)
 		startIdx := len(*items)
-		cols, childKI := c.getDefaultCols(fk.TargetMeta, targetAlias, depth+1)
+		nextPrefix := prefix + fk.Name() + LookupSep
+		cols, childKI := c.getDefaultCols(fk.TargetMeta, targetAlias, nextPrefix)
 		childKI.Field = f
 		childKI.SelectFields = make([]int, len(cols))
 		for i, col := range cols {
@@ -349,7 +372,7 @@ func (c *SQLCompiler) appendSelectRelated(
 		}
 		parentKlass.RelatedKlasses = append(parentKlass.RelatedKlasses, childKI)
 		if selectAll || len(subMap) > 0 {
-			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, items, childKI)
+			c.appendSelectRelated(fk.TargetMeta, targetAlias, subMap, selectAll && len(subMap) == 0, depth+1, nextPrefix, items, childKI)
 		}
 	}
 }
