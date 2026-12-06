@@ -128,6 +128,7 @@ type modelData struct {
 	StructFields         []*structFieldData
 	LocalFieldExprs      []fieldExprData
 	M2MFieldExprs        []fieldExprData
+	GenericRelationExprs []string
 	IndexExprs           []string
 	ConstraintExprs      []string
 	StaticInitFields     []staticInitData
@@ -775,6 +776,13 @@ func buildModelData(
 
 	for i := range m.Fields {
 		f := &m.Fields[i]
+		if f.Relation != nil && f.Relation.Kind == "generic_relation" {
+			if !m.Proxy && !isInheritedField(rm, f) {
+				targetLabel := resolveTargetLabel(f.Relation.TargetApp, f.Relation.TargetModel, allByLabel)
+				md.GenericRelationExprs = append(md.GenericRelationExprs, fmt.Sprintf("orm.NewGenericRelation(%q, %q)", f.Name, targetLabel))
+			}
+			continue
+		}
 		if isVirtualField(f) {
 			continue
 		}
@@ -1791,9 +1799,15 @@ func buildOnDeleteOption(od string, imps map[string]importSpec) string {
 		return "orm.WithOnDelete(types." + od + ")"
 	default:
 		if strings.HasPrefix(od, "SET(") && strings.HasSuffix(od, ")") {
-			inner := strings.TrimSuffix(strings.TrimPrefix(od, "SET("), ")")
+			inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(od, "SET("), ")"))
 			if inner == "None" || inner == "" {
 				return "orm.WithOnDeleteSet(nil)"
+			}
+			if iv, err := strconv.ParseInt(inner, 10, 64); err == nil {
+				return fmt.Sprintf("orm.WithOnDeleteSet(int64(%d))", iv)
+			}
+			if _, err := strconv.ParseFloat(inner, 64); err == nil {
+				return fmt.Sprintf("orm.WithOnDeleteSet(float64(%s))", inner)
 			}
 			return fmt.Sprintf("orm.WithOnDeleteSet(%q)", strings.Trim(inner, "'\""))
 		}

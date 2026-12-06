@@ -102,6 +102,7 @@ type ModelMeta struct {
 	ManyToMany         []*ManyToManyField
 	RelatedObjects     []ReverseRelation
 	ReverseManyToMany  []*ManyToManyRel
+	GenericRelations   []*GenericRelation
 	Ordering           []string
 	OrderingExprs      []any // Optional expression ordering items (overrides Ordering when non-empty)
 	GetLatestBy        []string

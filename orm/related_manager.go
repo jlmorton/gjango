@@ -190,7 +190,7 @@ func (m *RelatedManager) AddWithOptions(ctx context.Context, objs []Model, bulk 
 
 	expectedConcrete := m.rel.RelatedModel().GetConcreteModel()
 	checkAndSet := func(obj Model) error {
-		if obj == nil || obj.ModelMeta() == nil || obj.ModelMeta().GetConcreteModel() != expectedConcrete {
+		if obj == nil || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 			return dberr.NewFieldError(fmt.Sprintf("%q instance expected, got %T", m.rel.RelatedModel().ObjectName, obj), nil)
 		}
 		if err := obj.SetFieldValue(m.fk.Attname(), m.targetVal); err != nil {
@@ -251,7 +251,7 @@ func (m *RelatedManager) RemoveWithOptions(ctx context.Context, objs []Model, bu
 	expectedKey := normalizePKForCompare(m.targetVal)
 	oldIDs := make([]any, 0, len(objs))
 	for _, obj := range objs {
-		if obj == nil || obj.ModelMeta() == nil || obj.ModelMeta().GetConcreteModel() != expectedConcrete {
+		if obj == nil || !isModelOrSubclass(obj.ModelMeta(), expectedConcrete) {
 			return dberr.NewFieldError(fmt.Sprintf("%q instance expected, got %T", m.rel.RelatedModel().ObjectName, obj), nil)
 		}
 		val, err := obj.GetFieldValue(m.fk.Attname())
@@ -658,6 +658,23 @@ func (m *ManyRelatedManager) AddWithDefaults(ctx context.Context, throughDefault
 	})
 }
 
+func isModelOrSubclass(actual, expected *ModelMeta) bool {
+	if actual == nil || expected == nil {
+		return false
+	}
+	actualConcrete := actual.GetConcreteModel()
+	expectedConcrete := expected.GetConcreteModel()
+	if actualConcrete == expectedConcrete {
+		return true
+	}
+	for _, p := range actualConcrete.GetParentList() {
+		if p != nil && p.GetConcreteModel() == expectedConcrete {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *ManyRelatedManager) extractTargetIDs(targetField *ForeignKey, objs []any) ([]any, error) {
 	expectedConcrete := m.targetModel.GetConcreteModel()
 	targetRH := targetField.resolveTargetField()
@@ -666,7 +683,7 @@ func (m *ManyRelatedManager) extractTargetIDs(targetField *ForeignKey, objs []an
 	for _, raw := range objs {
 		var id any
 		if mod, ok := raw.(Model); ok {
-			if mod == nil || mod.ModelMeta() == nil || mod.ModelMeta().GetConcreteModel() != expectedConcrete {
+			if mod == nil || !isModelOrSubclass(mod.ModelMeta(), expectedConcrete) {
 				return nil, dberr.NewFieldError(fmt.Sprintf("%q instance expected, got %T", m.targetModel.ObjectName, raw), nil)
 			}
 			if targetRH != nil {

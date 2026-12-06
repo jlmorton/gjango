@@ -498,6 +498,20 @@ func NewFileField(name string, opts ...FieldOption) *FileField {
 }
 func (f *FileField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
 func (f *FileField) Clone() Field             { cp := *f; return &cp }
+func (f *FileField) PreSave(model Model, add bool) (any, error) {
+	v, err := f.PreSaveValue(model, add)
+	if err != nil {
+		return nil, err
+	}
+	_, isNil, err := unwrapValue(v)
+	if err != nil {
+		return nil, err
+	}
+	if isNil {
+		return "", nil
+	}
+	return v, nil
+}
 
 // FilePathField represents Django's FilePathField (default MaxLength 100).
 type FilePathField struct {

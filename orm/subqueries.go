@@ -164,8 +164,12 @@ func (dq *DeleteQuery) DoQuery(ctx context.Context, exec backend.Executor, b bac
 }
 
 // DeleteBatch deletes rows matching pkList in chunks.
+// GetIteratorChunkSize matches Django's GET_ITERATOR_CHUNK_SIZE.
+const GetIteratorChunkSize = 100
+
+// DeleteBatch deletes rows in pkList in chunks of GetIteratorChunkSize.
 func (dq *DeleteQuery) DeleteBatch(ctx context.Context, exec backend.Executor, b backend.Backend, pkList []any) (int64, error) {
-	const chunkSize = 500
+	const chunkSize = GetIteratorChunkSize
 	var numDeleted int64
 	pkField := dq.GetMeta().PK
 	for offset := 0; offset < len(pkList); offset += chunkSize {

@@ -573,6 +573,9 @@ func (d *Duration) Scan(src any) error {
 	case float64:
 		*d = DurationFromMicroseconds(int64(v))
 		return nil
+	case Duration:
+		*d = v
+		return nil
 	case time.Duration:
 		*d = Duration(v)
 		return nil

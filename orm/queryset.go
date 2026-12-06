@@ -2098,6 +2098,9 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 		for _, name := range cfg.updateFields {
 			f, err := qs.meta.GetField(name)
 			if err != nil {
+				if _, anyErr := qs.meta.GetAnyField(name); anyErr == nil {
+					return nil, dberr.NewFieldError("bulk_create() can only be used with concrete fields in update_fields.", nil)
+				}
 				return nil, err
 			}
 			if !f.IsConcrete() || f.IsManyToMany() {
@@ -2115,6 +2118,9 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 			}
 			f, err := qs.meta.GetField(name)
 			if err != nil {
+				if _, anyErr := qs.meta.GetAnyField(name); anyErr == nil {
+					return nil, dberr.NewFieldError("bulk_create() can only be used with concrete fields in unique_fields.", nil)
+				}
 				return nil, err
 			}
 			if !f.IsConcrete() || f.IsManyToMany() {
@@ -2135,6 +2141,42 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 
 	var withPK, withoutPK []Model
 	for _, obj := range objs {
+		for _, f := range concrete.ConcreteFields {
+			var fk *ForeignKey
+			switch rf := f.(type) {
+			case *ForeignKey:
+				fk = rf
+			case *OneToOneField:
+				fk = &rf.ForeignKey
+			}
+			if fk == nil {
+				continue
+			}
+			if cached, ok := obj.State().GetCachedField(fk.Name()); ok && cached != nil {
+				if relModel, ok := cached.(Model); ok && relModel != nil {
+					relMeta := relModel.ModelMeta()
+					if relMeta == nil || !isModelPKSet(relModel, relMeta) {
+						return nil, dberr.NewFieldError(
+							fmt.Sprintf("bulk_create() prohibited to prevent data loss due to unsaved related object '%s'.", fk.Name()),
+							nil,
+						)
+					}
+					targetField := fk.resolveTargetField()
+					if targetField == nil {
+						targetField = relMeta.PK
+					}
+					if targetField != nil {
+						relVal, err := relModel.GetFieldValue(targetField.Attname())
+						if err != nil {
+							return nil, err
+						}
+						if err := obj.SetFieldValue(fk.Attname(), relVal); err != nil {
+							return nil, err
+						}
+					}
+				}
+			}
+		}
 		if !isModelPKSet(obj, qs.meta) && qs.meta.PK != nil {
 			if genPK := qs.meta.PK.GetPKValueOnSave(obj); genPK != nil {
 				if err := obj.SetFieldValue(qs.meta.PK.Attname(), genPK); err != nil {
@@ -2865,6 +2907,12 @@ func (v *ValuesQuerySet) Alias(aliases map[string]Expression) *ValuesQuerySet {
 }
 func (v *ValuesQuerySet) Count(ctx context.Context) (int64, error)  { return v.base.Count(ctx) }
 func (v *ValuesQuerySet) Exists(ctx context.Context) (bool, error)  { return v.base.Exists(ctx) }
+func (v *ValuesQuerySet) Delete(ctx context.Context) (int64, map[string]int64, error) {
+	if v.base != nil && v.base.err != nil {
+		return 0, nil, v.base.err
+	}
+	return 0, nil, dberr.NewFieldError("Cannot call delete() after .values() or .values_list().", nil)
+}
 func (v *ValuesQuerySet) Aggregate(ctx context.Context, aggs map[string]Expression) (map[string]any, error) {
 	return v.base.Aggregate(ctx, aggs)
 }

@@ -77,6 +77,13 @@ var {{ .MetaVarName }} = &orm.ModelMeta{
 	{{- end }}
 	},
 {{- end }}
+{{- if .GenericRelationExprs }}
+	GenericRelations: []*orm.GenericRelation{
+	{{- range .GenericRelationExprs }}
+		{{ . }},
+	{{- end }}
+	},
+{{- end }}
 {{- if .IndexExprs }}
 	Indexes: []orm.IndexDef{
 	{{- range .IndexExprs }}

@@ -1491,6 +1491,7 @@ func (c *SQLDeleteCompiler) AsSQL() (string, []any, error) {
 	inner := dq.Query.Clone()
 	inner.ClearSelectClause()
 	inner.ClearOrdering(true, true)
+	inner.AnnotationMask = map[string]bool{}
 	pk := dq.GetMeta().PK
 	inner.Select = []Expression{pk.GetCol(dq.GetInitialAlias())}
 

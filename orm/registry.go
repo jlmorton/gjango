@@ -169,7 +169,7 @@ func (r *Registry) Finalize() error {
 
 	var autoThroughs []*ModelMeta
 
-	// 3. Resolve ForeignKey / OneToOneField / ManyToManyField relations.
+	// 3. Resolve ForeignKey / OneToOneField / ManyToManyField / GenericRelation relations.
 	for _, m := range initialModels {
 		if m.Abstract || m.Proxy {
 			continue
@@ -181,6 +181,19 @@ func (r *Registry) Finalize() error {
 					return err
 				}
 			case *ForeignKey:
+				if strings.EqualFold(relField.TargetModel, "contenttypes.contenttype") && relField.TargetMeta == nil {
+					if _, ok := r.byLabelLower["contenttypes.contenttype"]; !ok {
+						ctMeta := ContentTypeMeta
+						if r != DefaultRegistry {
+							ctMeta = newContentTypeMeta()
+						}
+						ctMeta.registry = r
+						r.models = append(r.models, ctMeta)
+						r.byLabel[ctMeta.Label()] = ctMeta
+						r.byLabelLower[ctMeta.LabelLower()] = ctMeta
+						r.byTable[ctMeta.DBTable] = ctMeta
+					}
+				}
 				if err := r.finalizeForeignKey(m, relField, false); err != nil {
 					return err
 				}
@@ -188,6 +201,18 @@ func (r *Registry) Finalize() error {
 				if err := r.finalizeForeignKey(m, &relField.ForeignKey, true); err != nil {
 					return err
 				}
+			}
+		}
+		for _, gr := range m.GenericRelations {
+			if gr == nil {
+				continue
+			}
+			if gr.TargetMeta == nil || gr.TargetMeta.registry != r {
+				resolved, err := r.resolveTargetLocked(m.AppLabel, m, gr.TargetModel)
+				if err != nil {
+					return fmt.Errorf("%s.%s: %w", m.Label(), gr.Name, err)
+				}
+				gr.TargetMeta = resolved
 			}
 		}
 		for _, m2m := range m.ManyToMany {
@@ -220,6 +245,13 @@ func (r *Registry) Finalize() error {
 
 	// Rebuild lookup maps on all models including newly populated RelatedObjects.
 	for _, m := range r.models {
+		if m.Proxy {
+			concrete := m.GetConcreteModel()
+			if concrete != nil && concrete != m {
+				m.RelatedObjects = concrete.RelatedObjects
+				m.ReverseManyToMany = concrete.ReverseManyToMany
+			}
+		}
 		m.rebuildFieldCollections()
 		m.finalized = true
 	}
@@ -281,6 +313,9 @@ func (r *Registry) finalizeForeignObject(source *ModelMeta, fo *ForeignObject) e
 }
 
 func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O bool) error {
+	if fk.OnDelete == "" {
+		return dberr.NewFieldError("on_delete must be callable.", nil)
+	}
 	var target *ModelMeta
 	if fk.TargetMeta != nil && fk.TargetMeta.registry == r {
 		target = fk.TargetMeta
@@ -341,11 +376,16 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 		}
 	}
 
+	concreteTarget := target.GetConcreteModel()
+	if concreteTarget == nil {
+		concreteTarget = target
+	}
+
 	if isO2O {
 		rel := &OneToOneRel{
 			ManyToOneRel: ManyToOneRel{
 				FieldRel:         fk,
-				ModelMeta:        target,
+				ModelMeta:        concreteTarget,
 				RelatedModelMeta: source,
 				FieldName:        toField.Name(),
 				RelName:          relName,
@@ -354,11 +394,11 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 			},
 		}
 		fk.RemoteRel = rel
-		target.RelatedObjects = appendRelUnique(target.RelatedObjects, rel)
+		concreteTarget.RelatedObjects = appendRelUnique(concreteTarget.RelatedObjects, rel)
 	} else {
 		rel := &ManyToOneRel{
 			FieldRel:         fk,
-			ModelMeta:        target,
+			ModelMeta:        concreteTarget,
 			RelatedModelMeta: source,
 			FieldName:        toField.Name(),
 			RelName:          relName,
@@ -366,7 +406,7 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 			Hidden:           hidden,
 		}
 		fk.RemoteRel = rel
-		target.RelatedObjects = appendRelUnique(target.RelatedObjects, rel)
+		concreteTarget.RelatedObjects = appendRelUnique(concreteTarget.RelatedObjects, rel)
 	}
 	return nil
 }
