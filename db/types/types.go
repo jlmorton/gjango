@@ -379,6 +379,19 @@ func (d *Date) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// NaiveLocation marks a Go time.Time as explicitly timezone-naive (matching Python tzinfo=None).
+var NaiveLocation = time.FixedZone("NAIVE", 0)
+
+// NewNaiveDateTime constructs a timezone-naive time.Time value with microsecond precision.
+func NewNaiveDateTime(year int, month time.Month, day, hour, minute, second, microsecond int) time.Time {
+	return time.Date(year, month, day, hour, minute, second, microsecond*1000, NaiveLocation)
+}
+
+// IsNaiveDateTime reports whether t uses NaiveLocation (i.e. explicitly timezone-naive).
+func IsNaiveDateTime(t time.Time) bool {
+	return !t.IsZero() && t.Location() == NaiveLocation
+}
+
 // Time represents a time-of-day with microsecond precision (00:00:00.000000 to 23:59:59.999999).
 type Time struct {
 	Hour        int

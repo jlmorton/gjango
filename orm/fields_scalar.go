@@ -993,6 +993,9 @@ func (f *DateField) GetPrepValue(val any) (any, error) {
 		if v.IsZero() {
 			return nil, nil
 		}
+		if cfg := ActiveConfig(); cfg.UseTZ && !types.IsNaiveDateTime(v) {
+			v = v.In(cfg.Location())
+		}
 		return types.DateFromTime(v), nil
 	case string:
 		if v == "" {
@@ -1072,6 +1075,9 @@ func (f *DateTimeField) GetPrepValue(val any) (any, error) {
 		if v.IsZero() {
 			return nil, nil
 		}
+		if cfg := ActiveConfig(); cfg.UseTZ {
+			return time.Date(v.Year, v.Month, v.Day, 0, 0, 0, 0, cfg.Location()), nil
+		}
 		return v.Time(), nil
 	case string:
 		if v == "" {
@@ -1092,11 +1098,36 @@ func (f *DateTimeField) GetDBPrepValue(val any, b backend.Backend, prepared bool
 	if err != nil || prepped == nil {
 		return nil, err
 	}
+	cfg := ActiveConfig()
 	t := prepped.(time.Time)
+	if cfg.UseTZ {
+		if types.IsNaiveDateTime(t) {
+			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), cfg.Location())
+		}
+		if b != nil && !b.Features().SupportsTimezones() && cfg.ConnTimeZone != nil {
+			l := t.In(cfg.ConnTimeZone)
+			t = time.Date(l.Year(), l.Month(), l.Day(), l.Hour(), l.Minute(), l.Second(), l.Nanosecond(), time.UTC)
+		} else {
+			t = t.UTC()
+		}
+	} else {
+		if types.IsNaiveDateTime(t) {
+			if b != nil && b.Features().SupportsTimezones() {
+				t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), cfg.Location()).UTC()
+			} else {
+				t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+			}
+		} else {
+			if b != nil && !b.Features().SupportsTimezones() && t.Location() != time.UTC {
+				return nil, dberr.NewValidationError(fmt.Sprintf("%s backend does not support timezone-aware datetimes when USE_TZ is False.", b.Vendor()), "invalid", nil)
+			}
+			t = t.UTC()
+		}
+	}
 	if b != nil {
 		return b.Operations().AdaptDatetimeValue(t)
 	}
-	return t.UTC(), nil
+	return t, nil
 }
 func (f *DateTimeField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
 	if _, ok := val.(Expression); ok {
@@ -1104,7 +1135,7 @@ func (f *DateTimeField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
 	}
 	return f.GetDBPrepValue(val, b, false)
 }
-func (f *DateTimeField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+func (f *DateTimeField) FromDBValue(val any, _ Expression, b backend.Backend) (any, error) {
 	if val == nil {
 		return nil, nil
 	}
@@ -1112,14 +1143,41 @@ func (f *DateTimeField) FromDBValue(val any, _ Expression, _ backend.Backend) (a
 	if err != nil || prepped == nil {
 		return prepped, err
 	}
-	if t, ok := prepped.(time.Time); ok {
+	t, ok := prepped.(time.Time)
+	if !ok {
+		return prepped, nil
+	}
+	cfg := ActiveConfig()
+	if cfg.UseTZ {
+		if b != nil && !b.Features().SupportsTimezones() && cfg.ConnTimeZone != nil {
+			return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), cfg.ConnTimeZone).UTC(), nil
+		}
 		return t.UTC(), nil
 	}
-	return prepped, nil
+	if cfg.Location().String() != "UTC" {
+		if types.IsNaiveDateTime(t) {
+			return t, nil
+		}
+		l := t.In(cfg.Location())
+		if b != nil && !b.Features().SupportsTimezones() {
+			l = t
+		}
+		return time.Date(l.Year(), l.Month(), l.Day(), l.Hour(), l.Minute(), l.Second(), l.Nanosecond(), types.NaiveLocation), nil
+	}
+	return t.UTC(), nil
 }
 func (f *DateTimeField) PreSave(model Model, add bool) (any, error) {
 	if f.AutoNow || (add && f.AutoNowAdd) {
+		cfg := ActiveConfig()
 		val := time.Now().UTC()
+		if !cfg.UseTZ {
+			l := val.In(cfg.Location())
+			if cfg.Location().String() != "UTC" {
+				val = time.Date(l.Year(), l.Month(), l.Day(), l.Hour(), l.Minute(), l.Second(), l.Nanosecond(), types.NaiveLocation)
+			} else {
+				val = l
+			}
+		}
 		if err := model.SetFieldValue(f.Attname(), val); err != nil {
 			return nil, err
 		}
@@ -1190,6 +1248,14 @@ func (f *TimeField) GetPrepValue(val any) (any, error) {
 	}
 }
 func (f *TimeField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	u, isNil, _ := unwrapValue(val)
+	if !isNil {
+		if t, ok := u.(time.Time); ok && !t.IsZero() && !types.IsNaiveDateTime(t) && t.Location() != time.UTC {
+			if b != nil && !b.Features().SupportsTimezones() {
+				return nil, dberr.NewValidationError(fmt.Sprintf("%s backend does not support timezone-aware times.", b.Vendor()), "invalid", nil)
+			}
+		}
+	}
 	prepped, err := f.GetPrepValue(val)
 	if err != nil || prepped == nil {
 		return nil, err

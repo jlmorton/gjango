@@ -81,6 +81,9 @@ func (SQLiteOperations) RandomFunctionSQL() string {
 
 func convertTznamesToSQL(tzName string) (any, any) {
 	if tzName != "" {
+		if tz, connTz, ok := strings.Cut(tzName, "@"); ok {
+			return tz, connTz
+		}
 		return tzName, "UTC"
 	}
 	return nil, nil

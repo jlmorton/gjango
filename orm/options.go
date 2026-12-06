@@ -19,6 +19,7 @@ import (
 type Config struct {
 	UseTZ                   bool
 	TimeZone                *time.Location
+	ConnTimeZone            *time.Location
 	DefaultAutoFieldFactory func(name string) Field
 }
 
@@ -38,12 +39,47 @@ func (c *Config) Location() *time.Location {
 	return c.TimeZone
 }
 
+// ConnLocation returns the configured connection time.Location, defaulting to time.UTC.
+func (c *Config) ConnLocation() *time.Location {
+	if c == nil || c.ConnTimeZone == nil {
+		return time.UTC
+	}
+	return c.ConnTimeZone
+}
+
 // TZName returns the IANA timezone name if UseTZ is enabled, or "" otherwise.
 func (c *Config) TZName() string {
 	if c == nil || !c.UseTZ {
 		return ""
 	}
 	return c.Location().String()
+}
+
+// ActiveConfig returns DefaultRegistry.Config or DefaultConfig() if nil.
+func ActiveConfig() *Config {
+	if DefaultRegistry != nil && DefaultRegistry.Config != nil {
+		return DefaultRegistry.Config
+	}
+	return DefaultConfig()
+}
+
+// OverrideTimezoneSettings temporarily sets UseTZ, TimeZone, and ConnTimeZone on DefaultRegistry.Config
+// and returns a restore function.
+func OverrideTimezoneSettings(useTZ bool, tz *time.Location, connTZ *time.Location) func() {
+	if DefaultRegistry.Config == nil {
+		DefaultRegistry.Config = DefaultConfig()
+	}
+	prev := *DefaultRegistry.Config
+	DefaultRegistry.Config.UseTZ = useTZ
+	if tz != nil {
+		DefaultRegistry.Config.TimeZone = tz
+	} else {
+		DefaultRegistry.Config.TimeZone = time.UTC
+	}
+	DefaultRegistry.Config.ConnTimeZone = connTZ
+	return func() {
+		*DefaultRegistry.Config = prev
+	}
 }
 
 // Choice represents a field choice option.

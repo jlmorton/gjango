@@ -102,6 +102,7 @@ type BaseField struct {
 	ArraySize        int
 	AutoNow          bool
 	AutoNowAdd       bool
+	NoSerialize      bool
 	Meta             *ModelMeta
 	CustomLookups    map[string]LookupConstructor
 	CustomTransforms map[string]TransformConstructor
@@ -307,6 +308,10 @@ func WithUniqueForMonth(field string) FieldOption {
 
 func WithUniqueForYear(field string) FieldOption {
 	return func(f *BaseField) { f.UniqueForYear = field }
+}
+
+func WithSerialize(enabled bool) FieldOption {
+	return func(f *BaseField) { f.NoSerialize = !enabled }
 }
 
 // SetAttributesFromName assigns FieldName, FieldAttname, and DBColumn from name.

@@ -44,7 +44,6 @@ func NewRegistry() *Registry {
 		byLabel:      make(map[string]*ModelMeta),
 		byLabelLower: make(map[string]*ModelMeta),
 		byTable:      make(map[string]*ModelMeta),
-		Config:       DefaultConfig(),
 	}
 }
 

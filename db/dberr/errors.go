@@ -100,6 +100,12 @@ var (
 
 	// ErrConnectionDoesNotExist is returned when a named database connection alias does not exist.
 	ErrConnectionDoesNotExist error = &sentinelError{msg: "connection does not exist"}
+
+	// ErrDeserialization is returned when deserialization of serialized objects fails.
+	ErrDeserialization error = &sentinelError{msg: "deserialization error"}
+
+	// ErrSerializerDoesNotExist is returned when a requested serializer format is unknown.
+	ErrSerializerDoesNotExist error = &sentinelError{msg: "serializer does not exist"}
 )
 
 func formatWrappedError(fallback, msg string, err error) string {
@@ -763,4 +769,50 @@ func (e *ConnectionDoesNotExistError) Unwrap() error {
 
 func (e *ConnectionDoesNotExistError) Is(target error) bool {
 	return target == ErrConnectionDoesNotExist
+}
+
+// DeserializationError represents django.core.serializers.base.DeserializationError.
+type DeserializationError struct {
+	Message string
+	Err     error
+}
+
+// NewDeserializationError constructs a DeserializationError.
+func NewDeserializationError(msg string, err error) *DeserializationError {
+	return &DeserializationError{Message: msg, Err: err}
+}
+
+func (e *DeserializationError) Error() string {
+	return formatWrappedError(ErrDeserialization.Error(), e.Message, e.Err)
+}
+
+func (e *DeserializationError) Unwrap() error {
+	return e.Err
+}
+
+func (e *DeserializationError) Is(target error) bool {
+	return target == ErrDeserialization
+}
+
+// SerializerDoesNotExistError represents django.core.serializers.base.SerializerDoesNotExist.
+type SerializerDoesNotExistError struct {
+	Message string
+	Err     error
+}
+
+// NewSerializerDoesNotExistError constructs a SerializerDoesNotExistError.
+func NewSerializerDoesNotExistError(msg string, err error) *SerializerDoesNotExistError {
+	return &SerializerDoesNotExistError{Message: msg, Err: err}
+}
+
+func (e *SerializerDoesNotExistError) Error() string {
+	return formatWrappedError(ErrSerializerDoesNotExist.Error(), e.Message, e.Err)
+}
+
+func (e *SerializerDoesNotExistError) Unwrap() error {
+	return e.Err
+}
+
+func (e *SerializerDoesNotExistError) Is(target error) bool {
+	return target == ErrSerializerDoesNotExist
 }

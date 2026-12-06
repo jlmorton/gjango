@@ -92,7 +92,7 @@ func NewQuery(meta *ModelMeta) *Query {
 	if reg != nil && reg.Config != nil {
 		cfg = reg.Config
 	} else {
-		cfg = DefaultConfig()
+		cfg = ActiveConfig()
 	}
 	return &Query{
 		Model:             meta,
@@ -2846,12 +2846,19 @@ func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *t
 		if err != nil {
 			return "", nil, err
 		}
+		effTZ := tzName
+		if effTZ == "" && b != nil && b.Features().SupportsTimezones() && dq.Config != nil && !dq.Config.UseTZ && dq.Config.Location().String() != "UTC" {
+			effTZ = dq.Config.Location().String()
+		}
+		if effTZ != "" && b != nil && !b.Features().SupportsTimezones() && dq.Config != nil && dq.Config.ConnTimeZone != nil {
+			effTZ = effTZ + "@" + dq.Config.ConnTimeZone.String()
+		}
 		var outSQL string
 		var outParams []any
 		if isDatetime {
-			outSQL, outParams, err = b.Operations().DatetimeTruncSQL(kind, innerSQL, innerParams, tzName)
+			outSQL, outParams, err = b.Operations().DatetimeTruncSQL(kind, innerSQL, innerParams, effTZ)
 		} else {
-			outSQL, outParams, err = b.Operations().DateTruncSQL(kind, innerSQL, innerParams, tzName)
+			outSQL, outParams, err = b.Operations().DateTruncSQL(kind, innerSQL, innerParams, effTZ)
 		}
 		if err != nil {
 			return "", nil, err

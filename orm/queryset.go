@@ -2285,18 +2285,54 @@ func (qs *QuerySet[T]) DatetimesIterator(ctx context.Context, field, kind, order
 			return
 		}
 		dtf := NewDateTimeField("")
+		cfg := ActiveConfig()
+		if dq.Config != nil {
+			cfg = dq.Config
+		}
+		loc := tz
+		if loc == nil && cfg.UseTZ {
+			loc = cfg.Location()
+		}
 		streamSingleColumn(ctx, db, dq, func(raw any) error {
 			if raw == nil {
 				return nil
 			}
-			conv, err := dtf.FromDBValue(raw, nil, db.Backend())
-			if err != nil {
-				return err
-			}
-			if t, ok := conv.(time.Time); ok {
-				if !yield(t, nil) {
-					return errStopIteration
+			var t time.Time
+			switch v := raw.(type) {
+			case time.Time:
+				t = v
+			case string:
+				parsed, pErr := parseDateTimeString(v)
+				if pErr != nil {
+					return pErr
 				}
+				t = parsed
+			case []byte:
+				parsed, pErr := parseDateTimeString(string(v))
+				if pErr != nil {
+					return pErr
+				}
+				t = parsed
+			default:
+				conv, err := dtf.FromDBValue(raw, nil, db.Backend())
+				if err != nil {
+					return err
+				}
+				var ok bool
+				t, ok = conv.(time.Time)
+				if !ok {
+					return nil
+				}
+			}
+			if loc != nil {
+				t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
+			} else if !cfg.UseTZ && cfg.Location().String() != "UTC" {
+				t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), types.NaiveLocation)
+			} else {
+				t = t.UTC()
+			}
+			if !yield(t, nil) {
+				return errStopIteration
 			}
 			return nil
 		}, func(err error) {
@@ -4384,10 +4420,18 @@ func (r *RawQuerySet[T]) Iterator(ctx context.Context) ([]T, error) {
 	}
 	b := db.Backend()
 	sqlStr := r.rawSQL
-	params := r.params
+	params := append([]any(nil), r.params...)
 	if len(r.params) == 1 {
 		if m, ok := r.params[0].(map[string]any); ok {
 			sqlStr, params = expandNamedRawParams(sqlStr, m, b)
+		}
+	}
+	dtfParam := NewDateTimeField("")
+	for i, p := range params {
+		if t, ok := p.(time.Time); ok {
+			if prepped, pErr := dtfParam.GetDBPrepValue(t, b, false); pErr == nil {
+				params[i] = prepped
+			}
 		}
 	}
 	rows, err := db.QueryContext(ctx, sqlStr, params...)

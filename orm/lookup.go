@@ -948,9 +948,13 @@ func (l *BuiltinLookup) tryYearLookupSQL(compiler *SQLCompiler, b backend.Backen
 		return "", nil, false, nil
 	}
 
+	tzName := tr.TZName
+	if tzName == "" && compiler != nil && compiler.Query != nil && compiler.Query.Config != nil {
+		tzName = compiler.Query.Config.TZName()
+	}
 	loc := time.UTC
-	if tr.TZName != "" {
-		if loaded, lerr := time.LoadLocation(tr.TZName); lerr == nil {
+	if tzName != "" {
+		if loaded, lerr := time.LoadLocation(tzName); lerr == nil {
 			loc = loaded
 		}
 	}
@@ -968,16 +972,29 @@ func (l *BuiltinLookup) tryYearLookupSQL(compiler *SQLCompiler, b backend.Backen
 		}
 	} else {
 		var startDT, finishDT time.Time
-		if tr.LookupName == "year" {
-			startDT = time.Date(yearVal, time.January, 1, 0, 0, 0, 0, loc)
-			finishDT = time.Date(yearVal, time.December, 31, 23, 59, 59, 999999000, loc)
+		if tzName == "" {
+			if tr.LookupName == "year" {
+				startDT = time.Date(yearVal, time.January, 1, 0, 0, 0, 0, types.NaiveLocation)
+				finishDT = time.Date(yearVal, time.December, 31, 23, 59, 59, 999999000, types.NaiveLocation)
+			} else {
+				startDT = firstMondayOfISOYear(yearVal, types.NaiveLocation)
+				finishDay := firstMondayOfISOYear(yearVal+1, types.NaiveLocation).AddDate(0, 0, -1)
+				finishDT = time.Date(finishDay.Year(), finishDay.Month(), finishDay.Day(), 23, 59, 59, 999999000, types.NaiveLocation)
+			}
+			startVal = startDT
+			finishVal = finishDT
 		} else {
-			startDT = firstMondayOfISOYear(yearVal, loc)
-			finishDay := firstMondayOfISOYear(yearVal+1, loc).AddDate(0, 0, -1)
-			finishDT = time.Date(finishDay.Year(), finishDay.Month(), finishDay.Day(), 23, 59, 59, 999999000, loc)
+			if tr.LookupName == "year" {
+				startDT = time.Date(yearVal, time.January, 1, 0, 0, 0, 0, loc)
+				finishDT = time.Date(yearVal, time.December, 31, 23, 59, 59, 999999000, loc)
+			} else {
+				startDT = firstMondayOfISOYear(yearVal, loc)
+				finishDay := firstMondayOfISOYear(yearVal+1, loc).AddDate(0, 0, -1)
+				finishDT = time.Date(finishDay.Year(), finishDay.Month(), finishDay.Day(), 23, 59, 59, 999999000, loc)
+			}
+			startVal = startDT.UTC()
+			finishVal = finishDT.UTC()
 		}
-		startVal = startDT.UTC()
-		finishVal = finishDT.UTC()
 	}
 
 	startPrep, err := outField.GetDBPrepValue(startVal, b, false)
@@ -1881,6 +1898,16 @@ func (t *Transform) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		}
 		return fmt.Sprintf("JSON_EXTRACT(%s, %s)", lhsSQL, compiler.NextPlaceholder()), append(lhsParams, path), nil
 	}
+	tzArg := t.TZName
+	if tzArg == "" && compiler != nil && compiler.Query != nil && compiler.Query.Config != nil {
+		tzArg = compiler.Query.Config.TZName()
+	}
+	if tzArg == "" && b != nil && b.Features().SupportsTimezones() && compiler != nil && compiler.Query != nil && compiler.Query.Config != nil && !compiler.Query.Config.UseTZ && compiler.Query.Config.Location().String() != "UTC" {
+		tzArg = compiler.Query.Config.Location().String()
+	}
+	if tzArg != "" && b != nil && !b.Features().SupportsTimezones() && compiler != nil && compiler.Query != nil && compiler.Query.Config != nil && compiler.Query.Config.ConnTimeZone != nil {
+		tzArg = tzArg + "@" + compiler.Query.Config.ConnTimeZone.String()
+	}
 	var sqlStr string
 	var params []any
 	switch t.LookupName {
@@ -1895,9 +1922,9 @@ func (t *Transform) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 	case "abs":
 		return fmt.Sprintf("ABS(%s)", lhsSQL), lhsParams, nil
 	case "date":
-		sqlStr, params, err = ops.DatetimeCastDateSQL(lhsSQL, lhsParams, t.TZName)
+		sqlStr, params, err = ops.DatetimeCastDateSQL(lhsSQL, lhsParams, tzArg)
 	case "time":
-		sqlStr, params, err = ops.DatetimeCastTimeSQL(lhsSQL, lhsParams, t.TZName)
+		sqlStr, params, err = ops.DatetimeCastTimeSQL(lhsSQL, lhsParams, tzArg)
 	default:
 		switch outFieldType {
 		case "TimeField":
@@ -1906,7 +1933,7 @@ func (t *Transform) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 			sqlStr, params, err = ops.DateExtractSQL(t.LookupName, lhsSQL, lhsParams)
 		default:
 			// DateTimeField or unknown temporal expression
-			sqlStr, params, err = ops.DatetimeExtractSQL(t.LookupName, lhsSQL, lhsParams, t.TZName)
+			sqlStr, params, err = ops.DatetimeExtractSQL(t.LookupName, lhsSQL, lhsParams, tzArg)
 		}
 	}
 	if err != nil {
