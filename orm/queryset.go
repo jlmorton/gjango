@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
@@ -37,6 +38,7 @@ type PrefetchSpec struct {
 	PrefetchThrough string
 	PrefetchTo      string
 	Queryset        AnyQuerySet
+	Querysets       []AnyQuerySet
 	ToAttr          string
 	Err             error
 }
@@ -74,6 +76,14 @@ func (p *PrefetchSpec) clone() *PrefetchSpec {
 	cp := *p
 	if p.Queryset != nil {
 		cp.Queryset = p.Queryset.CloneAny()
+	}
+	if len(p.Querysets) > 0 {
+		cp.Querysets = make([]AnyQuerySet, len(p.Querysets))
+		for i, qs := range p.Querysets {
+			if qs != nil {
+				cp.Querysets[i] = qs.CloneAny()
+			}
+		}
 	}
 	return &cp
 }
@@ -244,13 +254,16 @@ type QuerySet[T Model] struct {
 
 // NewQuerySet constructs a new QuerySet rooted at meta using db.
 func NewQuerySet[T Model](db *conn.DB, meta *ModelMeta, opts ...QuerySetOption[T]) *QuerySet[T] {
+	q := NewQuery(meta)
+	q.DB = db
 	qs := &QuerySet[T]{
 		meta:  meta,
 		db:    db,
-		query: NewQuery(meta),
+		query: q,
 	}
 	if db != nil {
 		qs.usingAlias = db.Alias()
+		q.UsingAlias = db.Alias()
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -887,52 +900,80 @@ func (qs *QuerySet[T]) Offset(n int64) *QuerySet[T] {
 	return qs.Slice(n, -1)
 }
 
-// ExtraWithOrderBy adds raw SQL select expressions and extra order_by items (matching Django's QuerySet.extra(select=..., order_by=...)).
-func (qs *QuerySet[T]) ExtraWithOrderBy(selectMap map[string]string, orderBy []string, params ...any) *QuerySet[T] {
-	cp := qs.Extra(selectMap, params...)
+// ExtraArgs configures QuerySet.ExtraOpts (matching Django's QuerySet.extra(select=..., where=..., params=..., tables=..., order_by=..., select_params=...)).
+type ExtraArgs struct {
+	Select       map[string]string
+	SelectParams []any
+	Where        []string
+	Params       []any
+	Tables       []string
+	OrderBy      []string
+}
+
+// ExtraOpts applies full Django extra() clauses to the QuerySet.
+func (qs *QuerySet[T]) ExtraOpts(opts ExtraArgs) *QuerySet[T] {
+	cp := qs.clone()
 	if cp.err != nil {
 		return cp
 	}
-	if len(orderBy) > 0 {
-		cp.query.ExtraOrderBy = append([]string(nil), orderBy...)
+	if len(opts.Select) > 0 {
+		keys := make([]string, 0, len(opts.Select))
+		for k := range opts.Select {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		paramIdx := 0
+		for _, k := range keys {
+			sqlExpr := opts.Select[k]
+			nPh := strings.Count(sqlExpr, "?")
+			var itemParams []any
+			if nPh > 0 && paramIdx+nPh <= len(opts.SelectParams) {
+				itemParams = append([]any(nil), opts.SelectParams[paramIdx:paramIdx+nPh]...)
+				paramIdx += nPh
+			}
+			if _, exists := cp.query.ExtraSelect[k]; !exists {
+				cp.query.ExtraSelectOrder = append(cp.query.ExtraSelectOrder, k)
+			}
+			cp.query.ExtraSelect[k] = ExtraSelectItem{
+				SQL:    sqlExpr,
+				Params: itemParams,
+			}
+		}
+	}
+	if len(opts.Where) > 0 {
+		cp.query.Where.Add(&ExtraWhere{
+			SQLs:   append([]string(nil), opts.Where...),
+			Params: append([]any(nil), opts.Params...),
+		}, types.AND)
+	}
+	for _, tbl := range opts.Tables {
+		if tbl != "" && !containsString(cp.query.ExtraTables, tbl) {
+			cp.query.ExtraTables = append(cp.query.ExtraTables, tbl)
+		}
+	}
+	if len(opts.OrderBy) > 0 {
+		cp.query.ExtraOrderBy = append([]string(nil), opts.OrderBy...)
 	}
 	return cp
+}
+
+// ExtraWithOrderBy adds raw SQL select expressions and extra order_by items (matching Django's QuerySet.extra(select=..., order_by=...)).
+func (qs *QuerySet[T]) ExtraWithOrderBy(selectMap map[string]string, orderBy []string, params ...any) *QuerySet[T] {
+	return qs.ExtraOpts(ExtraArgs{
+		Select:       selectMap,
+		SelectParams: params,
+		OrderBy:      orderBy,
+	})
 }
 
 // Extra adds raw SQL select expressions to the QuerySet (matching Django's QuerySet.extra(select=...)).
 // For model queries, keys that are valid identifiers are stored on ModelState.Extra; non-identifier keys
 // (such as names with dashes) are ignored on model instances but remain selectable via ValuesQuery/ValuesListQuery.
 func (qs *QuerySet[T]) Extra(selectMap map[string]string, params ...any) *QuerySet[T] {
-	cp := qs.clone()
-	if cp.err != nil {
-		return cp
-	}
-	if len(selectMap) == 0 {
-		return cp
-	}
-	keys := make([]string, 0, len(selectMap))
-	for k := range selectMap {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	paramIdx := 0
-	for _, k := range keys {
-		sqlExpr := selectMap[k]
-		nPh := strings.Count(sqlExpr, "?")
-		var itemParams []any
-		if nPh > 0 && paramIdx+nPh <= len(params) {
-			itemParams = append([]any(nil), params[paramIdx:paramIdx+nPh]...)
-			paramIdx += nPh
-		}
-		if _, exists := cp.query.ExtraSelect[k]; !exists {
-			cp.query.ExtraSelectOrder = append(cp.query.ExtraSelectOrder, k)
-		}
-		cp.query.ExtraSelect[k] = ExtraSelectItem{
-			SQL:    sqlExpr,
-			Params: itemParams,
-		}
-	}
-	return cp
+	return qs.ExtraOpts(ExtraArgs{
+		Select:       selectMap,
+		SelectParams: params,
+	})
 }
 
 // Using selects a database connection alias for execution (looking up via attached Connections if configured).
@@ -958,7 +999,10 @@ func (qs *QuerySet[T]) UsingDB(db *conn.DB) *QuerySet[T] {
 		cp.usingAlias = db.Alias()
 		if cp.query != nil {
 			cp.query.UsingAlias = db.Alias()
+			cp.query.DB = db
 		}
+	} else if cp.query != nil {
+		cp.query.DB = nil
 	}
 	return cp
 }
@@ -1224,6 +1268,36 @@ func (qs *QuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 		for _, m := range models {
 			for relField, objMap := range qs.knownRelatedObjects {
 				if _, cached := m.State().GetCachedField(relField.Name()); cached {
+					continue
+				}
+				if fo, isFO := relField.(*ForeignObject); isFO {
+					pairs := fo.RelatedFields()
+					localFields := make([]Field, len(pairs))
+					for i, p := range pairs {
+						localFields[i] = p[0]
+					}
+					if _, key, ok := extractTupleFields(m, localFields); ok {
+						if relObj, exists := objMap[key]; exists {
+							m.State().SetCachedField(fo.Name(), relObj)
+						}
+					}
+					continue
+				}
+				if len(objMap) == 1 && m.State().IsDeferred(relField.Attname()) {
+					for _, relObj := range objMap {
+						if relObj != nil {
+							toVal := relObj.PK()
+							if fk, isFK := asFK(relField); isFK && fk.ToField != "" {
+								if fv, fErr := relObj.GetFieldValue(fk.ToField); fErr == nil {
+									toVal = fv
+								}
+							}
+							if sErr := m.SetFieldValue(relField.Attname(), toVal); sErr == nil {
+								m.State().ClearDeferred(relField.Attname(), relField.Name())
+								m.State().SetCachedField(relField.Name(), relObj)
+							}
+						}
+					}
 					continue
 				}
 				val, err := m.GetFieldValue(relField.Attname())
@@ -2298,7 +2372,7 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 	}
 
 	inst := newModelForMeta(qs.meta)
-	if err := applyModelAttrs(inst, qs.meta, attrs); err != nil {
+	if err := applyModelAttrsWithDB(ctx, db, inst, qs.meta, attrs); err != nil {
 		return zero, err
 	}
 	for _, pkf := range qs.meta.PKFields() {
@@ -2344,6 +2418,10 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 }
 
 func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
+	return applyModelAttrsWithDB(context.Background(), nil, inst, meta, attrs)
+}
+
+func applyModelAttrsWithDB(ctx context.Context, db *conn.DB, inst Model, meta *ModelMeta, attrs KV) error {
 	for _, rel := range meta.RelatedObjects {
 		acc := rel.AccessorName()
 		if acc == "" {
@@ -2388,6 +2466,20 @@ func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
 		}
 		f, err := meta.GetField(k)
 		if err != nil {
+			if gfk := meta.GetGenericForeignKey(k); gfk != nil {
+				var target Model
+				if val != nil {
+					m, ok := val.(Model)
+					if !ok {
+						return dberr.NewFieldError(fmt.Sprintf("Cannot assign %T to GenericForeignKey %q", val, k), nil)
+					}
+					target = m
+				}
+				if gfkErr := SetGenericForeignKeyObject(ctx, db, inst, gfk, target); gfkErr != nil {
+					return gfkErr
+				}
+				continue
+			}
 			if handled, propErr := meta.SetProperty(inst, k, val); handled {
 				if propErr != nil {
 					return propErr
@@ -2412,6 +2504,16 @@ func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
 }
 
 func assignFieldOrRelatedModel(inst Model, f Field, val any) error {
+	if fo, ok := f.(*ForeignObject); ok {
+		if val == nil {
+			return setForeignObjectField(inst, fo, nil)
+		}
+		relModel, isModel := val.(Model)
+		if !isModel {
+			return dberr.NewFieldError(fmt.Sprintf("Cannot assign %T to ForeignObject %q", val, fo.Name()), nil)
+		}
+		return setForeignObjectField(inst, fo, relModel)
+	}
 	if fk, ok := asFK(f); ok {
 		if relModel, isModel := val.(Model); isModel {
 			if isNilModel(relModel) {
@@ -2493,7 +2595,7 @@ func (qs *QuerySet[T]) extractModelParams(params KV, defaults KV) (KV, error) {
 		if k == "pk" && qs.meta != nil && qs.meta.PK != nil {
 			continue
 		}
-		if _, err := qs.meta.GetField(k); err != nil && !qs.meta.HasPropertySetter(k) {
+		if _, err := qs.meta.GetField(k); err != nil && qs.meta.GetGenericForeignKey(k) == nil && !qs.meta.HasPropertySetter(k) {
 			invalid = append(invalid, k)
 		}
 	}
@@ -2633,7 +2735,7 @@ func (qs *QuerySet[T]) UpdateOrCreate(ctx context.Context, params KV, opts ...Ge
 			updateDefaults = cfg.defaultsFn()
 		}
 		resolvedUpdates := resolveCallablesKV(updateDefaults)
-		if err := applyModelAttrs(obj, writeQS.meta, resolvedUpdates); err != nil {
+		if err := applyModelAttrsWithDB(txCtx, db, obj, writeQS.meta, resolvedUpdates); err != nil {
 			return err
 		}
 
@@ -2918,6 +3020,36 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 						if err := obj.SetFieldValue(fk.Attname(), relVal); err != nil {
 							return nil, err
 						}
+					}
+				}
+			}
+		}
+		for _, gfk := range concrete.GenericForeignKeys {
+			if gfk == nil {
+				continue
+			}
+			if cached, ok := obj.State().GetCachedField(gfk.Name); ok && cached != nil {
+				if relModel, ok := cached.(Model); ok && !isNilModel(relModel) {
+					relMeta := relModel.ModelMeta()
+					if relMeta == nil || !isModelPKSetForRelation(relModel, relMeta) {
+						return nil, dberr.NewFieldError(
+							fmt.Sprintf("bulk_create() prohibited to prevent data loss due to unsaved related object '%s'.", gfk.Name),
+							nil,
+						)
+					}
+					ctMeta := relMeta
+					if gfk.ForConcreteModel {
+						ctMeta = relMeta.GetConcreteModel()
+					}
+					ct, ctErr := GetOrCreateContentTypeForModel(ctx, db, ctMeta)
+					if ctErr != nil {
+						return nil, ctErr
+					}
+					if err := obj.SetFieldValue(gfk.ContentTypeFieldName, ct.ID); err != nil {
+						return nil, err
+					}
+					if err := obj.SetFieldValue(gfk.ObjectIDFieldName, relModel.PK()); err != nil {
+						return nil, err
 					}
 				}
 			}
@@ -3782,7 +3914,6 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 	}
 	return cp
 }
-
 // ValuesListQuery narrows or replaces the selected fields on a ValuesQuerySet.
 func (v *ValuesQuerySet) ValuesListQuery(fields ...string) *ValuesQuerySet {
 	return v.ValuesQuery(fields...)
@@ -3808,17 +3939,24 @@ func (v *ValuesQuerySet) ValuesQueryExpr(fields []string, exprs map[string]Expre
 	return cp.ValuesQuery(selFields...)
 }
 
-// Extra adds raw SQL select expressions to a ValuesQuerySet.
-func (v *ValuesQuerySet) Extra(selectMap map[string]string, params ...any) *ValuesQuerySet {
+func (v *ValuesQuerySet) ExtraOpts(opts ExtraArgs) *ValuesQuerySet {
 	cp := v.clone()
-	cp.base = cp.base.Extra(selectMap, params...)
-	if cp.base.err == nil && !cp.explicitFields && len(selectMap) > 0 {
+	cp.base = cp.base.ExtraOpts(opts)
+	if !cp.explicitFields && cp.base.err == nil {
 		cp.fields = nil
 		if err := cp.applyFields(); err != nil {
 			cp.base.err = err
 		}
 	}
 	return cp
+}
+
+// Extra adds raw SQL select expressions to a ValuesQuerySet.
+func (v *ValuesQuerySet) Extra(selectMap map[string]string, params ...any) *ValuesQuerySet {
+	return v.ExtraOpts(ExtraArgs{
+		Select:       selectMap,
+		SelectParams: params,
+	})
 }
 func (v *ValuesQuerySet) Alias(aliases map[string]Expression) *ValuesQuerySet {
 	cp := v.clone()
@@ -3889,10 +4027,16 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 	}
 	defer rows.Close()
 
+	sqlCols, _ := rows.Columns()
+	scanCols := len(compiler.Select)
+	if len(sqlCols) > scanCols {
+		scanCols = len(sqlCols)
+	}
+
 	var result [][]any
 	for rows.Next() {
-		vals := make([]any, len(compiler.Select))
-		ptrs := make([]any, len(compiler.Select))
+		vals := make([]any, scanCols)
+		ptrs := make([]any, scanCols)
 		for i := range vals {
 			ptrs[i] = &vals[i]
 		}
@@ -4050,12 +4194,23 @@ type RawQuerySet[T Model] struct {
 	usingAlias      string
 	rawSQL          string
 	params          []any
+	translations    map[string]string
 	prefetchLookups []*PrefetchSpec
+	executed        bool
+	resultCache     []T
 }
 
 func (r *RawQuerySet[T]) clone() *RawQuerySet[T] {
 	cp := *r
+	cp.executed = false
+	cp.resultCache = nil
 	cp.params = append([]any(nil), r.params...)
+	if len(r.translations) > 0 {
+		cp.translations = make(map[string]string, len(r.translations))
+		for k, v := range r.translations {
+			cp.translations[k] = v
+		}
+	}
 	if len(r.prefetchLookups) > 0 {
 		cp.prefetchLookups = make([]*PrefetchSpec, len(r.prefetchLookups))
 		for i, p := range r.prefetchLookups {
@@ -4063,6 +4218,42 @@ func (r *RawQuerySet[T]) clone() *RawQuerySet[T] {
 		}
 	}
 	return &cp
+}
+
+// Translations returns a cloned RawQuerySet with result column-to-field translations.
+func (r *RawQuerySet[T]) Translations(tr map[string]string) *RawQuerySet[T] {
+	cp := r.clone()
+	if len(tr) == 0 {
+		cp.translations = nil
+		return cp
+	}
+	cp.translations = make(map[string]string, len(tr))
+	for k, v := range tr {
+		cp.translations[k] = v
+	}
+	return cp
+}
+
+// IsExecuted reports whether Fetch or Iterator has executed the underlying query.
+func (r *RawQuerySet[T]) IsExecuted() bool {
+	return r.executed
+}
+
+// String returns Django's RawQuerySet repr format.
+func (r *RawQuerySet[T]) String() string {
+	sqlStr := r.rawSQL
+	if len(r.params) == 1 {
+		if m, ok := r.params[0].(map[string]any); ok {
+			for k, v := range m {
+				sqlStr = strings.ReplaceAll(sqlStr, "%("+k+")s", fmt.Sprint(v))
+			}
+			return fmt.Sprintf("<RawQuerySet: %s>", sqlStr)
+		}
+	}
+	for _, p := range r.params {
+		sqlStr = strings.Replace(sqlStr, "%s", fmt.Sprint(p), 1)
+	}
+	return fmt.Sprintf("<RawQuerySet: %s>", sqlStr)
 }
 
 func (r *RawQuerySet[T]) Using(alias string) *RawQuerySet[T] {
@@ -4110,7 +4301,76 @@ func (r *RawQuerySet[T]) PrefetchRelated(lookups ...any) *RawQuerySet[T] {
 	return cp
 }
 
+// Fetch executes the raw query (or returns cached results if already executed) and maps rows to T.
 func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
+	if r.executed {
+		out := make([]T, len(r.resultCache))
+		copy(out, r.resultCache)
+		return out, nil
+	}
+	res, err := r.Iterator(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.resultCache = res
+	out := make([]T, len(res))
+	copy(out, res)
+	return out, nil
+}
+
+// Len executes Fetch and returns the number of returned instances.
+func (r *RawQuerySet[T]) Len(ctx context.Context) (int, error) {
+	res, err := r.Fetch(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return len(res), nil
+}
+
+// Bool executes Fetch and returns true if at least one instance is returned.
+func (r *RawQuerySet[T]) Bool(ctx context.Context) (bool, error) {
+	res, err := r.Fetch(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(res) > 0, nil
+}
+
+// GetItem executes Fetch and returns the element at index.
+func (r *RawQuerySet[T]) GetItem(ctx context.Context, index int) (T, error) {
+	var zero T
+	res, err := r.Fetch(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if index < 0 || index >= len(res) {
+		return zero, dberr.NewFieldError(fmt.Sprintf("RawQuerySet index %d out of range [0:%d]", index, len(res)), nil)
+	}
+	return res[index], nil
+}
+
+// Slice executes Fetch and returns elements in [start:stop].
+func (r *RawQuerySet[T]) Slice(ctx context.Context, start, stop int) ([]T, error) {
+	res, err := r.Fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if start < 0 {
+		start = 0
+	}
+	if stop > len(res) {
+		stop = len(res)
+	}
+	if start >= stop {
+		return []T{}, nil
+	}
+	out := make([]T, stop-start)
+	copy(out, res[start:stop])
+	return out, nil
+}
+
+// Iterator executes the raw query fresh without reading or populating the result cache.
+func (r *RawQuerySet[T]) Iterator(ctx context.Context) ([]T, error) {
 	db := r.db
 	if db == nil && r.conns != nil && r.usingAlias != "" {
 		var err error
@@ -4122,11 +4382,20 @@ func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
-	rows, err := db.QueryContext(ctx, r.rawSQL, r.params...)
+	b := db.Backend()
+	sqlStr := r.rawSQL
+	params := r.params
+	if len(r.params) == 1 {
+		if m, ok := r.params[0].(map[string]any); ok {
+			sqlStr, params = expandNamedRawParams(sqlStr, m, b)
+		}
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, params...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	r.executed = true
 
 	cols, err := rows.Columns()
 	if err != nil {
@@ -4134,13 +4403,33 @@ func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 	}
 	colToField := make(map[string]Field)
 	if r.meta != nil {
+		byName := make(map[string]Field)
 		for _, f := range r.meta.ConcreteFields {
 			colToField[f.Column()] = f
+			byName[f.Column()] = f
+			byName[f.Attname()] = f
+			byName[f.Name()] = f
+		}
+		for origCol, targetName := range r.translations {
+			if f, ok := byName[targetName]; ok {
+				colToField[origCol] = f
+			}
+		}
+		if r.meta.PK != nil {
+			hasPK := false
+			for _, col := range cols {
+				if f, ok := colToField[col]; ok && f.Attname() == r.meta.PK.Attname() {
+					hasPK = true
+					break
+				}
+			}
+			if !hasPK {
+				return nil, dberr.NewFieldDoesNotExistError(r.meta.ObjectName, r.meta.PK.Name(), "Raw query must include the primary key", nil)
+			}
 		}
 	}
 
 	var models []Model
-	b := db.Backend()
 	for rows.Next() {
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -4198,6 +4487,34 @@ func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 		out[i] = typed
 	}
 	return out, nil
+}
+
+func expandNamedRawParams(rawSQL string, m map[string]any, b backend.Backend) (string, []any) {
+	var sb strings.Builder
+	var args []any
+	idx := 0
+	for i := 0; i < len(rawSQL); {
+		if i+1 < len(rawSQL) && rawSQL[i] == '%' && rawSQL[i+1] == '(' {
+			end := strings.Index(rawSQL[i+2:], ")s")
+			if end >= 0 {
+				key := rawSQL[i+2 : i+2+end]
+				if val, ok := m[key]; ok {
+					idx++
+					ph := "?"
+					if b != nil {
+						ph = b.Operations().Placeholder(idx)
+					}
+					sb.WriteString(ph)
+					args = append(args, val)
+					i += 2 + end + 2
+					continue
+				}
+			}
+		}
+		sb.WriteByte(rawSQL[i])
+		i++
+	}
+	return sb.String(), args
 }
 
 // --- Internal Helpers ---

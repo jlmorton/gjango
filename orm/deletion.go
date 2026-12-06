@@ -200,7 +200,18 @@ func Delete(ctx context.Context, db *conn.DB, models ...Model) (int64, map[strin
 }
 
 // DeleteWithOptions deletes models with optional DeleteOptions (such as WithKeepParents()).
+// If a single model is passed and its ModelMeta defines CustomDelete, CustomDelete is invoked.
 func DeleteWithOptions(ctx context.Context, db *conn.DB, models []Model, opts ...DeleteOption) (int64, map[string]int64, error) {
+	if len(models) == 1 && models[0] != nil {
+		if meta := models[0].ModelMeta(); meta != nil && meta.CustomDelete != nil {
+			return meta.CustomDelete(ctx, db, models[0], opts...)
+		}
+	}
+	return DeleteBase(ctx, db, models, opts...)
+}
+
+// DeleteBase executes Django's collector-based deletion directly (bypassing CustomDelete).
+func DeleteBase(ctx context.Context, db *conn.DB, models []Model, opts ...DeleteOption) (int64, map[string]int64, error) {
 	if len(models) == 0 {
 		return 0, map[string]int64{}, nil
 	}
@@ -1345,6 +1356,7 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 		}
 	}
 
+	syncParentLinkPKValues(inst, meta, loadedAtts)
 	populateParentCaches(inst, meta, loadedAtts, dbAlias)
 
 	for _, childKI := range ki.RelatedKlasses {
@@ -1454,6 +1466,37 @@ func newModelForMeta(meta *ModelMeta) Model {
 		return meta.New()
 	}
 	return NewDynamicModel(meta)
+}
+
+func syncParentLinkPKValues(inst Model, meta *ModelMeta, loadedAtts map[string]struct{}) {
+	if inst == nil || meta == nil || len(meta.Parents) == 0 {
+		return
+	}
+	for _, parent := range meta.ParentOrder {
+		link := meta.Parents[parent]
+		if parent == nil || link == nil {
+			continue
+		}
+		if _, linkLoaded := loadedAtts[link.Attname()]; !linkLoaded {
+			continue
+		}
+		tf := link.resolveTargetField()
+		if tf == nil {
+			tf = parent.PK
+		}
+		if tf == nil {
+			continue
+		}
+		if _, tfLoaded := loadedAtts[tf.Attname()]; !tfLoaded {
+			if linkVal, err := inst.GetFieldValue(link.Attname()); err == nil {
+				if _, isNil, _ := unwrapValue(linkVal); !isNil {
+					_ = inst.SetFieldValue(tf.Attname(), linkVal)
+					loadedAtts[tf.Attname()] = struct{}{}
+				}
+			}
+		}
+		syncParentLinkPKValues(inst, parent, loadedAtts)
+	}
 }
 
 func populateParentCaches(inst Model, meta *ModelMeta, loadedAtts map[string]struct{}, dbAlias string) {

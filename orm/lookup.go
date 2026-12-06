@@ -254,6 +254,13 @@ func IsNull(lhs Expression, rhs any) *IsNullLookup {
 	return newIsNullLookup(lhs, rhs)
 }
 
+// StartsWith constructs a StartsWith(lhs, rhs) lookup expression.
+func StartsWith(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("startswith", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "StartsWith"
+	return l
+}
+
 // YearLookupExpr represents Django's base YearLookup class.
 type YearLookupExpr struct {
 	BuiltinLookup
@@ -771,7 +778,20 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		return rhsSQL, params, nil
 	}
 	if q, ok := l.Rhs.(*Query); ok {
-		sq := NewSubquery(q)
+		sq, err := prepareSubqueryForLookup(l.Name, q, compiler.Query)
+		if err != nil {
+			return "", nil, err
+		}
+		return sq.AsSQL(compiler, b)
+	}
+	if qsProvider, ok := l.Rhs.(interface{ RawQuery() *Query }); ok {
+		if errProvider, hasErr := l.Rhs.(interface{ Err() error }); hasErr && errProvider.Err() != nil {
+			return "", nil, errProvider.Err()
+		}
+		sq, err := prepareSubqueryForLookup(l.Name, qsProvider.RawQuery(), compiler.Query)
+		if err != nil {
+			return "", nil, err
+		}
 		return sq.AsSQL(compiler, b)
 	}
 	val := l.Rhs
@@ -2231,4 +2251,820 @@ func (l *JSONContainsLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (st
 		return fmt.Sprintf("JSON_CONTAINS(%s, %s)", rhsSQL, lhsSQL), params, nil
 	}
 	return fmt.Sprintf("JSON_CONTAINS(%s, %s)", lhsSQL, rhsSQL), params, nil
+}
+
+// --- Tuple Lookups (Django 5.2) ---
+
+// TupleExpr represents a tuple of SQL expressions (Django's Tuple).
+type TupleExpr struct {
+	BaseExpression
+	Exprs []Expression
+}
+
+// NewTuple constructs a TupleExpr from expressions.
+func NewTuple(exprs ...Expression) *TupleExpr {
+	return &TupleExpr{Exprs: append([]Expression(nil), exprs...)}
+}
+
+func (t *TupleExpr) GetSourceExpressions() []Expression { return t.Exprs }
+func (t *TupleExpr) SetSourceExpressions(exprs []Expression) {
+	t.Exprs = append([]Expression(nil), exprs...)
+}
+func (t *TupleExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	resolved := make([]Expression, len(t.Exprs))
+	for i, e := range t.Exprs {
+		r, err := e.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		resolved[i] = r
+	}
+	return &TupleExpr{BaseExpression: t.BaseExpression, Exprs: resolved}, nil
+}
+func (t *TupleExpr) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	parts := make([]string, len(t.Exprs))
+	var params []any
+	for i, e := range t.Exprs {
+		s, p, err := compiler.Compile(e)
+		if err != nil {
+			return "", nil, err
+		}
+		parts[i] = s
+		params = append(params, p...)
+	}
+	return "(" + strings.Join(parts, ", ") + ")", params, nil
+}
+func (t *TupleExpr) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *t
+	cp.Exprs = make([]Expression, len(t.Exprs))
+	for i, e := range t.Exprs {
+		cp.Exprs[i] = e.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+func (t *TupleExpr) Clone() Expression {
+	cp := *t
+	cp.Exprs = make([]Expression, len(t.Exprs))
+	for i, e := range t.Exprs {
+		cp.Exprs[i] = e.Clone()
+	}
+	return &cp
+}
+
+// TupleLookup implements Django 5.2's TupleExact, TupleGreaterThan, TupleGreaterThanOrEqual,
+// TupleLessThan, TupleLessThanOrEqual, TupleIn, and TupleIsNull lookups.
+type TupleLookup struct {
+	BaseExpression
+	Name         string
+	LHSExprs     []Expression
+	RHSRaw       any
+	RHSTuple     []any
+	RHSTuples    [][]any
+	RHSSubquery  *Subquery
+	RHSIsNull    bool
+	LHSStr       string
+	TargetFields []Field
+	TargetMeta   *ModelMeta
+	FromRelation bool
+	err          error
+}
+
+// TupleExact constructs a composite exact lookup.
+func TupleExact(lhs, rhs any) *TupleLookup {
+	return newTupleLookup("exact", lhs, rhs)
+}
+
+// TupleGreaterThan constructs a composite gt lookup.
+func TupleGreaterThan(lhs, rhs any) *TupleLookup {
+	return newTupleLookup("gt", lhs, rhs)
+}
+
+// TupleGreaterThanOrEqual constructs a composite gte lookup.
+func TupleGreaterThanOrEqual(lhs, rhs any) *TupleLookup {
+	return newTupleLookup("gte", lhs, rhs)
+}
+
+// TupleLessThan constructs a composite lt lookup.
+func TupleLessThan(lhs, rhs any) *TupleLookup {
+	return newTupleLookup("lt", lhs, rhs)
+}
+
+// TupleLessThanOrEqual constructs a composite lte lookup.
+func TupleLessThanOrEqual(lhs, rhs any) *TupleLookup {
+	return newTupleLookup("lte", lhs, rhs)
+}
+
+// TupleIn constructs a composite in lookup.
+func TupleIn(lhs, rhs any) *TupleLookup {
+	return newTupleLookup("in", lhs, rhs)
+}
+
+// TupleIsNull constructs a composite isnull lookup.
+func TupleIsNull(lhs, rhs any) *TupleLookup {
+	return newTupleLookup("isnull", lhs, rhs)
+}
+
+func parseTupleLHS(lhs any) ([]Expression, string, error) {
+	var raw []any
+	switch v := lhs.(type) {
+	case *TupleExpr:
+		exprs := append([]Expression(nil), v.Exprs...)
+		return exprs, formatTupleLHSStr(exprs), nil
+	case []Expression:
+		exprs := append([]Expression(nil), v...)
+		return exprs, formatTupleLHSStr(exprs), nil
+	case []any:
+		raw = v
+	default:
+		rv := reflect.ValueOf(lhs)
+		if rv.IsValid() && (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) {
+			raw = make([]any, rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				raw[i] = rv.Index(i).Interface()
+			}
+		} else {
+			return nil, "", dberr.NewFieldError(fmt.Sprintf("tuple lookup LHS must be a slice of expressions, got %T", lhs), nil)
+		}
+	}
+	exprs := make([]Expression, len(raw))
+	for i, item := range raw {
+		switch x := item.(type) {
+		case Expression:
+			exprs[i] = x
+		case string:
+			exprs[i] = F(x)
+		default:
+			return nil, "", dberr.NewFieldError(fmt.Sprintf("tuple lookup LHS element %d must be an Expression, got %T", i, item), nil)
+		}
+	}
+	return exprs, formatTupleLHSStr(exprs), nil
+}
+
+func formatTupleLHSStr(exprs []Expression) string {
+	names := make([]string, len(exprs))
+	for i, e := range exprs {
+		switch x := e.(type) {
+		case *FExpr:
+			names[i] = fmt.Sprintf("'%s'", x.Name)
+		case *Col:
+			if x.Target != nil {
+				names[i] = fmt.Sprintf("'%s'", x.Target.Name())
+			} else {
+				names[i] = fmt.Sprintf("'%s'", x.Alias)
+			}
+		default:
+			names[i] = fmt.Sprintf("'%T'", e)
+		}
+	}
+	return "(" + strings.Join(names, ", ") + ")"
+}
+
+func extractSubqueryQuery(rhs any) (*Query, bool, error) {
+	switch v := rhs.(type) {
+	case *Query:
+		return v, true, nil
+	case *Subquery:
+		return v.Query, true, nil
+	case interface{ RawQuery() *Query }:
+		if errP, hasErr := rhs.(interface{ Err() error }); hasErr && errP.Err() != nil {
+			return nil, true, errP.Err()
+		}
+		return v.RawQuery(), true, nil
+	default:
+		return nil, false, nil
+	}
+}
+
+func rhsTypeNameForError(rhs any) string {
+	switch v := rhs.(type) {
+	case *InLookup:
+		return "In"
+	case *BuiltinLookup:
+		if v.TypeTag != "" {
+			return v.TypeTag
+		}
+		return v.Name
+	case *IsNullLookup:
+		return "IsNull"
+	case *FExpr:
+		return "F"
+	default:
+		t := reflect.TypeOf(rhs)
+		if t == nil {
+			return "NoneType"
+		}
+		for t.Kind() == reflect.Ptr {
+			t = t.Elem()
+		}
+		return t.Name()
+	}
+}
+
+func newTupleLookup(name string, lhs, rhs any) *TupleLookup {
+	tl := &TupleLookup{
+		Name:   name,
+		RHSRaw: rhs,
+	}
+	exprs, lhsStr, err := parseTupleLHS(lhs)
+	if err != nil {
+		tl.err = err
+		return tl
+	}
+	tl.LHSExprs = exprs
+	tl.LHSStr = lhsStr
+	tl.validateAndPrep(nil)
+	return tl
+}
+
+func (l *TupleLookup) Err() error      { return l.err }
+func (l *TupleLookup) Validate() error { return l.err }
+func (l *TupleLookup) Conditional() bool {
+	return true
+}
+func (l *TupleLookup) LookupName() string { return l.Name }
+func (l *TupleLookup) LHS() Expression {
+	if len(l.LHSExprs) == 1 {
+		return l.LHSExprs[0]
+	}
+	return &TupleExpr{Exprs: l.LHSExprs}
+}
+func (l *TupleLookup) RHS() any {
+	if l.Name == "isnull" {
+		return l.RHSIsNull
+	}
+	if l.RHSSubquery != nil {
+		return l.RHSSubquery
+	}
+	return l.RHSRaw
+}
+
+func (l *TupleLookup) validateAndPrep(outer *Query) {
+	if l.err != nil {
+		return
+	}
+	nLHS := len(l.LHSExprs)
+	if l.Name == "isnull" {
+		if subq, isSubq, sErr := extractSubqueryQuery(l.RHSRaw); isSubq {
+			if sErr != nil {
+				l.err = sErr
+				return
+			}
+			_ = subq
+			if l.FromRelation {
+				l.err = dberr.NewFieldError("'isnull' doesn't support multi-column subqueries.", nil)
+				return
+			}
+			l.err = dberr.NewFieldError("The QuerySet value for an isnull lookup must be True or False.", nil)
+			return
+		}
+		switch v := l.RHSRaw.(type) {
+		case bool:
+			l.RHSIsNull = v
+			return
+		case []bool:
+			if len(v) == 1 {
+				l.RHSIsNull = v[0]
+				return
+			}
+		case []any:
+			if len(v) == 1 {
+				if b, ok := v[0].(bool); ok {
+					l.RHSIsNull = b
+					return
+				}
+			}
+		}
+		l.err = dberr.NewFieldError("The QuerySet value for an isnull lookup must be True or False.", nil)
+		return
+	}
+
+	if subq, isSubq, sErr := extractSubqueryQuery(l.RHSRaw); isSubq {
+		if sErr != nil {
+			l.err = sErr
+			return
+		}
+		if subq == nil {
+			l.err = dberr.NewFieldError("Subquery has nil Query", nil)
+			return
+		}
+		if outer != nil && subq.UsingAlias != "" && subq.UsingAlias != outer.UsingAlias {
+			l.err = dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
+			return
+		}
+		if l.Name != "in" && l.Name != "exact" {
+			l.err = dberr.NewFieldError(fmt.Sprintf("'%s' doesn't support multi-column subqueries.", l.Name), nil)
+			return
+		}
+		if l.Name == "exact" {
+			numCols := len(subq.Select)
+			if numCols == 0 && len(subq.ValuesSelect) > 0 {
+				numCols = len(subq.ValuesSelect)
+			}
+			if numCols == 0 && subq.DefaultCols && !subq.ValuesMode {
+				numCols = 1
+			}
+			if numCols != nLHS {
+				l.err = dberr.NewFieldError(fmt.Sprintf("The QuerySet value for the exact lookup must have %d selected fields (received %d)", nLHS, numCols), nil)
+				return
+			}
+			l.err = dberr.NewFieldError("'exact' doesn't support multi-column subqueries.", nil)
+			return
+		}
+		// l.Name == "in"
+		cloned := subq.Clone()
+		if l.FromRelation && !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
+			l.TargetMeta != nil && cloned.Model != nil &&
+			cloned.Model.GetConcreteModel() == l.TargetMeta.GetConcreteModel() && len(l.TargetFields) == nLHS {
+			sel := make([]Expression, nLHS)
+			initAlias := cloned.GetInitialAlias()
+			for i, tf := range l.TargetFields {
+				sel[i] = tf.GetCol(initAlias)
+			}
+			cloned.Select = sel
+			cloned.DefaultCols = false
+			cloned.AnnotationMask = make(map[string]bool)
+		} else {
+			numCols := len(cloned.Select)
+			if numCols == 0 && len(cloned.ValuesSelect) > 0 {
+				numCols = len(cloned.ValuesSelect)
+			}
+			if numCols == 0 && cloned.DefaultCols && !cloned.ValuesMode {
+				numCols = 1
+			}
+			if numCols != nLHS {
+				l.err = dberr.NewFieldError(fmt.Sprintf("The QuerySet value for the 'in' lookup must have %d selected fields (received %d)", nLHS, numCols), nil)
+				return
+			}
+		}
+		l.RHSSubquery = NewSubquery(cloned)
+		return
+	}
+
+	if expr, isExpr := l.RHSRaw.(Expression); isExpr {
+		if l.Name == "in" {
+			l.err = dberr.NewFieldError(fmt.Sprintf("'in' subquery lookup of %s must be a Query object (received %q)", l.LHSStr, rhsTypeNameForError(expr)), nil)
+			return
+		}
+		l.err = dberr.NewFieldError(fmt.Sprintf("'%s' subquery lookup of %s only supports OuterRef and QuerySet objects (received %q)", l.Name, l.LHSStr, rhsTypeNameForError(expr)), nil)
+		return
+	}
+
+	if l.Name == "in" {
+		if l.FromRelation {
+			items, ok := toTupleAnySlice(l.RHSRaw)
+			if !ok {
+				l.err = dberr.NewFieldError(fmt.Sprintf("'in' lookup of %s must be a tuple or a list", l.LHSStr), nil)
+				return
+			}
+			tuples := make([][]any, 0, len(items))
+			for _, item := range items {
+				tVals, tErr := normalizeTupleRelationValue(item, l.TargetFields)
+				if tErr != nil {
+					l.err = tErr
+					return
+				}
+				if len(tVals) != nLHS {
+					l.err = dberr.NewFieldError(fmt.Sprintf("'in' lookup of %s must have %d elements each", l.LHSStr, nLHS), nil)
+					return
+				}
+				tuples = append(tuples, tVals)
+			}
+			l.RHSTuples = tuples
+			return
+		}
+		items, ok := toTupleAnySlice(l.RHSRaw)
+		if !ok {
+			l.err = dberr.NewFieldError(fmt.Sprintf("'in' lookup of %s must be a tuple or a list", l.LHSStr), nil)
+			return
+		}
+		tuples := make([][]any, 0, len(items))
+		for _, item := range items {
+			sub, isSub := toTupleAnySlice(item)
+			if !isSub {
+				l.err = dberr.NewFieldError(fmt.Sprintf("'in' lookup of %s must be a collection of tuples or lists", l.LHSStr), nil)
+				return
+			}
+			if len(sub) != nLHS {
+				l.err = dberr.NewFieldError(fmt.Sprintf("'in' lookup of %s must have %d elements each", l.LHSStr, nLHS), nil)
+				return
+			}
+			tuples = append(tuples, sub)
+		}
+		l.RHSTuples = tuples
+		return
+	}
+
+	// exact, gt, gte, lt, lte
+	if l.FromRelation {
+		if _, isModel := l.RHSRaw.(Model); isModel {
+			tVals, tErr := normalizeTupleRelationValue(l.RHSRaw, l.TargetFields)
+			if tErr != nil {
+				l.err = tErr
+				return
+			}
+			if len(tVals) != nLHS {
+				l.err = dberr.NewFieldError(fmt.Sprintf("'%s' lookup of %s must have %d elements", l.Name, l.LHSStr, nLHS), nil)
+				return
+			}
+			l.RHSTuple = tVals
+			return
+		}
+		vals, ok := toTupleAnySlice(l.RHSRaw)
+		if !ok {
+			// Scalar passed to composite relation filter (e.g. customer=1) becomes 1-tuple and fails length check.
+			l.err = dberr.NewFieldError(fmt.Sprintf("'%s' lookup of %s must have %d elements", l.Name, l.LHSStr, nLHS), nil)
+			return
+		}
+		if len(vals) != nLHS {
+			l.err = dberr.NewFieldError(fmt.Sprintf("'%s' lookup of %s must have %d elements", l.Name, l.LHSStr, nLHS), nil)
+			return
+		}
+		l.RHSTuple = vals
+		return
+	}
+
+	vals, ok := toTupleAnySlice(l.RHSRaw)
+	if !ok {
+		l.err = dberr.NewFieldError(fmt.Sprintf("'%s' lookup of %s must be a tuple or a list", l.Name, l.LHSStr), nil)
+		return
+	}
+	if len(vals) != nLHS {
+		l.err = dberr.NewFieldError(fmt.Sprintf("'%s' lookup of %s must have %d elements", l.Name, l.LHSStr, nLHS), nil)
+		return
+	}
+	l.RHSTuple = vals
+}
+
+func toTupleAnySlice(v any) ([]any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	if _, isBytes := v.([]byte); isBytes {
+		return nil, false
+	}
+	if s, ok := v.([]any); ok {
+		return s, true
+	}
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return nil, false
+	}
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return nil, false
+	}
+	out := make([]any, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out, true
+}
+
+func normalizeTupleRelationValue(v any, targetFields []Field) ([]any, error) {
+	if m, ok := v.(Model); ok {
+		if m == nil || isNilModel(m) {
+			return []any{nil}, nil
+		}
+		if !isModelPKSet(m, m.ModelMeta()) {
+			return nil, dberr.NewFieldError("Model instances passed to related filters must be saved.", nil)
+		}
+		vals := make([]any, len(targetFields))
+		for i, tf := range targetFields {
+			fv, err := m.GetFieldValue(tf.Attname())
+			if err != nil {
+				vals[i] = m.PK()
+				continue
+			}
+			if u, isNil, uerr := unwrapValue(fv); uerr == nil {
+				if isNil {
+					vals[i] = nil
+				} else {
+					vals[i] = u
+				}
+			} else {
+				vals[i] = fv
+			}
+		}
+		return vals, nil
+	}
+	if vals, ok := toTupleAnySlice(v); ok {
+		return vals, nil
+	}
+	return []any{v}, nil
+}
+
+func (l *TupleLookup) GetSourceExpressions() []Expression {
+	out := append([]Expression(nil), l.LHSExprs...)
+	if l.RHSSubquery != nil {
+		out = append(out, l.RHSSubquery)
+	}
+	return out
+}
+
+func (l *TupleLookup) SetSourceExpressions(exprs []Expression) {
+	n := len(l.LHSExprs)
+	if len(exprs) >= n {
+		l.LHSExprs = append([]Expression(nil), exprs[:n]...)
+		if l.RHSSubquery != nil && len(exprs) > n {
+			if sq, ok := exprs[n].(*Subquery); ok {
+				l.RHSSubquery = sq
+			}
+		}
+	}
+}
+
+func (l *TupleLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if l.err != nil {
+		return nil, l.err
+	}
+	cp := *l
+	cp.LHSExprs = make([]Expression, len(l.LHSExprs))
+	for i, e := range l.LHSExprs {
+		res, err := e.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.LHSExprs[i] = res
+	}
+	if l.RHSSubquery != nil {
+		resSQ, err := l.RHSSubquery.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		if sq, ok := resSQ.(*Subquery); ok {
+			cp.RHSSubquery = sq
+		}
+	}
+	if len(l.RHSTuple) > 0 {
+		cp.RHSTuple = make([]any, len(l.RHSTuple))
+		for i, rv := range l.RHSTuple {
+			if re, ok := rv.(Expression); ok {
+				res, err := re.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+				if err != nil {
+					return nil, err
+				}
+				cp.RHSTuple[i] = res
+			} else {
+				cp.RHSTuple[i] = rv
+			}
+		}
+	}
+	return &cp, nil
+}
+
+func (l *TupleLookup) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *l
+	cp.LHSExprs = make([]Expression, len(l.LHSExprs))
+	for i, e := range l.LHSExprs {
+		cp.LHSExprs[i] = e.RelabeledClone(changeMap)
+	}
+	if l.RHSSubquery != nil {
+		cp.RHSSubquery = l.RHSSubquery.RelabeledClone(changeMap).(*Subquery)
+	}
+	return &cp
+}
+
+func (l *TupleLookup) Clone() Expression {
+	cp := *l
+	cp.LHSExprs = make([]Expression, len(l.LHSExprs))
+	for i, e := range l.LHSExprs {
+		cp.LHSExprs[i] = e.Clone()
+	}
+	if l.RHSSubquery != nil {
+		cp.RHSSubquery = l.RHSSubquery.Clone().(*Subquery)
+	}
+	if l.RHSTuple != nil {
+		cp.RHSTuple = append([]any(nil), l.RHSTuple...)
+	}
+	if l.RHSTuples != nil {
+		cp.RHSTuples = make([][]any, len(l.RHSTuples))
+		for i, t := range l.RHSTuples {
+			cp.RHSTuples[i] = append([]any(nil), t...)
+		}
+	}
+	return &cp
+}
+
+func (l *TupleLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if l.err != nil {
+		return "", nil, l.err
+	}
+	if len(l.LHSExprs) == 0 {
+		return "", nil, dberr.NewFieldError("tuple lookup has empty LHS", nil)
+	}
+
+	if l.Name == "isnull" {
+		parts := make([]string, len(l.LHSExprs))
+		var params []any
+		op := "IS NULL"
+		connWord := " OR "
+		if !l.RHSIsNull {
+			op = "IS NOT NULL"
+			connWord = " AND "
+		}
+		for i, e := range l.LHSExprs {
+			s, p, err := compiler.Compile(e)
+			if err != nil {
+				return "", nil, err
+			}
+			parts[i] = fmt.Sprintf("%s %s", s, op)
+			params = append(params, p...)
+		}
+		return "(" + strings.Join(parts, connWord) + ")", params, nil
+	}
+
+	compileLHS := func() ([]string, []any, error) {
+		lhsSQLs := make([]string, len(l.LHSExprs))
+		var params []any
+		for i, e := range l.LHSExprs {
+			s, p, err := compiler.Compile(e)
+			if err != nil {
+				return nil, nil, err
+			}
+			lhsSQLs[i] = s
+			params = append(params, p...)
+		}
+		return lhsSQLs, params, nil
+	}
+
+	compileVal := func(idx int, v any) (string, []any, error) {
+		if expr, ok := v.(Expression); ok {
+			return compiler.Compile(expr)
+		}
+		prep := v
+		if idx < len(l.LHSExprs) {
+			if outF, fErr := l.LHSExprs[idx].GetOutputField(); fErr == nil && outF != nil {
+				if pv, pErr := outF.GetDBPrepValue(v, b, false); pErr == nil {
+					prep = pv
+				}
+			}
+		}
+		return compiler.NextPlaceholder(), []any{prep}, nil
+	}
+
+	if l.Name == "in" {
+		if l.RHSSubquery != nil {
+			lhsSQLs, params, err := compileLHS()
+			if err != nil {
+				return "", nil, err
+			}
+			subSQL, subParams, err := l.RHSSubquery.AsSQL(compiler, b)
+			if err != nil {
+				return "", nil, err
+			}
+			params = append(params, subParams...)
+			return fmt.Sprintf("(%s) IN %s", strings.Join(lhsSQLs, ", "), subSQL), params, nil
+		}
+		if len(l.RHSTuples) == 0 {
+			return "", nil, dberr.ErrEmptyResultSet
+		}
+		var validTuples [][]any
+		for _, tup := range l.RHSTuples {
+			hasNil := false
+			for _, v := range tup {
+				if v == nil {
+					hasNil = true
+					break
+				}
+			}
+			if !hasNil {
+				validTuples = append(validTuples, tup)
+			}
+		}
+		if len(validTuples) == 0 {
+			return "", nil, dberr.ErrEmptyResultSet
+		}
+		lhsSQLs, params, err := compileLHS()
+		if err != nil {
+			return "", nil, err
+		}
+		if b != nil && b.Vendor() == "postgresql" {
+			tupleStrs := make([]string, len(validTuples))
+			for ti, tup := range validTuples {
+				elemSQLs := make([]string, len(tup))
+				for ci, v := range tup {
+					s, p, err := compileVal(ci, v)
+					if err != nil {
+						return "", nil, err
+					}
+					elemSQLs[ci] = s
+					params = append(params, p...)
+				}
+				tupleStrs[ti] = "(" + strings.Join(elemSQLs, ", ") + ")"
+			}
+			return fmt.Sprintf("(%s) IN (%s)", strings.Join(lhsSQLs, ", "), strings.Join(tupleStrs, ", ")), params, nil
+		}
+		// Fallback for SQLite3: (a = ? AND b = ?) OR (a = ? AND b = ?)
+		orParts := make([]string, len(validTuples))
+		for ti, tup := range validTuples {
+			andParts := make([]string, len(tup))
+			for ci, v := range tup {
+				s, p, err := compileVal(ci, v)
+				if err != nil {
+					return "", nil, err
+				}
+				andParts[ci] = fmt.Sprintf("%s = %s", lhsSQLs[ci], s)
+				params = append(params, p...)
+			}
+			orParts[ti] = "(" + strings.Join(andParts, " AND ") + ")"
+		}
+		if len(orParts) == 1 {
+			return orParts[0], params, nil
+		}
+		return "(" + strings.Join(orParts, " OR ") + ")", params, nil
+	}
+
+	lhsSQLs, params, err := compileLHS()
+	if err != nil {
+		return "", nil, err
+	}
+	if b != nil && b.Vendor() == "postgresql" {
+		op := "="
+		switch l.Name {
+		case "gt":
+			op = ">"
+		case "gte":
+			op = ">="
+		case "lt":
+			op = "<"
+		case "lte":
+			op = "<="
+		}
+		rhsSQLs := make([]string, len(l.RHSTuple))
+		for ci, v := range l.RHSTuple {
+			s, p, err := compileVal(ci, v)
+			if err != nil {
+				return "", nil, err
+			}
+			rhsSQLs[ci] = s
+			params = append(params, p...)
+		}
+		return fmt.Sprintf("(%s) %s (%s)", strings.Join(lhsSQLs, ", "), op, strings.Join(rhsSQLs, ", ")), params, nil
+	}
+
+	// Fallback for SQLite3 / non-tuple-comparison backends.
+	if l.Name == "exact" {
+		andParts := make([]string, len(l.LHSExprs))
+		for ci, v := range l.RHSTuple {
+			s, p, err := compileVal(ci, v)
+			if err != nil {
+				return "", nil, err
+			}
+			andParts[ci] = fmt.Sprintf("%s = %s", lhsSQLs[ci], s)
+			params = append(params, p...)
+		}
+		return "(" + strings.Join(andParts, " AND ") + ")", params, nil
+	}
+
+	cmpOp := ">"
+	inclusive := false
+	switch l.Name {
+	case "gt":
+		cmpOp = ">"
+	case "gte":
+		cmpOp = ">"
+		inclusive = true
+	case "lt":
+		cmpOp = "<"
+	case "lte":
+		cmpOp = "<"
+		inclusive = true
+	}
+
+	// Build recursive lexicographical comparison from right to left:
+	// strict:   (a op x) OR (a = x AND (b op y))
+	// inclusive:(a op x) OR (a = x AND (b op y OR b = y))
+	var buildLex func(idx int) (string, error)
+	buildLex = func(idx int) (string, error) {
+		rhsS, rhsP, err := compileVal(idx, l.RHSTuple[idx])
+		if err != nil {
+			return "", err
+		}
+		params = append(params, rhsP...)
+		if idx == len(l.LHSExprs)-1 {
+			if inclusive {
+				eqS, eqP, err := compileVal(idx, l.RHSTuple[idx])
+				if err != nil {
+					return "", err
+				}
+				params = append(params, eqP...)
+				return fmt.Sprintf("(%s %s %s OR %s = %s)", lhsSQLs[idx], cmpOp, rhsS, lhsSQLs[idx], eqS), nil
+			}
+			return fmt.Sprintf("%s %s %s", lhsSQLs[idx], cmpOp, rhsS), nil
+		}
+		eqS, eqP, err := compileVal(idx, l.RHSTuple[idx])
+		if err != nil {
+			return "", err
+		}
+		params = append(params, eqP...)
+		tailSQL, err := buildLex(idx + 1)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("(%s %s %s OR (%s = %s AND %s))", lhsSQLs[idx], cmpOp, rhsS, lhsSQLs[idx], eqS, tailSQL), nil
+	}
+	resSQL, err := buildLex(0)
+	if err != nil {
+		return "", nil, err
+	}
+	return resSQL, params, nil
 }

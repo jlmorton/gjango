@@ -323,10 +323,13 @@ def _extract_relation(field: Field) -> dict[str, Any]:
             ]
             to_fields = [str(f) for f in raw_to if f is not None]
 
-    try:
-        related_query_name = field.related_query_name() or ""
-    except Exception:
-        related_query_name = rel.related_query_name or ""
+    if kind == "generic_relation":
+        related_query_name = getattr(rel, "related_query_name", None) or ""
+    else:
+        try:
+            related_query_name = field.related_query_name() or ""
+        except Exception:
+            related_query_name = rel.related_query_name or ""
 
     through_app = ""
     through_model = ""
@@ -381,6 +384,15 @@ def _extract_relation(field: Field) -> dict[str, Any]:
         out["parent_link"] = True
     if lct_desc:
         out["limit_choices_to_desc"] = lct_desc
+    if kind == "generic_relation":
+        ct_field = getattr(field, "content_type_field_name", "") or ""
+        fk_field = getattr(field, "object_id_field_name", "") or ""
+        if ct_field and ct_field != "content_type":
+            out["content_type_field"] = str(ct_field)
+        if fk_field and fk_field != "object_id":
+            out["object_id_field"] = str(fk_field)
+        if not getattr(field, "for_concrete_model", True):
+            out["for_concrete_model"] = False
     return out
 
 
@@ -488,6 +500,22 @@ def _extract_field(field: Field, ctx: _CompilerContext) -> dict[str, Any]:
 
     if field.is_relation and field.remote_field is not None:
         out["relation"] = _extract_relation(field)
+    elif field.is_relation and hasattr(field, "ct_field") and hasattr(field, "fk_field"):
+        gfk_rel: dict[str, Any] = {
+            "kind": "generic_foreign_key",
+            "target_app": "",
+            "target_model": "",
+            "db_constraint": False,
+        }
+        ct_field = getattr(field, "ct_field", "") or ""
+        fk_field = getattr(field, "fk_field", "") or ""
+        if ct_field and ct_field != "content_type":
+            gfk_rel["content_type_field"] = str(ct_field)
+        if fk_field and fk_field != "object_id":
+            gfk_rel["object_id_field"] = str(fk_field)
+        if not getattr(field, "for_concrete_model", True):
+            gfk_rel["for_concrete_model"] = False
+        out["relation"] = gfk_rel
 
     db_comment = getattr(field, "db_comment", None)
     if db_comment:

@@ -84,6 +84,13 @@ var {{ .MetaVarName }} = &orm.ModelMeta{
 	{{- end }}
 	},
 {{- end }}
+{{- if .GenericForeignKeyExprs }}
+	GenericForeignKeys: []*orm.GenericForeignKey{
+	{{- range .GenericForeignKeyExprs }}
+		{{ . }},
+	{{- end }}
+	},
+{{- end }}
 {{- if .IndexExprs }}
 	Indexes: []orm.IndexDef{
 	{{- range .IndexExprs }}
@@ -347,6 +354,14 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 			return typed, nil
 		}
 	}
+	if m.State().IsDeferred({{ printf "%q" .Attname }}) {
+		if db == nil {
+			return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+		}
+		if _, err := orm.GetDeferredField(ctx, db, m, {{ printf "%q" .Attname }}); err != nil {
+			return nil, err
+		}
+	}
 	{{- if .IDIsNull }}
 	if !m.{{ .IDFieldGoName }}.Valid {
 		m.State().SetCachedField({{ printf "%q" .FieldName }}, nil)
@@ -355,6 +370,15 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 	idVal := m.{{ .IDFieldGoName }}.V
 	{{- else }}
 	idVal := m.{{ .IDFieldGoName }}
+	{{- if or (eq .IDBaseGoType "int64") (eq .IDBaseGoType "int") (eq .IDBaseGoType "int32") }}
+	if m.State().Adding && idVal == 0 {
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" $model.ObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .FieldName }}), nil)
+	}
+	{{- else if eq .IDBaseGoType "string" }}
+	if m.State().Adding && idVal == "" {
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" $model.ObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .FieldName }}), nil)
+	}
+	{{- end }}
 	{{- end }}
 	if cached, ok := orm.GetCachedAncestorField(m, {{ printf "%q" .FieldName }}, {{ printf "%q" .Attname }}); ok {
 		if cached == nil {
@@ -493,6 +517,28 @@ func (m *{{ $model.StructName }}) {{ .NextMethod }}(ctx context.Context, db *con
 // {{ .PreviousMethod }} returns the previous {{ $model.StructName }} ordered by {{ .FieldName }} and primary key.
 func (m *{{ $model.StructName }}) {{ .PreviousMethod }}(ctx context.Context, db *conn.DB, args ...any) (*{{ $model.StructName }}, error) {
 	return orm.GetNextOrPreviousByField(ctx, db, m, {{ printf "%q" .FieldName }}, false, args...)
+}
+{{ end }}
+{{- if .HasOrderWrt }}
+// GetNextInOrder returns the next {{ .StructName }} ordered by {{ .OrderWithRespectTo }}.
+func (m *{{ .StructName }}) GetNextInOrder(ctx context.Context, db *conn.DB) (*{{ .StructName }}, error) {
+	return orm.GetNextInOrder(ctx, db, m)
+}
+
+// GetPreviousInOrder returns the previous {{ .StructName }} ordered by {{ .OrderWithRespectTo }}.
+func (m *{{ .StructName }}) GetPreviousInOrder(ctx context.Context, db *conn.DB) (*{{ .StructName }}, error) {
+	return orm.GetPreviousInOrder(ctx, db, m)
+}
+{{ end }}
+{{- range .RevOrderWrtHelpers }}
+// {{ .GetMethod }} returns the ordered primary key list for related objects.
+func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn.DB) ([]any, error) {
+	return orm.GetRelatedOrder(ctx, db, m, {{ .OrderedMetaExpr }})
+}
+
+// {{ .SetMethod }} updates the _order values for related objects matching idList.
+func (m *{{ $model.StructName }}) {{ .SetMethod }}(ctx context.Context, db *conn.DB, idList []any) error {
+	return orm.SetRelatedOrder(ctx, db, m, {{ .OrderedMetaExpr }}, idList)
 }
 {{ end }}
 // {{ .FieldsStructType }} provides typed FieldRef handles for querying {{ .StructName }}.

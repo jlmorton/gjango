@@ -2,10 +2,12 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 
+	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
 )
@@ -299,6 +301,7 @@ type GenericRelation struct {
 	Name                 string
 	TargetModel          string
 	TargetMeta           *ModelMeta
+	SourceMeta           *ModelMeta
 	ContentTypeFieldName string
 	ObjectIDFieldName    string
 	RelatedQueryName     string
@@ -324,6 +327,7 @@ func WithGFKForConcreteModel(enabled bool) GenericForeignKeyOption {
 // GenericForeignKey represents django.contrib.contenttypes.fields.GenericForeignKey.
 type GenericForeignKey struct {
 	Name                 string
+	ModelMeta            *ModelMeta
 	ContentTypeFieldName string
 	ObjectIDFieldName    string
 	ForConcreteModel     bool
@@ -455,4 +459,469 @@ func (gr *GenericRelation) BulkRelatedObjectsQuery(ctx context.Context, db *conn
 		return nil, err
 	}
 	return q, nil
+}
+
+// SetGenericForeignKey assigns a target Model (or nil) to the named GenericForeignKey on inst.
+// If db is non-nil, content_type_id is populated immediately; if db is nil (e.g. unsaved in-memory
+// construction), Save will populate content_type_id when persisting.
+func SetGenericForeignKey(ctx context.Context, db *conn.DB, inst Model, name string, target Model) error {
+	if inst == nil || inst.ModelMeta() == nil {
+		return dberr.NewFieldError("SetGenericForeignKey: instance and ModelMeta must not be nil", nil)
+	}
+	gfk := inst.ModelMeta().GetGenericForeignKey(name)
+	if gfk == nil {
+		return dberr.NewFieldDoesNotExistError(inst.ModelMeta().ObjectName, name, "", nil)
+	}
+	return SetGenericForeignKeyObject(ctx, db, inst, gfk, target)
+}
+
+// SetGenericForeignKeyObject assigns target to gfk on inst.
+func SetGenericForeignKeyObject(ctx context.Context, db *conn.DB, inst Model, gfk *GenericForeignKey, target Model) error {
+	if inst == nil {
+		return dberr.NewFieldError("SetGenericForeignKeyObject: instance must not be nil", nil)
+	}
+	if gfk == nil {
+		return dberr.NewFieldError("SetGenericForeignKeyObject: gfk must not be nil", nil)
+	}
+	if target == nil || isNilModel(target) {
+		_ = inst.SetFieldValue(gfk.ContentTypeFieldName, nil)
+		_ = inst.SetFieldValue(gfk.ObjectIDFieldName, nil)
+		inst.State().SetCachedField(gfk.Name, nil)
+		return nil
+	}
+	targetMeta := target.ModelMeta()
+	if targetMeta == nil {
+		return dberr.NewFieldError("SetGenericForeignKeyObject: target has nil ModelMeta", nil)
+	}
+	ctMeta := targetMeta
+	if gfk.ForConcreteModel {
+		ctMeta = targetMeta.GetConcreteModel()
+	}
+	if db != nil {
+		ct, err := GetOrCreateContentTypeForModel(ctx, db, ctMeta)
+		if err != nil {
+			return err
+		}
+		if err := inst.SetFieldValue(gfk.ContentTypeFieldName, ct.ID); err != nil {
+			return err
+		}
+	} else {
+		_ = inst.SetFieldValue(gfk.ContentTypeFieldName, nil)
+	}
+	if isModelPKSetForRelation(target, targetMeta) {
+		if err := inst.SetFieldValue(gfk.ObjectIDFieldName, target.PK()); err != nil {
+			return err
+		}
+	} else {
+		_ = inst.SetFieldValue(gfk.ObjectIDFieldName, nil)
+	}
+	inst.State().SetCachedField(gfk.Name, target)
+	return nil
+}
+
+// GetGenericForeignKey retrieves the target Model referenced by the named GenericForeignKey on inst.
+func GetGenericForeignKey(ctx context.Context, db *conn.DB, inst Model, name string) (Model, error) {
+	if inst == nil || inst.ModelMeta() == nil {
+		return nil, dberr.NewFieldError("GetGenericForeignKey: instance and ModelMeta must not be nil", nil)
+	}
+	gfk := inst.ModelMeta().GetGenericForeignKey(name)
+	if gfk == nil {
+		return nil, dberr.NewFieldDoesNotExistError(inst.ModelMeta().ObjectName, name, "", nil)
+	}
+	return GetGenericForeignKeyObject(ctx, db, inst, gfk)
+}
+
+func gfkPKMatches(targetMeta *ModelMeta, fkVal any, targetPK any) bool {
+	if targetMeta != nil && targetMeta.PK != nil {
+		if prep, err := targetMeta.PK.GetPrepValue(fkVal); err == nil {
+			fkVal = prep
+		}
+		if prepPK, err := targetMeta.PK.GetPrepValue(targetPK); err == nil {
+			targetPK = prepPK
+		}
+	}
+	return normalizePKForCompare(fkVal) == normalizePKForCompare(targetPK)
+}
+
+// GetGenericForeignKeyObject retrieves the target Model referenced by gfk on inst,
+// validating the cached entry against current content_type_id and object_id values.
+func GetGenericForeignKeyObject(ctx context.Context, db *conn.DB, inst Model, gfk *GenericForeignKey) (Model, error) {
+	if inst == nil {
+		return nil, dberr.NewFieldError("GetGenericForeignKeyObject: instance must not be nil", nil)
+	}
+	if gfk == nil {
+		return nil, dberr.NewFieldError("GetGenericForeignKeyObject: gfk must not be nil", nil)
+	}
+
+	ctRaw, err := inst.GetFieldValue(gfk.ContentTypeFieldName)
+	if err != nil {
+		return nil, err
+	}
+	fkRaw, err := inst.GetFieldValue(gfk.ObjectIDFieldName)
+	if err != nil {
+		return nil, err
+	}
+
+	ctUnwrapped, ctNil, _ := unwrapValue(ctRaw)
+	var ctID int64
+	if !ctNil && ctUnwrapped != nil {
+		if id, err := toInt64Value(ctUnwrapped); err == nil {
+			ctID = id
+		}
+	}
+	fkUnwrapped, fkNil, _ := unwrapValue(fkRaw)
+
+	if cached, isCached := inst.State().GetCachedField(gfk.Name); isCached {
+		if cached == nil {
+			if ctNil || ctID == 0 {
+				return nil, nil
+			}
+		} else if relModel, ok := cached.(Model); ok && !isNilModel(relModel) {
+			relMeta := relModel.ModelMeta()
+			if relModel.State().Adding && !isModelPKSetForRelation(relModel, relMeta) {
+				return relModel, nil
+			}
+			ctMatch := false
+			if !ctNil && ctID != 0 && db != nil && relMeta != nil {
+				ctMeta := relMeta
+				if gfk.ForConcreteModel {
+					ctMeta = relMeta.GetConcreteModel()
+				}
+				if ct, err := GetOrCreateContentTypeForModel(ctx, db, ctMeta); err == nil && ct.ID == ctID {
+					ctMatch = true
+				}
+			}
+			if ctMatch && !fkNil && fkUnwrapped != nil && gfkPKMatches(relMeta, fkUnwrapped, relModel.PK()) {
+				return relModel, nil
+			}
+		}
+	}
+
+	if ctNil || ctID == 0 || fkNil || fkUnwrapped == nil {
+		return nil, nil
+	}
+	if s, ok := fkUnwrapped.(string); ok && s == "" && db != nil && db.Features() != nil && db.Features().InterpretsEmptyStringsAsNulls() {
+		return nil, nil
+	}
+	if db == nil {
+		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+
+	var reg *Registry
+	if inst.ModelMeta() != nil {
+		reg = inst.ModelMeta().registry
+	}
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	ct, err := GetContentTypeByID(ctx, db, reg, ctID)
+	if err != nil {
+		return nil, err
+	}
+	targetMeta, ok := reg.GetModel(ct.AppLabel, ct.Model)
+	if !ok || targetMeta == nil {
+		return nil, dberr.NewFieldError(fmt.Sprintf("unknown ContentType %s.%s", ct.AppLabel, ct.Model), nil)
+	}
+	pkArg := fkUnwrapped
+	if targetMeta.PK != nil {
+		if prep, pErr := targetMeta.PK.GetPrepValue(fkUnwrapped); pErr == nil {
+			pkArg = prep
+		}
+	}
+	relObj, err := NewBaseManager[Model](db, targetMeta).Get(ctx, KV{"pk": pkArg})
+	if err != nil {
+		if errors.Is(err, dberr.ErrObjectDoesNotExist) {
+			inst.State().SetCachedField(gfk.Name, nil)
+			return nil, nil
+		}
+		return nil, err
+	}
+	inst.State().SetCachedField(gfk.Name, relObj)
+	return relObj, nil
+}
+
+// ExtraJoinConditionProvider is optionally implemented by JoinField adapters (such as
+// GenericRelation and GenericRel) that attach extra ON restrictions (e.g. content_type_id = ct_id).
+type ExtraJoinConditionProvider interface {
+	ExtraJoinCondition(q *Query, tableAlias, parentAlias string) (Expression, error)
+}
+
+type genericRelationJoinField struct {
+	BaseField
+	gr             *GenericRelation
+	sourceMeta     *ModelMeta
+	targetMeta     *ModelMeta
+	targetJoinMeta *ModelMeta
+	objIDField     Field
+	ctField        Field
+}
+
+func newGenericRelationJoinField(gr *GenericRelation, sourceMeta *ModelMeta) (*genericRelationJoinField, error) {
+	if gr == nil {
+		return nil, dberr.NewFieldError("nil GenericRelation", nil)
+	}
+	targetMeta := gr.TargetMeta
+	if targetMeta == nil && sourceMeta != nil && sourceMeta.registry != nil {
+		if resolved, err := sourceMeta.registry.resolveTargetLocked(sourceMeta.AppLabel, sourceMeta, gr.TargetModel); err == nil {
+			targetMeta = resolved
+			gr.TargetMeta = resolved
+		}
+	}
+	if targetMeta == nil {
+		return nil, dberr.NewFieldError(fmt.Sprintf("GenericRelation %q target %q is not resolved", gr.Name, gr.TargetModel), nil)
+	}
+	objIDField, err := targetMeta.GetField(gr.ObjectIDFieldName)
+	if err != nil {
+		return nil, err
+	}
+	ctField, err := targetMeta.GetField(gr.ContentTypeFieldName)
+	if err != nil {
+		return nil, err
+	}
+	targetJoinMeta := targetMeta.GetConcreteModel()
+	if objIDField.ModelMeta() != nil {
+		targetJoinMeta = objIDField.ModelMeta().GetConcreteModel()
+	}
+	return &genericRelationJoinField{
+		BaseField:      BaseField{FieldName: gr.Name, FieldAttname: gr.Name, Null: true, Blank: true},
+		gr:             gr,
+		sourceMeta:     sourceMeta,
+		targetMeta:     targetMeta,
+		targetJoinMeta: targetJoinMeta,
+		objIDField:     objIDField,
+		ctField:        ctField,
+	}, nil
+}
+
+func (f *genericRelationJoinField) InternalType() string            { return "GenericRelation" }
+func (f *genericRelationJoinField) IsConcrete() bool                { return false }
+func (f *genericRelationJoinField) IsRelation() bool                { return true }
+func (f *genericRelationJoinField) Clone() Field              { cp := *f; return &cp }
+func (f *genericRelationJoinField) DBType(backend.Backend) string { return "" }
+func (f *genericRelationJoinField) GetPrepValue(val any) (any, error) {
+	if f.targetMeta != nil && f.targetMeta.PK != nil {
+		if m, ok := val.(Model); ok {
+			return m.PK(), nil
+		}
+		return f.targetMeta.PK.GetPrepValue(val)
+	}
+	return val, nil
+}
+func (f *genericRelationJoinField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if f.targetMeta != nil && f.targetMeta.PK != nil {
+		return f.targetMeta.PK.GetDBPrepValue(val, b, prepared)
+	}
+	return val, nil
+}
+func (f *genericRelationJoinField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *genericRelationJoinField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	return val, nil
+}
+func (f *genericRelationJoinField) PreSave(Model, bool) (any, error) { return nil, nil }
+func (f *genericRelationJoinField) GetCol(alias string) *Col         { return NewCol(alias, f, f) }
+func (f *genericRelationJoinField) GetLookup(name string) (LookupConstructor, bool) {
+	return f.defaultLookup(name)
+}
+func (f *genericRelationJoinField) GetTransform(name string) (TransformConstructor, bool) {
+	return f.defaultTransform(name)
+}
+func (f *genericRelationJoinField) ColumnSpec(_ *Registry, _ backend.Backend) (backend.ColumnSpec, error) {
+	return backend.ColumnSpec{}, nil
+}
+func (f *genericRelationJoinField) TargetModelMeta() *ModelMeta     { return f.targetMeta }
+func (f *genericRelationJoinField) RemoteFieldRel() ReverseRelation { return nil }
+func (f *genericRelationJoinField) ForeignRelatedFields() []Field {
+	if f.sourceMeta != nil && f.sourceMeta.PK != nil {
+		return []Field{f.sourceMeta.PK}
+	}
+	return nil
+}
+func (f *genericRelationJoinField) RelatedFields() [][2]Field {
+	if f.sourceMeta == nil || f.sourceMeta.PK == nil {
+		return nil
+	}
+	return [][2]Field{{f.objIDField, f.sourceMeta.PK}}
+}
+func (f *genericRelationJoinField) GetJoiningFields(reverseJoin bool) [][2]Field {
+	if f.sourceMeta == nil || f.sourceMeta.PK == nil {
+		return nil
+	}
+	if reverseJoin {
+		return [][2]Field{{f.sourceMeta.PK, f.objIDField}}
+	}
+	return [][2]Field{{f.objIDField, f.sourceMeta.PK}}
+}
+func (f *genericRelationJoinField) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	return nil
+}
+func (f *genericRelationJoinField) GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	if f.sourceMeta == nil || f.targetJoinMeta == nil {
+		return nil
+	}
+	path := []PathInfo{{
+		FromOpts:         f.sourceMeta,
+		ToOpts:           f.targetJoinMeta,
+		TargetFields:     []Field{f.targetJoinMeta.PK},
+		JoinField:        f,
+		M2M:              true,
+		Direct:           false,
+		FilteredRelation: filteredRelation,
+	}}
+	if targetConcrete := f.targetMeta.GetConcreteModel(); f.targetJoinMeta != targetConcrete {
+		path = append(path, targetConcrete.GetPathFromParent(f.targetJoinMeta)...)
+	}
+	return path
+}
+func (f *genericRelationJoinField) SameJoinField(other RelatedField) bool {
+	o, ok := other.(*genericRelationJoinField)
+	return ok && o.gr == f.gr && o.sourceMeta == f.sourceMeta
+}
+func (f *genericRelationJoinField) ExtraJoinCondition(q *Query, tableAlias, parentAlias string) (Expression, error) {
+	if q == nil || q.DB == nil {
+		return nil, dberr.NewInterfaceError("database connection must not be nil for GenericRelation join", nil)
+	}
+	ctSource := f.sourceMeta
+	if f.gr.ForConcreteModel {
+		ctSource = f.sourceMeta.GetConcreteModel()
+	}
+	ct, err := GetOrCreateContentTypeForModel(context.Background(), q.DB, ctSource)
+	if err != nil {
+		return nil, err
+	}
+	exactCtor, _ := lookupRegistryLookup("exact")
+	return NewWhereNode(exactCtor(f.ctField.GetCol(tableAlias), ct.ID)), nil
+}
+
+type genericRelJoinField struct {
+	BaseField
+	rgr        *GenericRel
+	linkMeta   *ModelMeta
+	objIDField Field
+	ctField    Field
+}
+
+func newGenericRelJoinField(rgr *GenericRel, curMeta *ModelMeta) (*genericRelJoinField, error) {
+	if rgr == nil || rgr.GenericRelation == nil || rgr.SourceMeta == nil {
+		return nil, dberr.NewFieldError("invalid GenericRel", nil)
+	}
+	gr := rgr.GenericRelation
+	objIDField, err := curMeta.GetField(gr.ObjectIDFieldName)
+	if err != nil {
+		return nil, err
+	}
+	ctField, err := curMeta.GetField(gr.ContentTypeFieldName)
+	if err != nil {
+		return nil, err
+	}
+	linkMeta := curMeta.GetConcreteModel()
+	if objIDField.ModelMeta() != nil {
+		linkMeta = objIDField.ModelMeta().GetConcreteModel()
+	}
+	return &genericRelJoinField{
+		BaseField:  BaseField{FieldName: gr.RelatedQueryName, FieldAttname: gr.RelatedQueryName, Null: true, Blank: true},
+		rgr:        rgr,
+		linkMeta:   linkMeta,
+		objIDField: objIDField,
+		ctField:    ctField,
+	}, nil
+}
+
+func (f *genericRelJoinField) InternalType() string            { return "GenericRel" }
+func (f *genericRelJoinField) IsConcrete() bool                { return false }
+func (f *genericRelJoinField) IsRelation() bool                { return true }
+func (f *genericRelJoinField) Clone() Field              { cp := *f; return &cp }
+func (f *genericRelJoinField) DBType(backend.Backend) string { return "" }
+func (f *genericRelJoinField) GetPrepValue(val any) (any, error) {
+	if f.rgr != nil && f.rgr.SourceMeta != nil && f.rgr.SourceMeta.PK != nil {
+		if m, ok := val.(Model); ok {
+			return m.PK(), nil
+		}
+		return f.rgr.SourceMeta.PK.GetPrepValue(val)
+	}
+	return val, nil
+}
+func (f *genericRelJoinField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if f.rgr != nil && f.rgr.SourceMeta != nil && f.rgr.SourceMeta.PK != nil {
+		return f.rgr.SourceMeta.PK.GetDBPrepValue(val, b, prepared)
+	}
+	return val, nil
+}
+func (f *genericRelJoinField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	return f.GetDBPrepValue(val, b, false)
+}
+func (f *genericRelJoinField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+	return val, nil
+}
+func (f *genericRelJoinField) PreSave(Model, bool) (any, error) { return nil, nil }
+func (f *genericRelJoinField) GetCol(alias string) *Col         { return NewCol(alias, f, f) }
+func (f *genericRelJoinField) GetLookup(name string) (LookupConstructor, bool) {
+	return f.defaultLookup(name)
+}
+func (f *genericRelJoinField) GetTransform(name string) (TransformConstructor, bool) {
+	return f.defaultTransform(name)
+}
+func (f *genericRelJoinField) ColumnSpec(_ *Registry, _ backend.Backend) (backend.ColumnSpec, error) {
+	return backend.ColumnSpec{}, nil
+}
+func (f *genericRelJoinField) TargetModelMeta() *ModelMeta     { return f.rgr.SourceMeta }
+func (f *genericRelJoinField) RemoteFieldRel() ReverseRelation { return nil }
+func (f *genericRelJoinField) ForeignRelatedFields() []Field {
+	if f.rgr.SourceMeta != nil && f.rgr.SourceMeta.PK != nil {
+		return []Field{f.rgr.SourceMeta.PK}
+	}
+	return nil
+}
+func (f *genericRelJoinField) RelatedFields() [][2]Field {
+	if f.rgr.SourceMeta == nil || f.rgr.SourceMeta.PK == nil {
+		return nil
+	}
+	return [][2]Field{{f.objIDField, f.rgr.SourceMeta.PK}}
+}
+func (f *genericRelJoinField) GetJoiningFields(reverseJoin bool) [][2]Field {
+	if f.rgr.SourceMeta == nil || f.rgr.SourceMeta.PK == nil {
+		return nil
+	}
+	if reverseJoin {
+		return [][2]Field{{f.objIDField, f.rgr.SourceMeta.PK}}
+	}
+	return [][2]Field{{f.rgr.SourceMeta.PK, f.objIDField}}
+}
+func (f *genericRelJoinField) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	return nil
+}
+func (f *genericRelJoinField) GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	if f.rgr.SourceMeta == nil || f.linkMeta == nil {
+		return nil
+	}
+	return []PathInfo{{
+		FromOpts:         f.linkMeta,
+		ToOpts:           f.rgr.SourceMeta,
+		TargetFields:     []Field{f.rgr.SourceMeta.PK},
+		JoinField:        f,
+		M2M:              false,
+		Direct:           false,
+		SingleValued:     true,
+		FilteredRelation: filteredRelation,
+	}}
+}
+func (f *genericRelJoinField) SameJoinField(other RelatedField) bool {
+	o, ok := other.(*genericRelJoinField)
+	return ok && o.rgr == f.rgr && o.linkMeta == f.linkMeta
+}
+func (f *genericRelJoinField) ExtraJoinCondition(q *Query, tableAlias, parentAlias string) (Expression, error) {
+	if q == nil || q.DB == nil {
+		return nil, dberr.NewInterfaceError("database connection must not be nil for GenericRel join", nil)
+	}
+	ctSource := f.rgr.SourceMeta
+	if f.rgr.GenericRelation.ForConcreteModel {
+		ctSource = f.rgr.SourceMeta.GetConcreteModel()
+	}
+	ct, err := GetOrCreateContentTypeForModel(context.Background(), q.DB, ctSource)
+	if err != nil {
+		return nil, err
+	}
+	exactCtor, _ := lookupRegistryLookup("exact")
+	return NewWhereNode(exactCtor(f.ctField.GetCol(parentAlias), ct.ID)), nil
 }

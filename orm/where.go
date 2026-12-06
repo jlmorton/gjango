@@ -319,7 +319,7 @@ func (e *ExtraWhere) Conditional() bool { return true }
 func (e *ExtraWhere) ResolveExpression(*Query, bool, map[string]struct{}, bool, bool) (Expression, error) {
 	return e.Clone(), nil
 }
-func (e *ExtraWhere) AsSQL(_ *SQLCompiler, _ backend.Backend) (string, []any, error) {
+func (e *ExtraWhere) AsSQL(compiler *SQLCompiler, _ backend.Backend) (string, []any, error) {
 	if len(e.SQLs) == 0 {
 		return "", nil, dberr.ErrFullResultSet
 	}
@@ -327,7 +327,11 @@ func (e *ExtraWhere) AsSQL(_ *SQLCompiler, _ backend.Backend) (string, []any, er
 	for i, s := range e.SQLs {
 		wrapped[i] = fmt.Sprintf("(%s)", s)
 	}
-	return strings.Join(wrapped, " AND "), append([]any(nil), e.Params...), nil
+	joined := strings.Join(wrapped, " AND ")
+	if compiler != nil && len(e.Params) > 0 {
+		joined = compiler.RewriteOperationPlaceholders(joined, len(e.Params))
+	}
+	return joined, append([]any(nil), e.Params...), nil
 }
 func (e *ExtraWhere) RelabeledClone(map[string]string) Expression { return e.Clone() }
 func (e *ExtraWhere) Clone() Expression {

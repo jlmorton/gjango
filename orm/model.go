@@ -581,7 +581,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 		}
 	}
 
-	if err := prepareRelatedFieldsForSave(model, concreteMeta, updateFieldsSet); err != nil {
+	if err := prepareRelatedFieldsForSave(ctx, db, model, concreteMeta, updateFieldsSet); err != nil {
 		return err
 	}
 
@@ -640,7 +640,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 	return nil
 }
 
-func prepareRelatedFieldsForSave(model Model, meta *ModelMeta, updateFields map[string]struct{}) error {
+func prepareRelatedFieldsForSave(ctx context.Context, db *conn.DB, model Model, meta *ModelMeta, updateFields map[string]struct{}) error {
 	state := model.State()
 	for _, f := range meta.LocalConcreteFields {
 		if updateFields != nil {
@@ -707,6 +707,103 @@ func prepareRelatedFieldsForSave(model Model, meta *ModelMeta, updateFields map[
 			state.DeleteCachedFKVal(f.Name())
 		}
 	}
+	for _, f := range meta.LocalFields {
+		fo, isFO := f.(*ForeignObject)
+		if !isFO || fo.SkipSetLocalFields {
+			continue
+		}
+		cached, ok := state.GetCachedField(fo.Name())
+		if !ok || cached == nil {
+			continue
+		}
+		relModel, isModel := cached.(Model)
+		if !isModel || isNilModel(relModel) {
+			continue
+		}
+		if !isModelPKSetForRelation(relModel, relModel.ModelMeta()) {
+			return dberr.NewFieldError(fmt.Sprintf("save() prohibited to prevent data loss due to unsaved related object '%s'.", fo.Name()), nil)
+		}
+		for _, p := range fo.RelatedFields() {
+			ff, tf := p[0], p[1]
+			if updateFields != nil {
+				_, byName := updateFields[ff.Name()]
+				_, byAtt := updateFields[ff.Attname()]
+				if !byName && !byAtt {
+					continue
+				}
+			}
+			curVal, err := model.GetFieldValue(ff.Attname())
+			if err != nil {
+				continue
+			}
+			targetVal, err := relModel.GetFieldValue(tf.Attname())
+			if err != nil {
+				targetVal = relModel.PK()
+			}
+			if isFKFieldValueEmpty(tf, curVal) && !isFKFieldValueEmpty(tf, targetVal) {
+				if err := model.SetFieldValue(ff.Attname(), targetVal); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, gfk := range meta.GenericForeignKeys {
+		if gfk == nil {
+			continue
+		}
+		if updateFields != nil {
+			ctBase := strings.TrimSuffix(gfk.ContentTypeFieldName, "_id")
+			_, hasCT := updateFields[ctBase]
+			_, hasCTID := updateFields[ctBase+"_id"]
+			_, hasFK := updateFields[gfk.ObjectIDFieldName]
+			if !hasCT && !hasCTID && !hasFK {
+				continue
+			}
+		}
+		cached, ok := state.GetCachedField(gfk.Name)
+		if !ok || cached == nil {
+			continue
+		}
+		relModel, isModel := cached.(Model)
+		if !isModel || isNilModel(relModel) {
+			continue
+		}
+		relMeta := relModel.ModelMeta()
+		if !isModelPKSetForRelation(relModel, relMeta) {
+			return dberr.NewFieldError(fmt.Sprintf("save() prohibited to prevent data loss due to unsaved related object '%s'.", gfk.Name), nil)
+		}
+		if db != nil && relMeta != nil {
+			ctRaw, err := model.GetFieldValue(gfk.ContentTypeFieldName)
+			if err == nil {
+				ctUnwrapped, ctNil, _ := unwrapValue(ctRaw)
+				var ctID int64
+				if !ctNil && ctUnwrapped != nil {
+					ctID, _ = toInt64Value(ctUnwrapped)
+				}
+				if ctNil || ctID == 0 {
+					ctMeta := relMeta
+					if gfk.ForConcreteModel {
+						ctMeta = relMeta.GetConcreteModel()
+					}
+					ct, ctErr := GetOrCreateContentTypeForModel(ctx, db, ctMeta)
+					if ctErr != nil {
+						return ctErr
+					}
+					if err := model.SetFieldValue(gfk.ContentTypeFieldName, ct.ID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if fkRaw, err := model.GetFieldValue(gfk.ObjectIDFieldName); err == nil {
+			fkField, _ := meta.GetField(gfk.ObjectIDFieldName)
+			if isFKFieldValueEmpty(fkField, fkRaw) {
+				if err := model.SetFieldValue(gfk.ObjectIDFieldName, relModel.PK()); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -719,24 +816,37 @@ func isNilModel(m Model) bool {
 }
 
 func isModelPKSetForRelation(m Model, meta *ModelMeta) bool {
-	if m == nil || meta == nil || !isModelPKSet(m, meta) {
+	if m == nil || meta == nil {
 		return false
 	}
-	if m.State().Adding {
+	if !m.State().Adding {
 		for _, pf := range meta.PKFields() {
 			val, err := m.GetFieldValue(pf.Attname())
-			if err != nil {
+			if err != nil || val == nil {
 				return false
 			}
-			if u, isNil, err := unwrapValue(val); err == nil {
-				if isNil {
-					return false
-				}
-				val = u
-			}
-			if s, ok := val.(string); ok && s == "" {
+			if _, isNil, err := unwrapValue(val); err == nil && isNil {
 				return false
 			}
+		}
+		return len(meta.PKFields()) > 0
+	}
+	if !isModelPKSet(m, meta) {
+		return false
+	}
+	for _, pf := range meta.PKFields() {
+		val, err := m.GetFieldValue(pf.Attname())
+		if err != nil {
+			return false
+		}
+		if u, isNil, err := unwrapValue(val); err == nil {
+			if isNil {
+				return false
+			}
+			val = u
+		}
+		if s, ok := val.(string); ok && s == "" {
+			return false
 		}
 	}
 	return true
@@ -1018,6 +1128,24 @@ func saveTable(
 	}
 
 	if !updated {
+		if !raw && meta.OrderWithRespectTo != "" {
+			orderFilter, err := orderWithRespectToFilter(model, meta)
+			if err != nil {
+				return false, err
+			}
+			aggRes, err := NewBaseManager[Model](db, meta).Filter(orderFilter).Aggregate(ctx, map[string]Expression{
+				"_order__max": Coalesce(
+					NewExpressionWrapper(Max("_order").Add(1), NewIntegerField("")),
+					NewValue(int64(0)),
+				),
+			})
+			if err != nil {
+				return false, err
+			}
+			if err := model.SetFieldValue("_order", aggRes["_order__max"]); err != nil {
+				return false, err
+			}
+		}
 		var insertFields []Field
 		for _, f := range meta.LocalConcreteFields {
 			if f.IsGenerated() {
@@ -1285,6 +1413,54 @@ func RefreshFromDB(ctx context.Context, db *conn.DB, model Model, opts ...Refres
 	if meta == nil {
 		return dberr.NewFieldError("model has nil ModelMeta", nil)
 	}
+	if meta.CustomRefreshFromDB != nil {
+		return meta.CustomRefreshFromDB(ctx, db, model, opts...)
+	}
+	return RefreshFromDBBase(ctx, db, model, opts...)
+}
+
+// ExtractRefreshFields returns the field names configured by opts and whether any were explicitly provided.
+func ExtractRefreshFields(opts ...RefreshOption) ([]string, bool) {
+	var cfg refreshConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return append([]string(nil), cfg.fields...), cfg.hasFields
+}
+
+// GetDeferredField loads fieldName from db via RefreshFromDB if it is currently deferred on model,
+// then returns its value.
+func GetDeferredField(ctx context.Context, db *conn.DB, model Model, fieldName string) (any, error) {
+	if model == nil {
+		return nil, dberr.NewFieldError("cannot load field on nil model", nil)
+	}
+	meta := model.ModelMeta()
+	if meta == nil {
+		return nil, dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
+	f, err := meta.GetField(fieldName)
+	if err != nil {
+		return nil, err
+	}
+	if model.State().IsDeferred(f.Attname()) {
+		if err := RefreshFromDB(ctx, db, model, WithRefreshFields(f.Attname())); err != nil {
+			return nil, err
+		}
+	}
+	return model.GetFieldValue(f.Attname())
+}
+
+// RefreshFromDBBase executes Django's default refresh_from_db logic (bypassing CustomRefreshFromDB).
+func RefreshFromDBBase(ctx context.Context, db *conn.DB, model Model, opts ...RefreshOption) error {
+	if model == nil {
+		return dberr.NewFieldError("cannot refresh nil model", nil)
+	}
+	meta := model.ModelMeta()
+	if meta == nil {
+		return dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
 	if !isModelPKSet(model, meta) {
 		return dberr.NewDoesNotExistError(meta.ObjectName, "cannot refresh unsaved model without primary key", nil)
 	}
@@ -1528,6 +1704,120 @@ func GetNextOrPreviousByField[T Model](ctx context.Context, db *conn.DB, instanc
 	return items[0], nil
 }
 
+func orderWithRespectToFilter(instance Model, meta *ModelMeta) (KV, error) {
+	if meta == nil || meta.OrderWithRespectTo == "" {
+		return nil, dberr.NewFieldError("model does not define order_with_respect_to.", nil)
+	}
+	orderField, err := meta.GetField(meta.OrderWithRespectTo)
+	if err != nil {
+		return nil, err
+	}
+	fkVal, err := instance.GetFieldValue(orderField.Attname())
+	if err != nil {
+		return nil, err
+	}
+	unwrapped, isNull, err := UnwrapValue(fkVal)
+	if err != nil {
+		return nil, err
+	}
+	if isNull || unwrapped == nil {
+		return KV{orderField.Attname() + "__isnull": true}, nil
+	}
+	return KV{orderField.Attname(): unwrapped}, nil
+}
+
+// GetNextInOrder returns the next sibling ordered by Meta.OrderWithRespectTo.
+func GetNextInOrder[T Model](ctx context.Context, db *conn.DB, instance T) (T, error) {
+	return getNextOrPreviousInOrder(ctx, db, instance, true)
+}
+
+// GetPreviousInOrder returns the previous sibling ordered by Meta.OrderWithRespectTo.
+func GetPreviousInOrder[T Model](ctx context.Context, db *conn.DB, instance T) (T, error) {
+	return getNextOrPreviousInOrder(ctx, db, instance, false)
+}
+
+func getNextOrPreviousInOrder[T Model](ctx context.Context, db *conn.DB, instance T, isNext bool) (T, error) {
+	var zero T
+	meta := instance.ModelMeta()
+	if meta == nil {
+		return zero, dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
+	if meta.OrderWithRespectTo == "" {
+		return zero, dberr.NewFieldError(fmt.Sprintf("%s does not define order_with_respect_to.", meta.ObjectName), nil)
+	}
+	if !isModelPKSet(instance, meta) {
+		return zero, dberr.NewFieldError("get_next_in_order/get_previous_in_order cannot be used on unsaved objects.", nil)
+	}
+	orderFilter, err := orderWithRespectToFilter(instance, meta)
+	if err != nil {
+		return zero, err
+	}
+	op := "gt"
+	order := "_order"
+	if !isNext {
+		op = "lt"
+		order = "-_order"
+	}
+	subQ := NewManager[T](db, meta).Filter(KV{"pk": instance.PK()}).ValuesQuery("_order")
+	items, err := NewManager[T](db, meta).
+		Filter(orderFilter).
+		Filter(KV{"_order__" + op: subQ}).
+		OrderBy(order).
+		Limit(1).
+		Fetch(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if len(items) == 0 {
+		return zero, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s matching query does not exist.", meta.ObjectName), nil)
+	}
+	return items[0], nil
+}
+
+// GetRelatedOrder implements Django's get_<ordered_model>_order on the target model of order_with_respect_to.
+func GetRelatedOrder(ctx context.Context, db *conn.DB, parent Model, orderedMeta *ModelMeta) ([]any, error) {
+	if orderedMeta == nil || orderedMeta.OrderWithRespectTo == "" {
+		return nil, dberr.NewFieldError("ordered model does not define order_with_respect_to.", nil)
+	}
+	orderField, err := orderedMeta.GetField(orderedMeta.OrderWithRespectTo)
+	if err != nil {
+		return nil, err
+	}
+	pkName := "pk"
+	if orderedMeta.PK != nil {
+		pkName = orderedMeta.PK.Name()
+	}
+	return NewManager[Model](db, orderedMeta).Filter(KV{orderField.Name(): parent}).ValuesListFlat(ctx, pkName)
+}
+
+// SetRelatedOrder implements Django's set_<ordered_model>_order on the target model of order_with_respect_to.
+func SetRelatedOrder(ctx context.Context, db *conn.DB, parent Model, orderedMeta *ModelMeta, idList []any) error {
+	if orderedMeta == nil || orderedMeta.OrderWithRespectTo == "" {
+		return dberr.NewFieldError("ordered model does not define order_with_respect_to.", nil)
+	}
+	orderField, err := orderedMeta.GetField(orderedMeta.OrderWithRespectTo)
+	if err != nil {
+		return err
+	}
+	if len(idList) == 0 {
+		return nil
+	}
+	objs := make([]Model, len(idList))
+	for i, pk := range idList {
+		inst := newModelForMeta(orderedMeta)
+		inst.State().Adding = false
+		if err := inst.SetPK(pk); err != nil {
+			return err
+		}
+		if err := inst.SetFieldValue("_order", int64(i)); err != nil {
+			return err
+		}
+		objs[i] = inst
+	}
+	_, err = NewManager[Model](db, orderedMeta).Filter(KV{orderField.Name(): parent}).BulkUpdate(ctx, objs, []string{"_order"})
+	return err
+}
+
 // GetCachedAncestorField walks cached MTI parent links on m to find a cached
 // related object for fieldName whose FK value (if attname is provided) matches m's.
 func GetCachedAncestorField(m Model, fieldName, attname string) (any, bool) {
@@ -1572,4 +1862,44 @@ func GetCachedAncestorField(m Model, fieldName, attname string) (any, bool) {
 		}
 	}
 	return nil, false
+}
+
+// Str returns m's string representation, using fmt.Stringer if implemented or DefaultStr otherwise.
+func Str(m Model) string {
+	if isNilModel(m) {
+		return "None"
+	}
+	if s, ok := m.(fmt.Stringer); ok {
+		return s.String()
+	}
+	return DefaultStr(m)
+}
+
+// DefaultStr returns Django's Model.__str__ format: "<ObjectName> object (<pk>)" or "<ObjectName> object (None)".
+func DefaultStr(m Model) string {
+	if isNilModel(m) {
+		return "None"
+	}
+	meta := m.ModelMeta()
+	name := "Model"
+	if meta != nil && meta.ObjectName != "" {
+		name = meta.ObjectName
+	}
+	if !isModelPKSet(m, meta) {
+		return fmt.Sprintf("%s object (None)", name)
+	}
+	return fmt.Sprintf("%s object (%v)", name, m.PK())
+}
+
+// Repr returns Django's Model.__repr__ format: "<<ObjectName>: <Str(m)>>".
+func Repr(m Model) string {
+	if isNilModel(m) {
+		return "<None>"
+	}
+	meta := m.ModelMeta()
+	name := "Model"
+	if meta != nil && meta.ObjectName != "" {
+		name = meta.ObjectName
+	}
+	return fmt.Sprintf("<%s: %s>", name, Str(m))
 }

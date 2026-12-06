@@ -136,6 +136,9 @@ func (m *Manager[T]) Annotate(annotations map[string]Expression) *QuerySet[T] {
 func (m *Manager[T]) Alias(aliases map[string]Expression) *QuerySet[T] {
 	return m.GetQuerySet().Alias(aliases)
 }
+func (m *Manager[T]) ExtraOpts(opts ExtraArgs) *QuerySet[T] {
+	return m.GetQuerySet().ExtraOpts(opts)
+}
 func (m *Manager[T]) Extra(selectMap map[string]string, params ...any) *QuerySet[T] {
 	return m.GetQuerySet().Extra(selectMap, params...)
 }

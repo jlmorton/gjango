@@ -188,11 +188,16 @@ func (j *Join) Equals(other *Join) bool {
 	if j.TableName != other.TableName || j.ParentAlias != other.ParentAlias {
 		return false
 	}
-	if j.JoinField != other.JoinField || j.Direct != other.Direct {
+	if j.Direct != other.Direct {
 		return false
 	}
 	if j.GenericRel != other.GenericRel || j.GenericSourceMeta != other.GenericSourceMeta {
 		return false
+	}
+	if j.JoinField != other.JoinField {
+		if cmp, ok := j.JoinField.(interface{ SameJoinField(RelatedField) bool }); !ok || !cmp.SameJoinField(other.JoinField) {
+			return false
+		}
 	}
 	if (j.FilteredRelation == nil) != (other.FilteredRelation == nil) {
 		return false
@@ -247,7 +252,20 @@ func (j *Join) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 		if lhsField == nil || rhsField == nil {
 			continue
 		}
-		conds = append(conds, fmt.Sprintf("%s.%s = %s.%s", parentRef, qn(lhsField.Column()), tableRef, qn(rhsField.Column())))
+		lhsSQL := fmt.Sprintf("%s.%s", parentRef, qn(lhsField.Column()))
+		rhsSQL := fmt.Sprintf("%s.%s", tableRef, qn(rhsField.Column()))
+		if b != nil && b.Vendor() == "postgresql" {
+			lhsType := lhsField.DBType(b)
+			rhsType := rhsField.DBType(b)
+			if isPGStringDBType(lhsType) != isPGStringDBType(rhsType) && lhsType != "" && rhsType != "" {
+				if isPGStringDBType(lhsType) {
+					rhsSQL = fmt.Sprintf("CAST(%s AS %s)", rhsSQL, lhsType)
+				} else {
+					lhsSQL = fmt.Sprintf("CAST(%s AS %s)", lhsSQL, rhsType)
+				}
+			}
+		}
+		conds = append(conds, fmt.Sprintf("%s = %s", lhsSQL, rhsSQL))
 	}
 
 	if j.GenericRel != nil && j.GenericSourceMeta != nil && j.GenericRel.TargetMeta != nil {
@@ -293,6 +311,9 @@ func (j *Join) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 
 	onClause := strings.Join(conds, " AND ")
 	if onClause == "" {
+		if j.JoinField != nil {
+			return "", nil, dberr.NewFieldError("Join generated an empty ON clause.", nil)
+		}
 		onClause = "1 = 1"
 	}
 	return fmt.Sprintf("%s %s ON (%s)", j.JoinType.String(), tableExpr, onClause), params, nil
@@ -307,9 +328,15 @@ type PathInfo struct {
 	JoinFields        [][2]Field
 	M2M               bool
 	Direct            bool
+	SingleValued      bool
 	FilteredRelation  *FilteredRelation
 	GenericRel        *GenericRelation
 	GenericSourceMeta *ModelMeta
+}
+
+func isPGStringDBType(dbType string) bool {
+	low := strings.ToLower(dbType)
+	return strings.Contains(low, "char") || strings.Contains(low, "text")
 }
 
 // JoinInfo is returned by Query.SetupJoins.

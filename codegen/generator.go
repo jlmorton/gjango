@@ -126,10 +126,11 @@ type modelData struct {
 	DefaultRelatedName   string
 	SelectOnSave         bool
 	StructFields         []*structFieldData
-	LocalFieldExprs      []fieldExprData
-	M2MFieldExprs        []fieldExprData
-	GenericRelationExprs []string
-	IndexExprs           []string
+	LocalFieldExprs        []fieldExprData
+	M2MFieldExprs          []fieldExprData
+	GenericRelationExprs   []string
+	GenericForeignKeyExprs []string
+	IndexExprs             []string
 	ConstraintExprs      []string
 	StaticInitFields     []staticInitData
 	CallableInitFields   []callableInitData
@@ -144,6 +145,8 @@ type modelData struct {
 	RevFKHelpers         []revManagerHelperData
 	RevM2MHelpers        []revManagerHelperData
 	RevO2OHelpers        []revO2OHelperData
+	RevOrderWrtHelpers   []revOrderWrtHelperData
+	HasOrderWrt          bool
 	DateNavHelpers       []dateNavHelperData
 	FieldRefs            []fieldRefData
 }
@@ -217,6 +220,12 @@ type m2mHelperData struct {
 type revManagerHelperData struct {
 	AccessorName string
 	MethodName   string
+}
+
+type revOrderWrtHelperData struct {
+	GetMethod       string
+	SetMethod       string
+	OrderedMetaExpr string
 }
 
 type revO2OHelperData struct {
@@ -729,6 +738,11 @@ func buildModelData(
 		DefaultRelatedName: m.DefaultRelatedName,
 		SelectOnSave:       m.SelectOnSave,
 		IsCompositePK:      len(m.CompositePKFields) > 1,
+		HasOrderWrt:        m.OrderWithRespectTo != "" && !m.Abstract && !m.Proxy && !m.AutoCreated,
+	}
+	if md.HasOrderWrt {
+		rm.UsedMemberNames["GetNextInOrder"] = true
+		rm.UsedMemberNames["GetPreviousInOrder"] = true
 	}
 
 	// Track used names on FieldsStruct separately (no BaseModel/Model method collisions).
@@ -788,8 +802,58 @@ func buildModelData(
 		if f.Relation != nil && f.Relation.Kind == "generic_relation" {
 			if !m.Proxy && !isInheritedField(rm, f) {
 				targetLabel := resolveTargetLabel(f.Relation.TargetApp, f.Relation.TargetModel, allByLabel)
-				md.GenericRelationExprs = append(md.GenericRelationExprs, fmt.Sprintf("orm.NewGenericRelation(%q, %q)", f.Name, targetLabel))
+				optsArgs := []string{fmt.Sprintf("%q", f.Name), fmt.Sprintf("%q", targetLabel)}
+				if f.Relation.ContentTypeField != "" {
+					optsArgs = append(optsArgs, fmt.Sprintf("orm.WithGenericContentTypeField(%q)", f.Relation.ContentTypeField))
+				}
+				if f.Relation.ObjectIDField != "" {
+					optsArgs = append(optsArgs, fmt.Sprintf("orm.WithGenericObjectIDField(%q)", f.Relation.ObjectIDField))
+				}
+				if f.Relation.ForConcreteModel != nil && !*f.Relation.ForConcreteModel {
+					optsArgs = append(optsArgs, "orm.WithForConcreteModel(false)")
+				}
+				if f.Relation.RelatedQueryName != "" {
+					optsArgs = append(optsArgs, fmt.Sprintf("orm.WithGenericRelatedQueryName(%q)", f.Relation.RelatedQueryName))
+				}
+				md.GenericRelationExprs = append(md.GenericRelationExprs, fmt.Sprintf("orm.NewGenericRelation(%s)", strings.Join(optsArgs, ", ")))
 			}
+			continue
+		}
+		if f.Relation != nil && f.Relation.Kind == "generic_foreign_key" {
+			if !m.Proxy && !isInheritedField(rm, f) {
+				ctField := f.Relation.ContentTypeField
+				if ctField == "" {
+					ctField = "content_type"
+				}
+				fkField := f.Relation.ObjectIDField
+				if fkField == "" {
+					fkField = "object_id"
+				}
+				optsArgs := []string{fmt.Sprintf("%q", f.Name), fmt.Sprintf("%q", ctField), fmt.Sprintf("%q", fkField)}
+				if f.Relation.ForConcreteModel != nil && !*f.Relation.ForConcreteModel {
+					optsArgs = append(optsArgs, "orm.WithGFKForConcreteModel(false)")
+				}
+				md.GenericForeignKeyExprs = append(md.GenericForeignKeyExprs, fmt.Sprintf("orm.NewGenericForeignKey(%s)", strings.Join(optsArgs, ", ")))
+			}
+			continue
+		}
+		if f.Virtual && f.Relation != nil && (f.Relation.Kind == "fk" || f.Relation.Kind == "o2o") {
+			if !m.Proxy && !isInheritedField(rm, f) {
+				if isCustomFieldClass(f.FieldClass) {
+					md.CustomFieldClasses = append(md.CustomFieldClasses, customFieldClassData{
+						Name:       f.Name,
+						FieldClass: f.FieldClass,
+					})
+				}
+				expr, comment := buildForeignObjectExpr(f, allByLabel, imps, hu)
+				md.LocalFieldExprs = append(md.LocalFieldExprs, fieldExprData{Expr: expr, Comment: comment})
+			}
+			refName := allocUniqueName(usedFieldRefNames, toPascalCase(f.Name))
+			md.FieldRefs = append(md.FieldRefs, fieldRefData{
+				GoName: refName,
+				GoType: "any",
+				Path:   f.Name,
+			})
 			continue
 		}
 		if isVirtualField(f) {
@@ -1189,12 +1253,21 @@ func buildReverseRelHelpers(
 			continue
 		}
 		rel := f.Relation
-		if strings.HasSuffix(rel.RelatedName, "+") {
-			continue
-		}
 		targetKey := strings.ToLower(rel.TargetApp + "." + rel.TargetModel)
 		targetRM, ok := allByLabel[targetKey]
 		if !ok {
+			continue
+		}
+		if m.OrderWithRespectTo != "" && f.Name == m.OrderWithRespectTo && (opts.SinglePackage || srcRM.PkgName == targetRM.PkgName) {
+			getMethod := allocUniqueMemberName(targetRM.UsedMemberNames, "Get"+toPascalCase(m.ModelName)+"Order")
+			setMethod := allocUniqueMemberName(targetRM.UsedMemberNames, "Set"+toPascalCase(m.ModelName)+"Order")
+			targetRM.Data.RevOrderWrtHelpers = append(targetRM.Data.RevOrderWrtHelpers, revOrderWrtHelperData{
+				GetMethod:       getMethod,
+				SetMethod:       setMethod,
+				OrderedMetaExpr: srcRM.MetaVar,
+			})
+		}
+		if strings.HasSuffix(rel.RelatedName, "+") {
 			continue
 		}
 		if rel.Kind == "m2m" && srcRM == targetRM && rel.Symmetrical {
@@ -1805,6 +1878,43 @@ func buildRelFieldExpr(
 		return fmt.Sprintf("%s(%q, %q)", ctor, f.Name, targetLabel)
 	}
 	return fmt.Sprintf("%s(%q, %q, %s)", ctor, f.Name, targetLabel, strings.Join(relOpts, ", "))
+}
+
+func buildForeignObjectExpr(
+	f *ir.FieldIR,
+	allByLabel map[string]*resolvedModel,
+	imps map[string]importSpec,
+	hu *helperUsage,
+) (string, string) {
+	var comment string
+	if isCustomFieldClass(f.FieldClass) {
+		comment = "FieldClass: " + f.FieldClass
+	}
+	rel := f.Relation
+	targetLabel := resolveTargetLabel(rel.TargetApp, rel.TargetModel, allByLabel)
+	fromLit := formatStringSlice(rel.FromFields)
+	toLit := formatStringSlice(rel.ToFields)
+
+	var relOpts []string
+	if rel.OnDelete != "" {
+		relOpts = append(relOpts, buildOnDeleteOption(rel.OnDelete, imps))
+	}
+	if rel.RelatedName != "" {
+		relOpts = append(relOpts, fmt.Sprintf("orm.WithRelatedName(%q)", rel.RelatedName))
+	}
+	if rel.RelatedQueryName != "" {
+		relOpts = append(relOpts, fmt.Sprintf("orm.WithRelatedQueryName(%q)", rel.RelatedQueryName))
+	}
+	if !rel.DBConstraint {
+		relOpts = append(relOpts, "orm.WithDBConstraint(false)")
+	}
+	for _, fo := range buildFieldOptions(f, true, allByLabel, imps, hu) {
+		relOpts = append(relOpts, fmt.Sprintf("orm.WithRelFieldOption(%s)", fo))
+	}
+	if len(relOpts) == 0 {
+		return fmt.Sprintf("orm.NewForeignObject(%q, %q, %s, %s)", f.Name, targetLabel, fromLit, toLit), comment
+	}
+	return fmt.Sprintf("orm.NewForeignObject(%q, %q, %s, %s, %s)", f.Name, targetLabel, fromLit, toLit, strings.Join(relOpts, ", ")), comment
 }
 
 func buildM2MFieldExpr(

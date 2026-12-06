@@ -391,10 +391,46 @@ func (c *SQLCompiler) appendSelectRelated(
 
 	restricted := !selectAll && relMap != nil
 
+	checkDeferConflict := func(fieldName, attName string) error {
+		if !restricted || len(c.Query.DeferredLoading.Fields) == 0 {
+			return nil
+		}
+		onlyFields, isDefer := c.Query.DeferredLoading.Fields, c.Query.DeferredLoading.ExistingIsDefer
+		nameKey := prefix + fieldName
+		attKey := prefix + attName
+		if isDefer {
+			if _, ok := onlyFields[nameKey]; ok {
+				return dberr.NewFieldError(fmt.Sprintf("Field %s.%s cannot be both deferred and traversed using select_related at the same time.", meta.ObjectName, fieldName), nil)
+			}
+			if attName != "" {
+				if _, ok := onlyFields[attKey]; ok {
+					return dberr.NewFieldError(fmt.Sprintf("Field %s.%s cannot be both deferred and traversed using select_related at the same time.", meta.ObjectName, fieldName), nil)
+				}
+			}
+			return nil
+		}
+		if _, ok := onlyFields[nameKey]; ok {
+			return nil
+		}
+		if attName != "" {
+			if _, ok := onlyFields[attKey]; ok {
+				return nil
+			}
+		}
+		subPrefix := nameKey + LookupSep
+		for k := range onlyFields {
+			if strings.HasPrefix(k, subPrefix) {
+				return nil
+			}
+		}
+		return dberr.NewFieldError(fmt.Sprintf("Field %s.%s cannot be both deferred and traversed using select_related at the same time.", meta.ObjectName, fieldName), nil)
+	}
+
 	getFieldChoices := func() string {
 		var choices []string
-		for _, f := range meta.ConcreteFields {
-			if f.IsRelation() {
+		for _, f := range meta.Fields {
+			switch f.(type) {
+			case *ForeignKey, *OneToOneField, *ForeignObject:
 				choices = append(choices, f.Name())
 			}
 		}
@@ -441,12 +477,12 @@ func (c *SQLCompiler) appendSelectRelated(
 		return cols, childKI
 	}
 
-	fieldsFound := make(map[string]bool, len(meta.ConcreteFields)+len(meta.RelatedObjects))
+	fieldsFound := make(map[string]bool, len(meta.Fields)+len(meta.RelatedObjects))
 
-	for _, f := range meta.ConcreteFields {
-		fieldsFound[f.Name()] = true
+	for _, f := range meta.Fields {
 		if restricted {
 			if !f.IsRelation() {
+				fieldsFound[f.Name()] = true
 				if _, inReq := relMap[f.Name()]; inReq {
 					return dberr.NewFieldError(
 						fmt.Sprintf("Non-relational field given in select_related: '%s'. Choices are: %s", f.Name(), getFieldChoices()),
@@ -463,9 +499,12 @@ func (c *SQLCompiler) appendSelectRelated(
 			fk = v
 		case *OneToOneField:
 			fk = &v.ForeignKey
+		case *ForeignObject:
+			fk = &v.ForeignKey
 		default:
 			continue
 		}
+		fieldsFound[f.Name()] = true
 		if fk.TargetMeta == nil || fk.ParentLink {
 			continue
 		}
@@ -484,6 +523,9 @@ func (c *SQLCompiler) appendSelectRelated(
 		}
 		if !include {
 			continue
+		}
+		if err := checkDeferConflict(fk.Name(), fk.Attname()); err != nil {
+			return err
 		}
 
 		joinInfo, err := c.Query.SetupJoins([]string{fk.Name()}, meta, parentAlias, nil, true)
@@ -570,6 +612,9 @@ func (c *SQLCompiler) appendSelectRelated(
 			rawSub, ok := relMap[relQueryName]
 			if !ok {
 				continue
+			}
+			if err := checkDeferConflict(relQueryName, ""); err != nil {
+				return err
 			}
 			subMap, _ := rawSub.(map[string]any)
 			joinInfo, err := c.Query.SetupJoins([]string{relQueryName}, meta, parentAlias, nil, true)
@@ -823,9 +868,14 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if matchedAnnTransform {
 				continue
 			}
-			if _, ok := q.ExtraSelect[fieldPath]; ok {
+			if es, ok := q.ExtraSelect[fieldPath]; ok {
 				qn := c.Backend.Operations().QuoteName
-				ob := NewOrderBy(NewRawSQL(qn(fieldPath), nil), desc)
+				var ob *OrderBy
+				if q.ValuesMode && !containsString(q.ValuesSelect, fieldPath) && !q.Distinct {
+					ob = NewOrderBy(NewRawSQL(es.SQL, es.Params), desc)
+				} else {
+					ob = NewOrderBy(NewRawSQL(qn(fieldPath), nil), desc)
+				}
 				sqlStr, params, err := probe.Compile(ob)
 				if err != nil {
 					return nil, err
@@ -1390,8 +1440,13 @@ func (c *SQLCompiler) getDistinct() ([]string, []any, error) {
 	var result []string
 	var params []any
 	for _, name := range q.DistinctFields {
-		if _, inAnnSelect := c.Annotations[name]; inAnnSelect || (q.ValuesMode && containsString(q.ValuesSelect, name)) {
-			result = append(result, c.Backend.Operations().QuoteName(name))
+		if ann, ok := q.Annotations[name]; ok {
+			sqlStr, p, err := c.Compile(ann)
+			if err != nil {
+				return nil, nil, err
+			}
+			result = append(result, sqlStr)
+			params = append(params, p...)
 			continue
 		}
 		if opts == nil {
@@ -1424,6 +1479,7 @@ func (c *SQLCompiler) GetFromClause() ([]string, []any, error) {
 	var result []string
 	var params []any
 	q := c.Query
+	activeTables := make(map[string]struct{}, len(q.AliasOrder))
 	for _, alias := range q.AliasOrder {
 		if q.AliasRefcount[alias] <= 0 {
 			continue
@@ -1432,12 +1488,26 @@ func (c *SQLCompiler) GetFromClause() ([]string, []any, error) {
 		if !ok {
 			continue
 		}
+		activeTables[entry.GetTableName()] = struct{}{}
 		sqlStr, p, err := entry.AsSQL(c, c.Backend)
 		if err != nil {
 			return nil, nil, err
 		}
 		result = append(result, sqlStr)
 		params = append(params, p...)
+	}
+	for _, tbl := range q.ExtraTables {
+		if tbl == "" {
+			continue
+		}
+		if _, exists := activeTables[tbl]; exists {
+			continue
+		}
+		qn := tbl
+		if c.Backend != nil {
+			qn = c.Backend.Operations().QuoteName(tbl)
+		}
+		result = append(result, ", "+qn)
 	}
 	return result, params, nil
 }
@@ -1492,6 +1562,14 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	var distinctSQLs []string
 	var distinctParams []any
 	if q.Distinct && len(q.DistinctFields) > 0 && c.Backend != nil && c.Backend.Features().CanDistinctOnFields() {
+		if len(groupBy) > 0 {
+			return "", nil, dberr.NewNotSupportedError("annotate() + distinct(fields) is not implemented.", nil)
+		}
+		for _, ann := range q.Annotations {
+			if ann != nil && ann.ContainsAggregate() {
+				return "", nil, dberr.NewNotSupportedError("annotate() + distinct(fields) is not implemented.", nil)
+			}
+		}
 		var err error
 		distinctSQLs, distinctParams, err = c.getDistinct()
 		if err != nil {
@@ -1545,6 +1623,32 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		params = append(params, exprParams...)
 	}
 	c.recordSelectParams = false
+	if q.Distinct && len(q.DistinctFields) == 0 && q.ValuesMode && len(q.ExtraSelect) > 0 && len(orderBy) > 0 {
+		qn := c.Backend.Operations().QuoteName
+		selectedNames := make(map[string]struct{}, len(q.ValuesSelect))
+		for _, vs := range q.ValuesSelect {
+			selectedNames[vs] = struct{}{}
+		}
+		for _, rawOrd := range q.OrderBy {
+			s, ok := rawOrd.(string)
+			if !ok {
+				continue
+			}
+			name := strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
+			if _, already := selectedNames[name]; already {
+				continue
+			}
+			if es, ok := q.ExtraSelect[name]; ok {
+				esSQL, esParams, err := c.Compile(NewRawSQL(es.SQL, es.Params))
+				if err != nil {
+					return "", nil, err
+				}
+				selectSQLs = append(selectSQLs, fmt.Sprintf("%s AS %s", esSQL, qn(name)))
+				params = append(params, esParams...)
+				selectedNames[name] = struct{}{}
+			}
+		}
+	}
 
 	var result []string
 	result = append(result, "SELECT")
