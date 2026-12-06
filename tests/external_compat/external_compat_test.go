@@ -2,7 +2,6 @@ package external_compat_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
