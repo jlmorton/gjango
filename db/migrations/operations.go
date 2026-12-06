@@ -45,6 +45,8 @@ type MigrationSchemaEditor struct {
 	db              *conn.DB
 	ctx             context.Context
 	atomicMigration bool
+	routers         []DatabaseRouter
+	deferredSQL     []func(context.Context) error
 }
 
 var _ backend.SchemaEditor = (*MigrationSchemaEditor)(nil)
@@ -255,7 +257,7 @@ func (op *CreateModel) StateForwards(appLabel string, state *ProjectState) error
 
 func (op *CreateModel) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	b := backendFromEditor(schemaEditor)
@@ -280,7 +282,7 @@ func (op *CreateModel) DatabaseForwards(ctx context.Context, appLabel string, sc
 
 func (op *CreateModel) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	b := backendFromEditor(schemaEditor)
@@ -619,7 +621,7 @@ func (op *DeleteModel) StateForwards(appLabel string, state *ProjectState) error
 }
 func (op *DeleteModel) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	b := backendFromEditor(schemaEditor)
@@ -636,7 +638,7 @@ func (op *DeleteModel) DatabaseForwards(ctx context.Context, appLabel string, sc
 }
 func (op *DeleteModel) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	b := backendFromEditor(schemaEditor)
@@ -704,7 +706,7 @@ func (op *RenameModel) DatabaseBackwards(ctx context.Context, appLabel string, s
 }
 func renameModelDB(ctx context.Context, appLabel, oldName, newName string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, newName)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, oldName)
@@ -793,7 +795,7 @@ func (op *AlterModelTable) StateForwards(appLabel string, state *ProjectState) e
 }
 func (op *AlterModelTable) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, op.Name)
@@ -878,7 +880,7 @@ func (op *AlterModelTableComment) StateForwards(appLabel string, state *ProjectS
 }
 func (op *AlterModelTableComment) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	me := asMigrationEditor(schemaEditor)
@@ -1080,7 +1082,7 @@ func (op *AlterUniqueTogether) StateForwards(appLabel string, state *ProjectStat
 }
 func (op *AlterUniqueTogether) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, op.Name)
@@ -1184,7 +1186,7 @@ func (op *AlterIndexTogether) StateForwards(appLabel string, state *ProjectState
 }
 func (op *AlterIndexTogether) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, op.Name)
@@ -1275,7 +1277,7 @@ func (op *AlterOrderWithRespectTo) StateForwards(appLabel string, state *Project
 }
 func (op *AlterOrderWithRespectTo) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	newModel, ok := toState.GetModel(appLabel, op.Name)
-	if !ok || !shouldMigrateModel(newModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, newModel) {
 		return nil
 	}
 	oldModel, ok := fromState.GetModel(appLabel, op.Name)
@@ -1464,7 +1466,7 @@ func (op *AddField) StateForwards(appLabel string, state *ProjectState) error {
 }
 func (op *AddField) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	field, ok := toModel.GetField(op.Name)
@@ -1514,7 +1516,7 @@ func (op *AddField) DatabaseForwards(ctx context.Context, appLabel string, schem
 }
 func (op *AddField) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	fromModel, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(fromModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, fromModel) {
 		return nil
 	}
 	field, ok := fromModel.GetField(op.Name)
@@ -1616,7 +1618,7 @@ func (op *RemoveField) StateForwards(appLabel string, state *ProjectState) error
 }
 func (op *RemoveField) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	fromModel, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(fromModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, fromModel) {
 		return nil
 	}
 	field, ok := fromModel.GetField(op.Name)
@@ -1641,7 +1643,7 @@ func (op *RemoveField) DatabaseForwards(ctx context.Context, appLabel string, sc
 }
 func (op *RemoveField) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	field, ok := toModel.GetField(op.Name)
@@ -1734,7 +1736,7 @@ func (op *AlterField) StateForwards(appLabel string, state *ProjectState) error 
 }
 func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	fromModel, ok := fromState.GetModel(appLabel, op.ModelName)
@@ -1780,8 +1782,38 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 		return err
 	}
 	tableName := toModel.EffectiveDBTable()
+	relUpdates, err := prepareReferencingFKUpdates(ctx, schemaEditor, fromState, toState, fromModel, toModel, *oldField, newCopy, oldCol, newCol, b)
+	if err != nil {
+		return err
+	}
+	for _, ru := range relUpdates {
+		for _, fkName := range ru.fkConstraintNames {
+			if err := schemaEditor.DropConstraint(ctx, ru.relTable, fkName); err != nil {
+				return err
+			}
+		}
+	}
 	if err := schemaEditor.AlterColumn(ctx, tableName, oldCol, newCol); err != nil {
 		return err
+	}
+	for _, ru := range relUpdates {
+		if err := schemaEditor.AlterColumn(ctx, ru.relTable, ru.oldRelCol, ru.newRelCol); err != nil {
+			return err
+		}
+		if ru.readdFK && ru.newRelCol.References != nil {
+			fkName := ru.readdName
+			if fkName == "" {
+				fkName = truncateName(b, fmt.Sprintf("%s_%s_%s_fk_%s_%s", ru.relTable, ru.newRelCol.Name, backend.NamesDigestLen(8, ru.relTable, ru.newRelCol.Name), ru.newRelCol.References.ToTable, ru.newRelCol.References.ToColumn))
+			}
+			if err := schemaEditor.AddConstraint(ctx, ru.relTable, backend.ConstraintSpec{
+				Type:       backend.ConstraintForeignKey,
+				Name:       fkName,
+				Columns:    []string{ru.newRelCol.Name},
+				ForeignKey: ru.newRelCol.References,
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	// Handle DBIndex transitions on AlterField.
 	hadIdx := oldField.DBIndex && !oldField.PrimaryKey && !oldField.Unique
@@ -1803,6 +1835,102 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 }
 func (op *AlterField) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	return op.DatabaseForwards(ctx, appLabel, schemaEditor, fromState, toState)
+}
+
+type referencingFKUpdate struct {
+	relTable          string
+	oldRelCol         backend.ColumnSpec
+	newRelCol         backend.ColumnSpec
+	fkConstraintNames []string
+	readdFK           bool
+	readdName         string
+}
+
+func prepareReferencingFKUpdates(
+	ctx context.Context,
+	schemaEditor backend.SchemaEditor,
+	fromState, toState *ProjectState,
+	fromModel, toModel *ModelState,
+	oldField, newField FieldState,
+	oldCol, newCol backend.ColumnSpec,
+	b backend.Backend,
+) ([]referencingFKUpdate, error) {
+	if oldCol.Type == newCol.Type &&
+		oldCol.MaxLength == newCol.MaxLength &&
+		oldCol.MaxDigits == newCol.MaxDigits &&
+		oldCol.DecimalPlaces == newCol.DecimalPlaces &&
+		oldCol.DBType == newCol.DBType &&
+		oldCol.Collation == newCol.Collation {
+		return nil, nil
+	}
+	me := asMigrationEditor(schemaEditor)
+	if me == nil || me.DB() == nil || me.Backend() == nil || me.Backend().Vendor() == "sqlite" || me.DB().Introspection() == nil {
+		return nil, nil
+	}
+	targetKey := NewModelKey(toModel.AppLabel, toModel.Name)
+	oldTable := fromModel.EffectiveDBTable()
+	intro := me.DB().Introspection()
+
+	var updates []referencingFKUpdate
+	for _, k := range toState.SortedModelKeys() {
+		relToModel := toState.Models[k]
+		if !shouldMigrateModel(relToModel) {
+			continue
+		}
+		relFromModel, ok := fromState.Models[k]
+		if !ok {
+			continue
+		}
+		for _, rf := range relToModel.Fields {
+			if rf.Relation == nil || (rf.Relation.Kind != "fk" && rf.Relation.Kind != "o2o" && rf.Type != "ForeignKey" && rf.Type != "OneToOneField") {
+				continue
+			}
+			tk, ok := rf.ResolvedTargetKey(relToModel.AppLabel, relToModel.Name)
+			if !ok || tk != targetKey {
+				continue
+			}
+			pointsToField := rf.Relation.ToField == oldField.Name || (rf.Relation.ToField == "" && oldField.PrimaryKey)
+			if !pointsToField {
+				continue
+			}
+			oldRF, ok := relFromModel.GetField(rf.Name)
+			if !ok {
+				continue
+			}
+			oldRelCol, err := oldRF.ColumnSpec(fromState, relFromModel, b)
+			if err != nil {
+				return nil, err
+			}
+			newRelCol, err := rf.ColumnSpec(toState, relToModel, b)
+			if err != nil {
+				return nil, err
+			}
+			relTable := relToModel.EffectiveDBTable()
+			cons, err := intro.Constraints(ctx, relTable)
+			if err != nil {
+				return nil, err
+			}
+			var fkNames []string
+			for cName, ci := range cons {
+				if ci.ForeignKey != nil && strings.EqualFold(ci.ForeignKey.Table, oldTable) && len(ci.Columns) == 1 && ci.Columns[0] == oldRelCol.Name {
+					fkNames = append(fkNames, cName)
+				}
+			}
+			readdName := ""
+			if len(fkNames) > 0 {
+				readdName = fkNames[0]
+			}
+			updates = append(updates, referencingFKUpdate{
+				relTable:          relTable,
+				oldRelCol:         oldRelCol,
+				newRelCol:         newRelCol,
+				fkConstraintNames: fkNames,
+				readdFK:           rf.Relation.HasDBConstraint() && newRelCol.References != nil && newRelCol.References.CreateConstraint,
+				readdName:         readdName,
+			})
+		}
+	}
+	return updates, nil
 }
 func (op *AlterField) Reduce(other Operation, appLabel string) ReduceResult {
 	if res, ok := reduceElidable(op, other); ok {
@@ -1889,7 +2017,7 @@ func (op *RenameField) DatabaseBackwards(ctx context.Context, appLabel string, s
 }
 func renameFieldDB(ctx context.Context, appLabel, modelName, oldName, newName string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, modelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	fromModel, ok := fromState.GetModel(appLabel, modelName)
@@ -2001,7 +2129,7 @@ func (op *AddIndex) StateForwards(appLabel string, state *ProjectState) error {
 }
 func (op *AddIndex) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	spec, err := op.Index.ToIndexSpec(ms, backendFromEditor(schemaEditor))
@@ -2012,7 +2140,7 @@ func (op *AddIndex) DatabaseForwards(ctx context.Context, appLabel string, schem
 }
 func (op *AddIndex) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	return schemaEditor.DropIndex(ctx, ms.EffectiveDBTable(), op.Index.Name)
@@ -2088,14 +2216,14 @@ func (op *RemoveIndex) StateForwards(appLabel string, state *ProjectState) error
 }
 func (op *RemoveIndex) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	return schemaEditor.DropIndex(ctx, ms.EffectiveDBTable(), op.Name)
 }
 func (op *RemoveIndex) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	idx, found := ms.GetIndexByName(op.Name)
@@ -2205,7 +2333,7 @@ func (op *RenameIndex) DatabaseBackwards(ctx context.Context, appLabel string, s
 
 func renameIndexDB(ctx context.Context, appLabel, modelName, oldName, newName string, oldFields []string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	toModel, ok := toState.GetModel(appLabel, modelName)
-	if !ok || !shouldMigrateModel(toModel) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, toModel) {
 		return nil
 	}
 	fromModel, ok := fromState.GetModel(appLabel, modelName)
@@ -2313,7 +2441,7 @@ func (op *AddConstraint) StateForwards(appLabel string, state *ProjectState) err
 }
 func (op *AddConstraint) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	spec, err := op.Constraint.ToConstraintSpec(ms, backendFromEditor(schemaEditor))
@@ -2324,7 +2452,7 @@ func (op *AddConstraint) DatabaseForwards(ctx context.Context, appLabel string, 
 }
 func (op *AddConstraint) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	spec, err := op.Constraint.ToConstraintSpec(ms, backendFromEditor(schemaEditor))
@@ -2383,14 +2511,14 @@ func (op *RemoveConstraint) StateForwards(appLabel string, state *ProjectState) 
 }
 func (op *RemoveConstraint) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := fromState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	return schemaEditor.DropConstraint(ctx, ms.EffectiveDBTable(), op.Name)
 }
 func (op *RemoveConstraint) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	ms, ok := toState.GetModel(appLabel, op.ModelName)
-	if !ok || !shouldMigrateModel(ms) {
+	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
 	c, found := ms.GetConstraintByName(op.Name)
@@ -2654,11 +2782,17 @@ func (op *RunSQL) StateForwards(appLabel string, state *ProjectState) error {
 	return nil
 }
 func (op *RunSQL) DatabaseForwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
+	if !allowMigrateHintsOp(schemaEditor, appLabel, op.Hints) {
+		return nil
+	}
 	return executeSQLList(ctx, schemaEditor, op.SQL, op.Statements, false)
 }
 func (op *RunSQL) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	if !op.Reversible() {
 		return &IrreversibleError{Message: "RunSQL operation is not reversible (no reverse SQL provided)"}
+	}
+	if !allowMigrateHintsOp(schemaEditor, appLabel, op.Hints) {
+		return nil
 	}
 	return executeSQLList(ctx, schemaEditor, op.ReverseSQL, op.ReverseStatements, op.ReverseNoop)
 }
@@ -2788,6 +2922,9 @@ func (op *RunGo) DatabaseForwards(ctx context.Context, appLabel string, schemaEd
 	if op.Code == nil {
 		return dberr.NewInterfaceError("RunGo Code callback must not be nil", nil)
 	}
+	if !allowMigrateHintsOp(schemaEditor, appLabel, op.Hints) {
+		return nil
+	}
 	apps, err := fromState.Apps()
 	if err != nil {
 		return err
@@ -2798,6 +2935,9 @@ func (op *RunGo) DatabaseForwards(ctx context.Context, appLabel string, schemaEd
 func (op *RunGo) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	if op.ReverseCode == nil {
 		return &IrreversibleError{Message: "RunGo operation is not reversible (no ReverseCode provided)"}
+	}
+	if !allowMigrateHintsOp(schemaEditor, appLabel, op.Hints) {
+		return nil
 	}
 	apps, err := fromState.Apps()
 	if err != nil {

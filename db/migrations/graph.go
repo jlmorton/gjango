@@ -62,6 +62,7 @@ func (e *NodeNotFoundError) Repr() string {
 // InvalidMigrationPlanError indicates an invalid migration plan (e.g. mixed forwards/backwards).
 type InvalidMigrationPlanError struct {
 	Message string
+	Plan    []PlanStep
 }
 
 func (e *InvalidMigrationPlanError) Error() string {
@@ -171,7 +172,7 @@ func (m *Migration) Apply(ctx context.Context, projectState *ProjectState, schem
 
 		if me != nil && !me.atomicMigration && atomicOperation && me.DB() != nil {
 			if err := conn.Atomic(ctx, me.DB(), conn.AtomicOptions{}, func(txCtx context.Context) error {
-				return op.DatabaseForwards(txCtx, m.AppLabel, schemaEditor, oldState, projectState)
+				return op.DatabaseForwards(txCtx, m.AppLabel, me.withContext(txCtx), oldState, projectState)
 			}); err != nil {
 				return nil, fmt.Errorf("%s (%s): %w", m.String(), op.Describe(), err)
 			}
@@ -221,7 +222,7 @@ func (m *Migration) Unapply(ctx context.Context, projectState *ProjectState, sch
 
 		if me != nil && !me.atomicMigration && atomicOperation && me.DB() != nil {
 			if err := conn.Atomic(ctx, me.DB(), conn.AtomicOptions{}, func(txCtx context.Context) error {
-				return step.op.DatabaseBackwards(txCtx, m.AppLabel, schemaEditor, step.fromState, step.toState)
+				return step.op.DatabaseBackwards(txCtx, m.AppLabel, me.withContext(txCtx), step.fromState, step.toState)
 			}); err != nil {
 				return nil, fmt.Errorf("%s (%s): %w", m.String(), step.op.Describe(), err)
 			}
