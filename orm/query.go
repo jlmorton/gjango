@@ -2002,7 +2002,7 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 				outerField = q.Model.PK
 			}
 			if outerField != nil {
-				outerCol := outerField.GetCol(outerAlias)
+				outerCol := &outerColRef{Col: outerField.GetCol(outerAlias)}
 				exactCtor, _ := lookupRegistryLookup("exact")
 				inner.Where.Add(exactCtor(innerCol, outerCol), types.AND)
 			}
@@ -2022,6 +2022,21 @@ func (q *Query) SplitExclude(pred Predicate, canReuse map[string]struct{}, names
 		}
 	}
 	return cond, nil, nil
+}
+
+type outerColRef struct {
+	BaseExpression
+	Col *Col
+}
+
+func (o *outerColRef) ResolveExpression(*Query, bool, map[string]struct{}, bool, bool) (Expression, error) {
+	return o, nil
+}
+func (o *outerColRef) RelabeledClone(map[string]string) Expression { return o }
+func (o *outerColRef) Clone() Expression                          { return &outerColRef{Col: o.Col} }
+func (o *outerColRef) GetOutputField() (Field, error)             { return o.Col.GetOutputField() }
+func (o *outerColRef) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	return o.Col.AsSQL(compiler, b)
 }
 
 // checkAlias validates that an annotation or filtered relation alias is non-empty
