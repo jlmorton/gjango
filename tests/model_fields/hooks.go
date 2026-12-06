@@ -135,4 +135,8 @@ func init() {
 	GeneratedModelCheckConstraintVirtualMeta.Constraints = []orm.ConstraintDef{
 		orm.CheckConstraint("Generated model check constraint a > 0", orm.Q(orm.KV{"a__gt": 0})),
 	}
+
+	if ff, ok := lookupField(DocumentMeta, "myfile").(*orm.FileField); ok {
+		ff.UploadTo = "unused"
+	}
 }
