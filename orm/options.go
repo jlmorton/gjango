@@ -495,6 +495,9 @@ func (m *ModelMeta) NonPKConcreteFieldNames() map[string]struct{} {
 	}
 	allowed := make(map[string]struct{})
 	for _, f := range m.ConcreteFields {
+		if f.IsPrimaryKey() {
+			continue
+		}
 		if _, isPK := pkSet[f.Name()]; isPK {
 			continue
 		}
