@@ -1,0 +1,930 @@
+package orm
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"strings"
+
+	"github.com/go-django-orm/go-django-orm/db/conn"
+	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// Model is the runtime interface implemented by generated and dynamic ORM models.
+type Model interface {
+	ModelMeta() *ModelMeta
+	State() *ModelState
+	GetFieldValue(attname string) (any, error)
+	SetFieldValue(attname string, val any) error
+	PK() any
+	SetPK(val any) error
+}
+
+// ModelState tracks persistence state, deferred fields, relation caches,
+// and pending F()/Expression assignments for a model instance.
+type ModelState struct {
+	Adding                 bool
+	DB                     string
+	DeferredFields         map[string]struct{}
+	FieldsCache            map[string]any
+	PrefetchedObjectsCache map[string]any
+	PendingExprs           map[string]Expression
+}
+
+// SetPendingExpr stores an Expression (such as F("count").Add(1)) to be evaluated
+// in SQL on the next Save for fieldName.
+func (s *ModelState) SetPendingExpr(fieldName string, expr Expression) {
+	if s.PendingExprs == nil {
+		s.PendingExprs = make(map[string]Expression)
+	}
+	if expr == nil {
+		delete(s.PendingExprs, fieldName)
+		return
+	}
+	s.PendingExprs[fieldName] = expr
+}
+
+// GetPendingExpr retrieves any pending Expression for fieldName or attname.
+func (s *ModelState) GetPendingExpr(name, attname string) (Expression, bool) {
+	if len(s.PendingExprs) == 0 {
+		return nil, false
+	}
+	if expr, ok := s.PendingExprs[name]; ok {
+		return expr, true
+	}
+	if attname != "" {
+		if expr, ok := s.PendingExprs[attname]; ok {
+			return expr, true
+		}
+	}
+	return nil, false
+}
+
+// ClearPendingExprs clears all pending expressions after a successful Save or Refresh.
+func (s *ModelState) ClearPendingExprs() {
+	s.PendingExprs = nil
+}
+
+// SetCachedField caches a related model instance for fieldName.
+func (s *ModelState) SetCachedField(fieldName string, val any) {
+	if s.FieldsCache == nil {
+		s.FieldsCache = make(map[string]any)
+	}
+	s.FieldsCache[fieldName] = val
+}
+
+// GetCachedField returns a cached related model instance if present.
+func (s *ModelState) GetCachedField(fieldName string) (any, bool) {
+	if s.FieldsCache == nil {
+		return nil, false
+	}
+	v, ok := s.FieldsCache[fieldName]
+	return v, ok
+}
+
+// DeleteCachedField removes a cached related model instance.
+func (s *ModelState) DeleteCachedField(fieldName string) {
+	if s.FieldsCache != nil {
+		delete(s.FieldsCache, fieldName)
+	}
+}
+
+// IsDeferred reports whether attname is currently deferred.
+func (s *ModelState) IsDeferred(attname string) bool {
+	if s.DeferredFields == nil {
+		return false
+	}
+	_, ok := s.DeferredFields[attname]
+	return ok
+}
+
+// MarkDeferred marks the given field attnames as deferred.
+func (s *ModelState) MarkDeferred(attnames ...string) {
+	if s.DeferredFields == nil {
+		s.DeferredFields = make(map[string]struct{})
+	}
+	for _, a := range attnames {
+		s.DeferredFields[a] = struct{}{}
+	}
+}
+
+// ClearDeferred removes the given field attnames from DeferredFields.
+func (s *ModelState) ClearDeferred(attnames ...string) {
+	if s.DeferredFields == nil {
+		return
+	}
+	for _, a := range attnames {
+		delete(s.DeferredFields, a)
+	}
+}
+
+// BaseModel may be embedded in model structs to provide ModelState management.
+// A zero-value BaseModel lazily initializes Adding: true on first State() call.
+type BaseModel struct {
+	state *ModelState
+}
+
+// State returns the ModelState, initializing it with Adding: true if nil.
+func (b *BaseModel) State() *ModelState {
+	if b.state == nil {
+		b.state = &ModelState{Adding: true}
+	}
+	return b.state
+}
+
+// DynamicModel is a map-backed Model implementation used for auto-created M2M
+// through tables and dynamic test models.
+type DynamicModel struct {
+	BaseModel
+	Meta   *ModelMeta
+	Values map[string]any
+}
+
+// NewDynamicModel constructs a DynamicModel initialized with field defaults.
+func NewDynamicModel(meta *ModelMeta) *DynamicModel {
+	m := &DynamicModel{
+		Meta:   meta,
+		Values: make(map[string]any),
+	}
+	if meta != nil {
+		for _, f := range meta.ConcreteFields {
+			if f.HasDefault() {
+				m.Values[f.Attname()] = f.GetDefault()
+			}
+		}
+	}
+	return m
+}
+
+func (d *DynamicModel) ModelMeta() *ModelMeta { return d.Meta }
+
+func (d *DynamicModel) GetFieldValue(attname string) (any, error) {
+	if d.Meta != nil {
+		if f, err := d.Meta.GetField(attname); err == nil {
+			if v, ok := d.Values[f.Attname()]; ok {
+				return v, nil
+			}
+			if v, ok := d.Values[f.Name()]; ok {
+				return v, nil
+			}
+			return nil, nil
+		}
+		return nil, dberr.NewFieldDoesNotExistError(d.Meta.ObjectName, attname, "", nil)
+	}
+	return d.Values[attname], nil
+}
+
+func (d *DynamicModel) SetFieldValue(attname string, val any) error {
+	if d.Values == nil {
+		d.Values = make(map[string]any)
+	}
+	if d.Meta != nil {
+		f, err := d.Meta.GetField(attname)
+		if err != nil {
+			return err
+		}
+		d.Values[f.Attname()] = val
+		return nil
+	}
+	d.Values[attname] = val
+	return nil
+}
+
+func (d *DynamicModel) PK() any {
+	if d.Meta == nil || d.Meta.PK == nil {
+		return nil
+	}
+	if d.Meta.IsCompositePK() {
+		vals := make([]any, len(d.Meta.CompositePKFields))
+		for i, pkf := range d.Meta.CompositePKFields {
+			vals[i] = d.Values[pkf.Attname()]
+		}
+		return vals
+	}
+	return d.Values[d.Meta.PK.Attname()]
+}
+
+func (d *DynamicModel) SetPK(val any) error {
+	if d.Meta == nil || d.Meta.PK == nil {
+		return dberr.NewFieldError("model has no primary key", nil)
+	}
+	if d.Values == nil {
+		d.Values = make(map[string]any)
+	}
+	if d.Meta.IsCompositePK() {
+		vals, ok := val.([]any)
+		if !ok || len(vals) != len(d.Meta.CompositePKFields) {
+			return dberr.NewFieldError("composite primary key requires slice matching CompositePKFields length", nil)
+		}
+		for i, pkf := range d.Meta.CompositePKFields {
+			d.Values[pkf.Attname()] = vals[i]
+		}
+		return nil
+	}
+	d.Values[d.Meta.PK.Attname()] = val
+	return nil
+}
+
+// --- Save Options & Logic ---
+
+type saveConfig struct {
+	forceInsert  bool
+	forceUpdate  bool
+	updateFields []string
+	hasUpdateSet bool
+	raw          bool
+	using        string
+}
+
+// SaveOption configures Save and SaveBase.
+type SaveOption func(*saveConfig)
+
+// WithForceInsert forces Save to perform an INSERT rather than attempting UPDATE.
+func WithForceInsert() SaveOption {
+	return func(c *saveConfig) { c.forceInsert = true }
+}
+
+// WithForceUpdate forces Save to perform an UPDATE and error if 0 rows match.
+func WithForceUpdate() SaveOption {
+	return func(c *saveConfig) { c.forceUpdate = true }
+}
+
+// WithUpdateFields restricts UPDATE to the specified field names/attnames.
+func WithUpdateFields(fields ...string) SaveOption {
+	return func(c *saveConfig) {
+		c.hasUpdateSet = true
+		c.updateFields = append(c.updateFields, fields...)
+	}
+}
+
+// WithRaw skips PreSave hooks (auto_now / auto_now_add) and parent saving.
+func WithRaw() SaveOption {
+	return func(c *saveConfig) { c.raw = true }
+}
+
+// WithUsing records the database alias for ModelState.DB.
+func WithUsing(alias string) SaveOption {
+	return func(c *saveConfig) { c.using = alias }
+}
+
+// Save persists model to db using Django 5.2 save / save_base semantics.
+func Save(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error {
+	if model == nil {
+		return dberr.NewFieldError("cannot save nil model", nil)
+	}
+	meta := model.ModelMeta()
+	if meta == nil {
+		return dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
+	if meta.CustomSave != nil {
+		return meta.CustomSave(ctx, db, model, opts...)
+	}
+	return SaveBase(ctx, db, model, opts...)
+}
+
+// SaveBase executes Django's save_base logic directly (bypassing CustomSave).
+func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error {
+	if model == nil {
+		return dberr.NewFieldError("cannot save nil model", nil)
+	}
+	if db == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	var cfg saveConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	if cfg.forceInsert && (cfg.forceUpdate || (cfg.hasUpdateSet && len(cfg.updateFields) > 0)) {
+		return dberr.NewFieldError("Cannot force both insert and updating in model saving.", nil)
+	}
+
+	var updateFieldsSet map[string]struct{}
+	if cfg.hasUpdateSet {
+		if len(cfg.updateFields) == 0 {
+			// Empty update_fields is a no-op in Django 5.2.
+			return nil
+		}
+		meta := model.ModelMeta()
+		allowed := meta.NonPKConcreteFieldNames()
+		var bad []string
+		updateFieldsSet = make(map[string]struct{}, len(cfg.updateFields))
+		for _, uf := range cfg.updateFields {
+			if _, ok := allowed[uf]; !ok {
+				bad = append(bad, uf)
+			} else {
+				updateFieldsSet[uf] = struct{}{}
+			}
+		}
+		if len(bad) > 0 {
+			return dberr.NewFieldError(
+				fmt.Sprintf(
+					"The following fields do not exist in this model, are m2m fields, primary keys, or are non-concrete fields: %s",
+					strings.Join(bad, ", "),
+				),
+				nil,
+			)
+		}
+	}
+
+	originMeta := model.ModelMeta()
+	concreteMeta := originMeta.GetConcreteModel()
+	state := model.State()
+	using := cfg.using
+	if using == "" {
+		using = db.Alias()
+	}
+
+	if !concreteMeta.AutoCreated && concreteMeta.BeforeSave != nil {
+		if err := concreteMeta.BeforeSave(ctx, model, state.Adding); err != nil {
+			return err
+		}
+	}
+
+	var updated bool
+	runSave := func(txCtx context.Context) error {
+		parentInserted := false
+		if !cfg.raw && len(concreteMeta.Parents) > 0 {
+			var err error
+			parentInserted, err = saveParents(txCtx, db, model, concreteMeta, updateFieldsSet, cfg.forceInsert, make(map[*ModelMeta]bool))
+			if err != nil {
+				return err
+			}
+		}
+		var err error
+		updated, err = saveTable(
+			txCtx,
+			db,
+			model,
+			concreteMeta,
+			cfg.raw,
+			cfg.forceInsert || parentInserted,
+			cfg.forceUpdate,
+			updateFieldsSet,
+		)
+		return err
+	}
+
+	if len(concreteMeta.Parents) > 0 {
+		sp := false
+		if err := conn.Atomic(ctx, db, conn.AtomicOptions{Savepoint: &sp}, runSave); err != nil {
+			return err
+		}
+	} else {
+		if err := runSave(ctx); err != nil {
+			return err
+		}
+	}
+
+	state.DB = using
+	state.Adding = false
+	state.ClearPendingExprs()
+
+	if !concreteMeta.AutoCreated && concreteMeta.AfterSave != nil {
+		if err := concreteMeta.AfterSave(ctx, model, !updated); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func saveParents(
+	ctx context.Context,
+	db *conn.DB,
+	model Model,
+	meta *ModelMeta,
+	updateFields map[string]struct{},
+	forceInsert bool,
+	updatedParents map[*ModelMeta]bool,
+) (bool, error) {
+	inserted := false
+	for _, parent := range meta.orderedParents() {
+		link := meta.Parents[parent]
+		if link != nil && parent.PK != nil {
+			parentPK, _ := model.GetFieldValue(parent.PK.Attname())
+			linkVal, _ := model.GetFieldValue(link.Attname())
+			if !isValueSetForPK(parent.PK, parentPK) && isValueSetForPK(link, linkVal) {
+				if err := model.SetFieldValue(parent.PK.Attname(), linkVal); err != nil {
+					return false, err
+				}
+			}
+		}
+		if prevUpdated, seen := updatedParents[parent]; !seen {
+			parentInserted, err := saveParents(ctx, db, model, parent, updateFields, forceInsert, updatedParents)
+			if err != nil {
+				return false, err
+			}
+			updated, err := saveTable(ctx, db, model, parent, false, parentInserted || forceInsert, false, updateFields)
+			if err != nil {
+				return false, err
+			}
+			if !updated {
+				inserted = true
+			}
+			updatedParents[parent] = updated
+		} else if !prevUpdated {
+			inserted = true
+		}
+
+		if link != nil && parent.PK != nil {
+			parentPK, err := model.GetFieldValue(parent.PK.Attname())
+			if err != nil {
+				return false, err
+			}
+			if err := model.SetFieldValue(link.Attname(), parentPK); err != nil {
+				return false, err
+			}
+			model.State().DeleteCachedField(link.Name())
+		}
+	}
+	return inserted, nil
+}
+
+func saveTable(
+	ctx context.Context,
+	db *conn.DB,
+	model Model,
+	meta *ModelMeta,
+	raw bool,
+	forceInsert bool,
+	forceUpdate bool,
+	updateFields map[string]struct{},
+) (bool, error) {
+	pkFields := meta.PKFields()
+	pkSetMap := make(map[string]struct{}, len(pkFields))
+	for _, pf := range pkFields {
+		pkSetMap[pf.Attname()] = struct{}{}
+	}
+
+	var nonPKs []Field
+	for _, f := range meta.LocalConcreteFields {
+		if _, isPK := pkSetMap[f.Attname()]; isPK || f.IsGenerated() {
+			continue
+		}
+		if updateFields != nil {
+			_, byName := updateFields[f.Name()]
+			_, byAtt := updateFields[f.Attname()]
+			if !byName && !byAtt {
+				continue
+			}
+		}
+		nonPKs = append(nonPKs, f)
+	}
+
+	pkSet := isModelPKSet(model, meta)
+	if !pkSet && meta.PK != nil {
+		if generatedPK := meta.PK.GetPKValueOnSave(model); generatedPK != nil {
+			if err := model.SetFieldValue(meta.PK.Attname(), generatedPK); err != nil {
+				return false, err
+			}
+			pkSet = isModelPKSet(model, meta)
+		}
+	}
+
+	if !pkSet && (forceUpdate || updateFields != nil) {
+		return false, dberr.NewFieldError("Cannot force an update in save() with no primary key.", nil)
+	}
+
+	state := model.State()
+	allPKsHaveDefault := len(pkFields) > 0
+	for _, pf := range pkFields {
+		if !pf.HasDefault() && !pf.HasDBDefault() {
+			allPKsHaveDefault = false
+			break
+		}
+	}
+	if !raw && !forceInsert && !forceUpdate && state.Adding && allPKsHaveDefault {
+		forceInsert = true
+	}
+
+	updated := false
+	if pkSet && !forceInsert {
+		values := make([]UpdateValue, 0, len(nonPKs))
+		for _, f := range nonPKs {
+			var val any
+			if pending, ok := state.GetPendingExpr(f.Name(), f.Attname()); ok {
+				val = pending
+			} else if raw {
+				var err error
+				val, err = model.GetFieldValue(f.Attname())
+				if err != nil {
+					return false, err
+				}
+			} else {
+				var err error
+				val, err = f.PreSave(model, false)
+				if err != nil {
+					return false, err
+				}
+			}
+			values = append(values, UpdateValue{Field: f, Val: val})
+		}
+
+		forcedUpdate := forceUpdate || updateFields != nil
+		var err error
+		updated, err = doUpdate(ctx, db, model, meta, values, updateFields != nil, forcedUpdate)
+		if err != nil {
+			return false, err
+		}
+		if forceUpdate && !updated {
+			return false, dberr.NewDatabaseError("Forced update did not affect any rows.", nil)
+		}
+		if updateFields != nil && !updated {
+			return false, dberr.NewDatabaseError("Save with update_fields did not affect any rows.", nil)
+		}
+	}
+
+	if !updated {
+		var insertFields []Field
+		for _, f := range meta.LocalConcreteFields {
+			if f.IsGenerated() {
+				continue
+			}
+			if !pkSet && meta.AutoField != nil && f.Attname() == meta.AutoField.Attname() {
+				continue
+			}
+			insertFields = append(insertFields, f)
+		}
+		returningFields := meta.DBReturningFields()
+		rows, err := doInsert(ctx, db, model, meta, insertFields, returningFields, raw)
+		if err != nil {
+			return false, err
+		}
+		if len(rows) > 0 {
+			row := rows[0]
+			for i, f := range returningFields {
+				if i < len(row) {
+					if err := model.SetFieldValue(f.Attname(), row[i]); err != nil {
+						return false, err
+					}
+				}
+			}
+		}
+	}
+
+	return updated, nil
+}
+
+func doUpdate(
+	ctx context.Context,
+	db *conn.DB,
+	model Model,
+	meta *ModelMeta,
+	values []UpdateValue,
+	hasUpdateFields bool,
+	forcedUpdate bool,
+) (bool, error) {
+	uq := NewUpdateQuery(meta)
+	if err := addPKFilterToQuery(uq.Query, model, meta); err != nil {
+		return false, err
+	}
+
+	if len(values) == 0 {
+		if hasUpdateFields {
+			return true, nil
+		}
+		return queryExists(ctx, db, uq.Query)
+	}
+
+	if meta.SelectOnSave && !forcedUpdate {
+		exists, err := queryExists(ctx, db, uq.Query)
+		if err != nil || !exists {
+			return false, err
+		}
+		if err := uq.AddUpdateFields(values); err != nil {
+			return false, err
+		}
+		rowsAffected, err := NewSQLUpdateCompiler(uq, db.Backend()).ExecuteSQL(ctx, db)
+		if err != nil {
+			return false, err
+		}
+		if rowsAffected > 0 {
+			return true, nil
+		}
+		return queryExists(ctx, db, uq.Query)
+	}
+
+	if err := uq.AddUpdateFields(values); err != nil {
+		return false, err
+	}
+	rowsAffected, err := NewSQLUpdateCompiler(uq, db.Backend()).ExecuteSQL(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	return rowsAffected > 0, nil
+}
+
+func doInsert(
+	ctx context.Context,
+	db *conn.DB,
+	model Model,
+	meta *ModelMeta,
+	fields []Field,
+	returningFields []Field,
+	raw bool,
+) ([][]any, error) {
+	iq := NewInsertQuery(meta)
+	iq.InsertValues(fields, []Model{model}, raw)
+	return NewSQLInsertCompiler(iq, db.Backend()).ExecuteSQL(ctx, db, returningFields)
+}
+
+func addPKFilterToQuery(q *Query, model Model, meta *ModelMeta) error {
+	for _, pf := range meta.PKFields() {
+		v, err := model.GetFieldValue(pf.Attname())
+		if err != nil {
+			return err
+		}
+		if err := q.AddFilter(pf.Attname(), v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func queryExists(ctx context.Context, db *conn.DB, base *Query) (bool, error) {
+	q := base.Clone()
+	q.ClearSelectClause()
+	q.AddSelect(NewValue(1))
+	one := int64(1)
+	q.SetLimits(nil, &one)
+	compiler := NewSQLCompiler(q, db.Backend())
+	sqlStr, args, err := compiler.AsSQL(true, false)
+	if err != nil {
+		if err == dberr.ErrEmptyResultSet {
+			return false, nil
+		}
+		return false, err
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, args...)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	return rows.Next(), rows.Err()
+}
+
+func isModelPKSet(model Model, meta *ModelMeta) bool {
+	pkFields := meta.PKFields()
+	if len(pkFields) == 0 {
+		return false
+	}
+	for _, pf := range pkFields {
+		val, err := model.GetFieldValue(pf.Attname())
+		if err != nil || !isValueSetForPK(pf, val) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValueSetForPK(f Field, val any) bool {
+	if val == nil {
+		return false
+	}
+	if n, ok := isNullWrapperEmpty(val); ok {
+		return !n
+	}
+	rv := reflect.ValueOf(val)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return false
+		}
+		rv = rv.Elem()
+	}
+	// For AutoField / integer PKs in Go, 0 means unset (autoincrement).
+	if f != nil && f.IsAutoField() {
+		switch rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return rv.Int() != 0
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			return rv.Uint() != 0
+		}
+	}
+	if s, ok := rv.Interface().(string); ok && f != nil && f.InternalType() == "UUIDField" {
+		return s != ""
+	}
+	if u, ok := rv.Interface().(types.UUID); ok {
+		return u != (types.UUID{})
+	}
+	return true
+}
+
+func isNullWrapperEmpty(val any) (isEmpty bool, isWrapper bool) {
+	rv := reflect.ValueOf(val)
+	if rv.Kind() == reflect.Struct {
+		validField := rv.FieldByName("Valid")
+		vField := rv.FieldByName("V")
+		if validField.IsValid() && validField.Kind() == reflect.Bool && vField.IsValid() {
+			return !validField.Bool(), true
+		}
+	}
+	return false, false
+}
+
+// --- RefreshFromDB & Equal ---
+
+type refreshConfig struct {
+	fields []string
+	fromDB string
+}
+
+// RefreshOption configures RefreshFromDB.
+type RefreshOption func(*refreshConfig)
+
+// WithRefreshFields specifies which fields to reload from the database.
+func WithRefreshFields(fields ...string) RefreshOption {
+	return func(c *refreshConfig) {
+		c.fields = append(c.fields, fields...)
+	}
+}
+
+// WithFromDB records the database alias used to refresh the instance.
+func WithFromDB(alias string) RefreshOption {
+	return func(c *refreshConfig) {
+		c.fromDB = alias
+	}
+}
+
+// RefreshFromDB reloads field values from db into model, matching Django 5.2 refresh_from_db.
+func RefreshFromDB(ctx context.Context, db *conn.DB, model Model, opts ...RefreshOption) error {
+	if model == nil {
+		return dberr.NewFieldError("cannot refresh nil model", nil)
+	}
+	if db == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	meta := model.ModelMeta()
+	if meta == nil {
+		return dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
+	if !isModelPKSet(model, meta) {
+		return dberr.NewDoesNotExistError(meta.ObjectName, "cannot refresh unsaved model without primary key", nil)
+	}
+
+	var cfg refreshConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	state := model.State()
+	var fieldsToLoad []Field
+	if len(cfg.fields) > 0 {
+		for _, fname := range cfg.fields {
+			if strings.Contains(fname, LookupSep) {
+				return dberr.NewFieldError(fmt.Sprintf("Found %q in fields argument. Relations and transforms are not allowed in fields.", LookupSep), nil)
+			}
+			if state.PrefetchedObjectsCache != nil {
+				delete(state.PrefetchedObjectsCache, fname)
+			}
+			f, err := meta.GetField(fname)
+			if err != nil {
+				return err
+			}
+			if f.IsConcrete() {
+				fieldsToLoad = append(fieldsToLoad, f)
+			}
+		}
+		if len(fieldsToLoad) == 0 {
+			return nil
+		}
+	} else {
+		state.PrefetchedObjectsCache = nil
+		for _, f := range meta.ConcreteFields {
+			if !state.IsDeferred(f.Attname()) {
+				fieldsToLoad = append(fieldsToLoad, f)
+			}
+		}
+		if len(fieldsToLoad) == 0 {
+			fieldsToLoad = append(fieldsToLoad, meta.ConcreteFields...)
+		}
+	}
+
+	q := NewQuery(meta)
+	if err := addPKFilterToQuery(q, model, meta); err != nil {
+		return err
+	}
+	q.DefaultCols = false
+	fieldAtts := make([]string, len(fieldsToLoad))
+	for i, f := range fieldsToLoad {
+		fieldAtts[i] = f.Attname()
+	}
+	if err := q.AddFields(fieldAtts, false); err != nil {
+		return err
+	}
+
+	compiler := NewSQLCompiler(q, db.Backend())
+	sqlStr, args, err := compiler.AsSQL(true, false)
+	if err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return dberr.NewDoesNotExistError(meta.ObjectName, "", nil)
+	}
+
+	dest := make([]any, len(fieldsToLoad))
+	ptrs := make([]any, len(fieldsToLoad))
+	for i := range dest {
+		ptrs[i] = &dest[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return db.TranslateError(err)
+	}
+
+	for i, f := range fieldsToLoad {
+		converted, err := f.FromDBValue(dest[i], nil, db.Backend())
+		if err != nil {
+			return err
+		}
+		if err := model.SetFieldValue(f.Attname(), converted); err != nil {
+			return err
+		}
+		state.ClearDeferred(f.Attname(), f.Name())
+		if f.IsRelation() {
+			state.DeleteCachedField(f.Name())
+		}
+	}
+	for _, rel := range meta.RelatedObjects {
+		if len(cfg.fields) == 0 || containsString(cfg.fields, rel.AccessorName()) {
+			state.DeleteCachedField(rel.AccessorName())
+		}
+	}
+	state.Adding = false
+	if cfg.fromDB != "" {
+		state.DB = cfg.fromDB
+	} else {
+		state.DB = db.Alias()
+	}
+	state.ClearPendingExprs()
+	return nil
+}
+
+// Equal compares two Model instances by concrete model type and primary key,
+// falling back to pointer identity when either instance has no PK set.
+func Equal(a, b Model) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	metaA := a.ModelMeta()
+	metaB := b.ModelMeta()
+	if metaA == nil || metaB == nil {
+		return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+	}
+	if metaA.GetConcreteModel() != metaB.GetConcreteModel() {
+		return false
+	}
+	if !isModelPKSet(a, metaA) || !isModelPKSet(b, metaB) {
+		va := reflect.ValueOf(a)
+		vb := reflect.ValueOf(b)
+		if va.Kind() == reflect.Pointer && vb.Kind() == reflect.Pointer {
+			return va.Pointer() == vb.Pointer()
+		}
+		return false
+	}
+	return reflect.DeepEqual(normalizePKForCompare(a.PK()), normalizePKForCompare(b.PK()))
+}
+
+func normalizePKForCompare(v any) any {
+	switch x := v.(type) {
+	case int:
+		return int64(x)
+	case int8:
+		return int64(x)
+	case int16:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case uint:
+		return int64(x)
+	case uint8:
+		return int64(x)
+	case uint16:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	default:
+		return v
+	}
+}
+
+func containsString(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
