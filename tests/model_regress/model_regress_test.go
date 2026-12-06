@@ -380,9 +380,9 @@ func TestModelPickleTests(t *testing.T) {
 		ormtest.AssertNoError(t, p.SetFieldValue("title", "FooBar"))
 		state, err := orm.ModelStateMap(p, false)
 		ormtest.AssertNoError(t, err)
-		data, err := orm.PickleModel(state)
+		data, err := orm.PickleModelState(state)
 		ormtest.AssertNoError(t, err)
-		_, warn, err := orm.UnpickleModel(missingVerMeta, data)
+		_, warn, err := orm.UnpickleModelState(missingVerMeta, data)
 		ormtest.AssertNoError(t, err)
 		if warn == nil || warn.Message != "Pickled model instance's Django version is not specified." {
 			t.Fatalf("got warn = %v", warn)
@@ -395,9 +395,9 @@ func TestModelPickleTests(t *testing.T) {
 		state, err := orm.ModelStateMap(p, true)
 		ormtest.AssertNoError(t, err)
 		state[orm.DjangoVersionKey] = "1.0"
-		data, err := orm.PickleModel(state)
+		data, err := orm.PickleModelState(state)
 		ormtest.AssertNoError(t, err)
-		_, warn, err := orm.UnpickleModel(missingVerMeta, data)
+		_, warn, err := orm.UnpickleModelState(missingVerMeta, data)
 		ormtest.AssertNoError(t, err)
 		want := "Pickled model instance's Django version 1.0 does not match the current version " + orm.CurrentDjangoVersion + "."
 		if warn == nil || warn.Message != want {
@@ -410,12 +410,12 @@ func TestModelPickleTests(t *testing.T) {
 		p.State().SetExtra("dont_pickle", 1)
 		state, err := orm.ModelStateMap(p, true, "dont_pickle")
 		ormtest.AssertNoError(t, err)
-		data, err := orm.PickleModel(state)
+		data, err := orm.PickleModelState(state)
 		ormtest.AssertNoError(t, err)
 		if v, ok := p.State().GetExtra("dont_pickle"); !ok || v != 1 {
 			t.Fatalf("original dont_pickle = (%v, %v), want (1, true)", v, ok)
 		}
-		reloaded, warn, err := orm.UnpickleModel(missingVerMeta, data)
+		reloaded, warn, err := orm.UnpickleModelState(missingVerMeta, data)
 		ormtest.AssertNoError(t, err)
 		if warn != nil {
 			t.Fatalf("unexpected warn: %v", warn)

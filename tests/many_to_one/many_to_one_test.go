@@ -117,7 +117,7 @@ func TestManyToOneTests(t *testing.T) {
 		newArticle2.PubDate = types.NewDate(2006, 1, 17)
 
 		err = rArticles.Add(ctx, newArticle2)
-		assertFieldErrorContains(t, err, "instance isn't saved. Use bulk=false or save the object first.")
+		assertFieldErrorContains(t, err, "instance isn't saved. Use bulk=False or save the object first.")
 
 		ormtest.AssertNoError(t, rArticles.AddWithOptions(ctx, []orm.Model{newArticle2}, false))
 		rep2, err := newArticle2.Reporter(ctx, db)

@@ -477,6 +477,14 @@ func (m *RelatedManager) Clear(ctx context.Context) error {
 	return m.ClearWithOptions(ctx, true)
 }
 
+func (m *RelatedManager) scopedWriteQS() *QuerySet[Model] {
+	qs := m.targetQS(true)
+	if m.targetVal == nil {
+		return qs.None()
+	}
+	return qs.Filter(KV{m.relField.Name(): m.instance})
+}
+
 // ClearWithOptions clears all related objects using bulk UPDATE or per-object Save.
 func (m *RelatedManager) ClearWithOptions(ctx context.Context, bulk bool) error {
 	if !m.relField.IsNull() {
@@ -485,7 +493,7 @@ func (m *RelatedManager) ClearWithOptions(ctx context.Context, bulk bool) error 
 	if err := m.checkFKVal(); err != nil {
 		return err
 	}
-	_, err := m.clearQuerySet(ctx, m.targetQS(true), bulk)
+	_, err := m.clearQuerySet(ctx, m.scopedWriteQS(), bulk)
 	return err
 }
 
@@ -592,7 +600,7 @@ func (m *RelatedManager) Set(ctx context.Context, objs []Model, opts ...RelatedS
 			}
 			return m.AddWithOptions(txCtx, copied, cfg.bulk)
 		}
-		existing, err := m.targetQS(true).Fetch(txCtx)
+		existing, err := m.scopedWriteQS().Fetch(txCtx)
 		if err != nil {
 			return err
 		}

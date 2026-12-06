@@ -330,13 +330,13 @@ func ModelStateMap(model Model, includeVersion bool, skipKeys ...string) (map[st
 	return state, nil
 }
 
-// PickleModel serializes a model state map to JSON bytes.
-func PickleModel(state map[string]any) ([]byte, error) {
+// PickleModelState serializes a model state map to JSON bytes.
+func PickleModelState(state map[string]any) ([]byte, error) {
 	return json.Marshal(state)
 }
 
-// UnpickleModel restores a model instance from pickled JSON bytes and returns any Django version warning.
-func UnpickleModel(meta *ModelMeta, data []byte) (Model, *PickleWarning, error) {
+// UnpickleModelState restores a model instance from pickled JSON bytes and returns any Django version warning.
+func UnpickleModelState(meta *ModelMeta, data []byte) (Model, *PickleWarning, error) {
 	if meta == nil || meta.New == nil {
 		return nil, nil, dberr.NewFieldError("model metadata/constructor required for UnpickleModel", nil)
 	}

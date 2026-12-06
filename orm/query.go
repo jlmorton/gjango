@@ -3183,11 +3183,14 @@ func newDateTruncFunc(expr Expression, kind string, isDatetime bool, tzName stri
 			return "", nil, err
 		}
 		effTZ := tzName
-		if effTZ == "" && b != nil && b.Features().SupportsTimezones() && dq.Config != nil && !dq.Config.UseTZ && dq.Config.Location().String() != "UTC" {
-			effTZ = dq.Config.Location().String()
-		}
-		if effTZ != "" && b != nil && !b.Features().SupportsTimezones() && dq.Config != nil && dq.Config.ConnTimeZone != nil {
-			effTZ = effTZ + "@" + dq.Config.ConnTimeZone.String()
+		if compiler != nil && compiler.Query != nil && compiler.Query.Config != nil {
+			qCfg := compiler.Query.Config
+			if effTZ == "" && b != nil && b.Features().SupportsTimezones() && !qCfg.UseTZ && qCfg.Location().String() != "UTC" {
+				effTZ = qCfg.Location().String()
+			}
+			if effTZ != "" && b != nil && !b.Features().SupportsTimezones() && qCfg.ConnTimeZone != nil {
+				effTZ = effTZ + "@" + qCfg.ConnTimeZone.String()
+			}
 		}
 		var outSQL string
 		var outParams []any
