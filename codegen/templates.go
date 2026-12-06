@@ -460,6 +460,10 @@ func (m *{{ $model.StructName }}) {{ .MethodName }}(ctx context.Context, db *con
 	if m.State().Adding && m.{{ .TargetFieldGoName }} == "" {
 		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
 	}
+	{{- else if eq .TargetBaseGoType "types.UUID" }}
+	if m.State().Adding && m.{{ .TargetFieldGoName }} == (types.UUID{}) {
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+	}
 	{{- end }}
 	if db == nil {
 		return nil, dberr.NewInterfaceError("database connection must not be nil", nil)

@@ -1267,7 +1267,7 @@ func buildReverseRelHelpers(
 			}
 			var targetIsAuto bool
 			if tfIR, found := targetRM.IR.FindField(toField); found {
-				targetIsAuto = tfIR.AutoCreated || strings.HasSuffix(tfIR.InternalType, "AutoField")
+				targetIsAuto = (tfIR.AutoCreated || strings.HasSuffix(tfIR.InternalType, "AutoField")) && targetSF.BaseGoType == "int64"
 			}
 			targetRM.Data.RevO2OHelpers = append(targetRM.Data.RevO2OHelpers, revO2OHelperData{
 				AccessorName:      accessor,
