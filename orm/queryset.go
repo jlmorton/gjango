@@ -29,6 +29,7 @@ type AnyQuerySet interface {
 	FilterAny(args ...any) AnyQuerySet
 	OrderByAny(fields ...any) AnyQuerySet
 	UsingAny(aliasOrDB any) AnyQuerySet
+	toModelQS() *QuerySet[Model]
 }
 
 // PrefetchSpec describes a prefetch_related lookup (with optional custom QuerySet and ToAttr).
@@ -702,6 +703,42 @@ func (qs *QuerySet[T]) Offset(n int64) *QuerySet[T] {
 	return qs.Slice(n, -1)
 }
 
+// Extra adds raw SQL select expressions to the QuerySet (matching Django's QuerySet.extra(select=...)).
+// For model queries, keys that are valid identifiers are stored on ModelState.Extra; non-identifier keys
+// (such as names with dashes) are ignored on model instances but remain selectable via ValuesQuery/ValuesListQuery.
+func (qs *QuerySet[T]) Extra(selectMap map[string]string, params ...any) *QuerySet[T] {
+	cp := qs.clone()
+	if cp.err != nil {
+		return cp
+	}
+	if len(selectMap) == 0 {
+		return cp
+	}
+	keys := make([]string, 0, len(selectMap))
+	for k := range selectMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	paramIdx := 0
+	for _, k := range keys {
+		sqlExpr := selectMap[k]
+		nPh := strings.Count(sqlExpr, "?")
+		var itemParams []any
+		if nPh > 0 && paramIdx+nPh <= len(params) {
+			itemParams = append([]any(nil), params[paramIdx:paramIdx+nPh]...)
+			paramIdx += nPh
+		}
+		if _, exists := cp.query.ExtraSelect[k]; !exists {
+			cp.query.ExtraSelectOrder = append(cp.query.ExtraSelectOrder, k)
+		}
+		cp.query.ExtraSelect[k] = ExtraSelectItem{
+			SQL:    sqlExpr,
+			Params: itemParams,
+		}
+	}
+	return cp
+}
+
 // Using selects a database connection alias for execution (looking up via attached Connections if configured).
 func (qs *QuerySet[T]) Using(alias string) *QuerySet[T] {
 	cp := qs.clone()
@@ -853,9 +890,22 @@ func (qs *QuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 	if err != nil {
 		return nil, err
 	}
-	models, _, err := materializeQueryModels(ctx, db, qs.query)
+	models, extraRows, err := materializeQueryModels(ctx, db, qs.query)
 	if err != nil {
 		return nil, err
+	}
+
+	if len(extraRows) > 0 {
+		for i, m := range models {
+			if i >= len(extraRows) {
+				break
+			}
+			for k, v := range extraRows[i] {
+				if k != "_prefetch_related_val" && isValidExtraIdent(k) {
+					m.State().SetExtra(k, v)
+				}
+			}
+		}
 	}
 
 	if len(qs.knownRelatedObjects) > 0 && len(models) > 0 {
@@ -947,7 +997,7 @@ func (qs *QuerySet[T]) Get(ctx context.Context, args ...any) (T, error) {
 	}
 	msg := ""
 	if limit > 0 && int64(len(items)) >= limit {
-		msg = fmt.Sprintf("get() returned more than %s -- it returned more than %d!", objName, limit-1)
+		msg = fmt.Sprintf("get() returned more than one %s -- it returned more than %d!", objName, limit-1)
 	}
 	return zero, dberr.NewMultipleObjectsReturnedError(objName, len(items), msg, nil)
 }
@@ -2498,13 +2548,36 @@ func (v *ValuesQuerySet) applyFields() error {
 				fieldNames = append(fieldNames, k)
 			}
 		}
+		for _, k := range q.ExtraSelectOrder {
+			if k != "_prefetch_related_val" {
+				fieldNames = append(fieldNames, k)
+			}
+		}
 	}
-	q.ClearSelectClause()
+	q.clearSelectFields()
 	if err := q.AddFields(fieldNames, true); err != nil {
 		return err
 	}
 	v.fields = fieldNames
 	return nil
+}
+
+func isValidExtraIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
+		isDigit := r >= '0' && r <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func (v *ValuesQuerySet) clone() *ValuesQuerySet {

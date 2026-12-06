@@ -1385,12 +1385,16 @@ func (q *Query) AddSelect(exprs ...Expression) {
 
 // ClearSelectClause clears Select, DefaultCols, ValuesSelect, and ExtraSelect.
 func (q *Query) ClearSelectClause() {
+	q.clearSelectFields()
+	q.ExtraSelect = make(map[string]ExtraSelectItem)
+	q.ExtraSelectOrder = nil
+}
+
+func (q *Query) clearSelectFields() {
 	q.Select = nil
 	q.DefaultCols = false
 	q.ValuesSelect = nil
 	q.ValuesMode = false
-	q.ExtraSelect = make(map[string]ExtraSelectItem)
-	q.ExtraSelectOrder = nil
 }
 
 // AddFields sets explicit field paths for values() / values_list() / only() selection.
@@ -1401,6 +1405,11 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 	for _, name := range fieldNames {
 		if ann, ok := q.Annotations[name]; ok {
 			q.Select = append(q.Select, ann)
+			q.ValuesSelect = append(q.ValuesSelect, name)
+			continue
+		}
+		if es, ok := q.ExtraSelect[name]; ok {
+			q.Select = append(q.Select, NewRawSQL(es.SQL, es.Params))
 			q.ValuesSelect = append(q.ValuesSelect, name)
 			continue
 		}
