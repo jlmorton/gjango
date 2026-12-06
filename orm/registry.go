@@ -617,7 +617,7 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 			ModelName:      modelName,
 			ObjectName:     objName,
 			DBTable:        throughTable,
-			Managed:        source.Managed,
+			Managed:        source.Managed || target.Managed,
 			ManagedSet:     true,
 			AutoCreated:    true,
 			PK:             pkField,

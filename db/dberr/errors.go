@@ -94,6 +94,12 @@ var (
 
 	// ErrFullResultSet is returned when a database query predicate matches everything.
 	ErrFullResultSet error = &sentinelError{msg: "full result set"}
+
+	// ErrImproperlyConfigured is returned when database or ORM configuration is invalid.
+	ErrImproperlyConfigured error = &sentinelError{msg: "improperly configured"}
+
+	// ErrConnectionDoesNotExist is returned when a named database connection alias does not exist.
+	ErrConnectionDoesNotExist error = &sentinelError{msg: "connection does not exist"}
 )
 
 func formatWrappedError(fallback, msg string, err error) string {
@@ -699,4 +705,62 @@ func (e *ValidationError) Unwrap() error {
 
 func (e *ValidationError) Is(target error) bool {
 	return target == ErrValidation
+}
+
+// ImproperlyConfiguredError represents django.core.exceptions.ImproperlyConfigured.
+type ImproperlyConfiguredError struct {
+	Message string
+	Err     error
+}
+
+// NewImproperlyConfiguredError constructs an ImproperlyConfiguredError.
+func NewImproperlyConfiguredError(msg string, err error) *ImproperlyConfiguredError {
+	return &ImproperlyConfiguredError{Message: msg, Err: err}
+}
+
+func (e *ImproperlyConfiguredError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ErrImproperlyConfigured.Error()
+}
+
+func (e *ImproperlyConfiguredError) Unwrap() error {
+	return e.Err
+}
+
+func (e *ImproperlyConfiguredError) Is(target error) bool {
+	return target == ErrImproperlyConfigured
+}
+
+// ConnectionDoesNotExistError represents django.utils.connection.ConnectionDoesNotExist.
+type ConnectionDoesNotExistError struct {
+	Message string
+	Err     error
+}
+
+// NewConnectionDoesNotExistError constructs a ConnectionDoesNotExistError.
+func NewConnectionDoesNotExistError(msg string, err error) *ConnectionDoesNotExistError {
+	return &ConnectionDoesNotExistError{Message: msg, Err: err}
+}
+
+func (e *ConnectionDoesNotExistError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ErrConnectionDoesNotExist.Error()
+}
+
+func (e *ConnectionDoesNotExistError) Unwrap() error {
+	return e.Err
+}
+
+func (e *ConnectionDoesNotExistError) Is(target error) bool {
+	return target == ErrConnectionDoesNotExist
 }
