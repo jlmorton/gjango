@@ -276,6 +276,9 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 			continue
 		}
 		annExpr := q.Annotations[k]
+		if v, ok := annExpr.(*Value); ok && v != nil && v.Val == nil && v.OutputField == nil {
+			return nil, nil, nil, dberr.NewFieldError("Cannot resolve expression type, output_field is None", nil)
+		}
 		annIdx[k] = len(items)
 		items = append(items, SelectItem{
 			Expr:     annExpr,

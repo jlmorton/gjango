@@ -151,8 +151,14 @@ func (m *Manager[T]) SelectForUpdate(opts ...ForUpdateOption) *QuerySet[T] {
 func (m *Manager[T]) ValuesQuery(fields ...string) *ValuesQuerySet {
 	return m.GetQuerySet().ValuesQuery(fields...)
 }
+func (m *Manager[T]) ValuesQueryExpr(fields []string, exprs map[string]Expression) *ValuesQuerySet {
+	return m.GetQuerySet().ValuesQueryExpr(fields, exprs)
+}
 func (m *Manager[T]) ValuesListQuery(fields ...string) *ValuesQuerySet {
 	return m.GetQuerySet().ValuesListQuery(fields...)
+}
+func (m *Manager[T]) ValuesListQueryExpr(items ...any) *ValuesQuerySet {
+	return m.GetQuerySet().ValuesListQueryExpr(items...)
 }
 func (m *Manager[T]) Raw(rawSQL string, params ...any) *RawQuerySet[T] {
 	return m.GetQuerySet().Raw(rawSQL, params...)

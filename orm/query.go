@@ -543,6 +543,13 @@ func (q *Query) BumpPrefix(outerQuery *Query, exclude ...map[string]struct{}) {
 	} else if outerQuery.AliasPrefix != "" && outerQuery.AliasPrefix != "T" {
 		prefix = outerQuery.AliasPrefix + "U"
 	}
+	q.bumpPrefixWithName(prefix, excl)
+	for outerAlias := range outerQuery.AliasMap {
+		q.ExternalAliases[outerAlias] = true
+	}
+}
+
+func (q *Query) bumpPrefixWithName(prefix string, excl map[string]struct{}) {
 	q.AliasPrefix = prefix
 	changeMap := make(map[string]string, len(q.AliasOrder))
 	for i, oldAlias := range q.AliasOrder {
@@ -554,9 +561,6 @@ func (q *Query) BumpPrefix(outerQuery *Query, exclude ...map[string]struct{}) {
 		changeMap[oldAlias] = fmt.Sprintf("%s%d", prefix, i)
 	}
 	q.ChangeAliases(changeMap)
-	for outerAlias := range outerQuery.AliasMap {
-		q.ExternalAliases[outerAlias] = true
-	}
 }
 
 // Combine merges rhs's WHERE clause, joins, annotations, and ordering into q using conn
@@ -706,6 +710,22 @@ func (q *Query) ResolveDeferredOuterRefs() error {
 			return err
 		}
 		q.Annotations[k] = res
+	}
+	for i, g := range q.GroupBy {
+		res, err := g.ResolveExpression(q, true, nil, false, false)
+		if err != nil {
+			return err
+		}
+		q.GroupBy[i] = res
+	}
+	for i, o := range q.OrderBy {
+		if expr, ok := o.(Expression); ok {
+			res, err := expr.ResolveExpression(q, true, nil, false, false)
+			if err != nil {
+				return err
+			}
+			q.OrderBy[i] = res
+		}
 	}
 	return nil
 }
@@ -2410,6 +2430,11 @@ func (q *Query) AddFields(fieldNames []string, allowM2M bool) error {
 			q.PromoteJoins(joinList[1:])
 		}
 		for _, t := range targets {
+			if t != nil && t.InternalType() == "JSONField" && len(parts) > 1 {
+				if err := checkAlias(name); err != nil {
+					return err
+				}
+			}
 			expr, err := joinInfo.TransformFunc(t, finalAlias)
 			if err != nil {
 				return err

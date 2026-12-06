@@ -486,6 +486,13 @@ func (l *BuiltinLookup) ProcessLHS(compiler *SQLCompiler, b backend.Backend, ove
 		targetLHS = overrideLHS[0]
 	}
 	lhsSQL, params, err := compiler.Compile(targetLHS)
+	if err == dberr.ErrEmptyResultSet {
+		if val, ok := emptyResultSetValue(targetLHS); ok {
+			lhsSQL, params, err = compiler.Compile(NewValue(val))
+		}
+	} else if err == dberr.ErrFullResultSet {
+		lhsSQL, params, err = compiler.Compile(NewValue(true))
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -634,6 +641,14 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		return rhsSQL, params, nil
 	}
 	if expr, ok := l.Rhs.(Expression); ok {
+		if b != nil && b.Vendor() == "postgresql" && l.Name == "exact" {
+			if tr, ok := l.Lhs.(*Transform); ok && tr.IsJSONKeyTransform {
+				if v, isVal := expr.(*Value); isVal && v != nil && v.Val == nil && v.OutputField != nil && v.OutputField.InternalType() == "JSONField" {
+					ph := compiler.NextPlaceholder() + "::jsonb"
+					return ph, []any{"null"}, nil
+				}
+			}
+		}
 		rhsSQL, params, err := compiler.Compile(expr)
 		if err != nil {
 			return "", nil, err
@@ -767,13 +782,17 @@ func (l *BuiltinLookup) formatOpSQL(b backend.Backend, lhsSQL, rhsSQL string, rh
 }
 
 func patternExprRHS(lookupName, rhsSQL, vendor string) string {
+	escaped := fmt.Sprintf("REPLACE(REPLACE(REPLACE(%s, '\\', '\\\\'), '%%', '\\%%'), '_', '\\_')", rhsSQL)
+	if vendor == "mysql" {
+		escaped = fmt.Sprintf("REPLACE(REPLACE(REPLACE(%s, '\\\\', '\\\\\\\\'), '%%', '\\%%'), '_', '\\_')", rhsSQL)
+	}
 	switch lookupName {
 	case "contains", "icontains":
-		return fmt.Sprintf("('%%' || %s || '%%')", rhsSQL)
+		return fmt.Sprintf("('%%' || %s || '%%')", escaped)
 	case "startswith", "istartswith":
-		return fmt.Sprintf("(%s || '%%')", rhsSQL)
+		return fmt.Sprintf("(%s || '%%')", escaped)
 	case "endswith", "iendswith":
-		return fmt.Sprintf("('%%' || %s)", rhsSQL)
+		return fmt.Sprintf("('%%' || %s)", escaped)
 	default:
 		return rhsSQL
 	}
@@ -1033,17 +1052,70 @@ func (l *RangeLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[str
 	if err != nil {
 		return nil, err
 	}
-	return &RangeLookup{BuiltinLookup: *res.(*BuiltinLookup)}, nil
+	rl := &RangeLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if items, ok := sliceToAny(rl.Rhs); ok {
+		hasExpr := false
+		for _, it := range items {
+			if _, isExpr := it.(Expression); isExpr {
+				hasExpr = true
+				break
+			}
+		}
+		if hasExpr {
+			resolved := make([]any, len(items))
+			for i, it := range items {
+				if expr, isExpr := it.(Expression); isExpr {
+					r, err := expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+					if err != nil {
+						return nil, err
+					}
+					resolved[i] = r
+				} else {
+					resolved[i] = it
+				}
+			}
+			rl.Rhs = resolved
+		}
+	}
+	return rl, nil
 }
 
 func (l *RangeLookup) RelabeledClone(changeMap map[string]string) Expression {
 	res := l.BuiltinLookup.RelabeledClone(changeMap)
-	return &RangeLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	rl := &RangeLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if items, ok := sliceToAny(rl.Rhs); ok {
+		cloned := make([]any, len(items))
+		changed := false
+		for i, it := range items {
+			if expr, isExpr := it.(Expression); isExpr {
+				cloned[i] = expr.RelabeledClone(changeMap)
+				changed = true
+			} else {
+				cloned[i] = it
+			}
+		}
+		if changed {
+			rl.Rhs = cloned
+		}
+	}
+	return rl
 }
 
 func (l *RangeLookup) Clone() Expression {
 	res := l.BuiltinLookup.Clone()
-	return &RangeLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	rl := &RangeLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	if items, ok := sliceToAny(rl.Rhs); ok {
+		cloned := make([]any, len(items))
+		for i, it := range items {
+			if expr, isExpr := it.(Expression); isExpr {
+				cloned[i] = expr.Clone()
+			} else {
+				cloned[i] = it
+			}
+		}
+		rl.Rhs = cloned
+	}
+	return rl
 }
 
 func (l *RangeLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {

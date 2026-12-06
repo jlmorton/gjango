@@ -232,6 +232,24 @@ func (v *Value) ResolveExpression(q *Query, allowJoins bool, reuse map[string]st
 func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	val := v.Val
 	if val == nil {
+		if b != nil && b.Vendor() == "postgresql" && v.OutputField != nil {
+			switch v.OutputField.InternalType() {
+			case "DateField":
+				return "NULL::date", nil, nil
+			case "DateTimeField":
+				return "NULL::timestamptz", nil, nil
+			case "TimeField":
+				return "NULL::time", nil, nil
+			case "DurationField":
+				return "NULL::interval", nil, nil
+			case "DecimalField":
+				return "NULL::numeric", nil, nil
+			case "JSONField":
+				return "NULL::jsonb", nil, nil
+			case "UUIDField":
+				return "NULL::uuid", nil, nil
+			}
+		}
 		return "NULL", nil, nil
 	}
 	outField := v.OutputField
@@ -254,54 +272,98 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 		}
 	}
 	if val == nil {
+		if b != nil && b.Vendor() == "postgresql" && v.OutputField != nil {
+			switch v.OutputField.InternalType() {
+			case "DateField":
+				return "NULL::date", nil, nil
+			case "DateTimeField":
+				return "NULL::timestamptz", nil, nil
+			case "TimeField":
+				return "NULL::time", nil, nil
+			case "DurationField":
+				return "NULL::interval", nil, nil
+			case "DecimalField":
+				return "NULL::numeric", nil, nil
+			case "JSONField":
+				return "NULL::jsonb", nil, nil
+			case "UUIDField":
+				return "NULL::uuid", nil, nil
+			}
+		}
 		return "NULL", nil, nil
 	}
 	var castSuffix string
 	if b != nil && b.Vendor() == "postgresql" {
-		switch n := val.(type) {
-		case bool:
-			castSuffix = "::boolean"
-		case int8, int16, int32, uint8, uint16:
-			castSuffix = "::integer"
-		case int:
-			if n >= math.MinInt32 && n <= math.MaxInt32 {
-				castSuffix = "::integer"
-			} else {
-				castSuffix = "::bigint"
+		if v.OutputField != nil {
+			switch v.OutputField.InternalType() {
+			case "BinaryField":
+				castSuffix = "::bytea"
+			case "DateField":
+				castSuffix = "::date"
+			case "DateTimeField":
+				castSuffix = "::timestamptz"
+			case "TimeField":
+				castSuffix = "::time"
+			case "DurationField":
+				castSuffix = "::interval"
+			case "DecimalField":
+				castSuffix = "::numeric"
+			case "FloatField":
+				castSuffix = "::double precision"
+			case "JSONField":
+				castSuffix = "::jsonb"
+			case "UUIDField":
+				castSuffix = "::uuid"
+			case "GenericIPAddressField", "IPAddressField":
+				castSuffix = "::inet"
 			}
-		case int64:
-			if n >= math.MinInt32 && n <= math.MaxInt32 {
+		}
+		if castSuffix == "" {
+			switch n := val.(type) {
+			case bool:
+				castSuffix = "::boolean"
+			case int8, int16, int32, uint8, uint16:
 				castSuffix = "::integer"
-			} else {
+			case int:
+				if n >= math.MinInt32 && n <= math.MaxInt32 {
+					castSuffix = "::integer"
+				} else {
+					castSuffix = "::bigint"
+				}
+			case int64:
+				if n >= math.MinInt32 && n <= math.MaxInt32 {
+					castSuffix = "::integer"
+				} else {
+					castSuffix = "::bigint"
+				}
+			case uint, uint32, uint64:
 				castSuffix = "::bigint"
-			}
-		case uint, uint32, uint64:
-			castSuffix = "::bigint"
-		case float32, float64:
-			castSuffix = "::double precision"
-		case []byte:
-			castSuffix = "::bytea"
-		case time.Time:
-			castSuffix = "::timestamptz"
-		default:
-			if outField != nil {
-				switch outField.InternalType() {
-				case "BinaryField":
-					castSuffix = "::bytea"
-				case "DateField":
-					castSuffix = "::date"
-				case "DateTimeField":
-					castSuffix = "::timestamptz"
-				case "TimeField":
-					castSuffix = "::time"
-				case "DurationField":
-					castSuffix = "::interval"
-				case "DecimalField":
-					castSuffix = "::numeric"
-				case "UUIDField":
-					castSuffix = "::uuid"
-				case "GenericIPAddressField", "IPAddressField":
-					castSuffix = "::inet"
+			case float32, float64:
+				castSuffix = "::double precision"
+			case []byte:
+				castSuffix = "::bytea"
+			case time.Time:
+				castSuffix = "::timestamptz"
+			default:
+				if outField != nil {
+					switch outField.InternalType() {
+					case "BinaryField":
+						castSuffix = "::bytea"
+					case "DateField":
+						castSuffix = "::date"
+					case "DateTimeField":
+						castSuffix = "::timestamptz"
+					case "TimeField":
+						castSuffix = "::time"
+					case "DurationField":
+						castSuffix = "::interval"
+					case "DecimalField":
+						castSuffix = "::numeric"
+					case "UUIDField":
+						castSuffix = "::uuid"
+					case "GenericIPAddressField", "IPAddressField":
+						castSuffix = "::inet"
+					}
 				}
 			}
 		}
@@ -347,12 +409,25 @@ func (v *Value) Equal(other any) bool {
 	if v == nil {
 		return false
 	}
-	return fmt.Sprintf("%T:%v", v.Val, v.Val) == fmt.Sprintf("%T:%v", o.Val, o.Val)
+	if fmt.Sprintf("%T:%v", v.Val, v.Val) != fmt.Sprintf("%T:%v", o.Val, o.Val) {
+		return false
+	}
+	if (v.OutputField == nil) != (o.OutputField == nil) {
+		return false
+	}
+	if v.OutputField != nil && o.OutputField != nil {
+		return v.OutputField.InternalType() == o.OutputField.InternalType()
+	}
+	return true
 }
 
 func (v *Value) Hash() uint64 {
 	h := fnv.New64a()
-	_, _ = fmt.Fprintf(h, "Value(%T:%v)", v.Val, v.Val)
+	outType := ""
+	if v.OutputField != nil {
+		outType = v.OutputField.InternalType()
+	}
+	_, _ = fmt.Fprintf(h, "Value(%T:%v|%s)", v.Val, v.Val, outType)
 	return h.Sum64()
 }
 
@@ -360,11 +435,32 @@ func (v *Value) String() string {
 	return fmt.Sprintf("Value(%s)", formatExprValueRepr(v.Val))
 }
 
-func (v *Value) Add(rhs any) *CombinedExpression { return NewCombinedExpression(v, "+", asExpression(rhs)) }
-func (v *Value) Sub(rhs any) *CombinedExpression { return NewCombinedExpression(v, "-", asExpression(rhs)) }
-func (v *Value) Mul(rhs any) *CombinedExpression { return NewCombinedExpression(v, "*", asExpression(rhs)) }
-func (v *Value) Div(rhs any) *CombinedExpression { return NewCombinedExpression(v, "/", asExpression(rhs)) }
-func (v *Value) Mod(rhs any) *CombinedExpression { return NewCombinedExpression(v, "%%", asExpression(rhs)) }
+// ResolveOutputField resolves the output field for v, returning an error if Val is nil or of unknown type.
+func (v *Value) ResolveOutputField() (Field, error) {
+	if v.OutputField != nil {
+		return v.OutputField, nil
+	}
+	if v.Val == nil {
+		return nil, dberr.NewFieldError("Cannot resolve expression type, output_field is None", nil)
+	}
+	if f := inferOutputField(v.Val); f != nil {
+		return f, nil
+	}
+	return nil, dberr.NewFieldError("Cannot resolve expression type, unknown output_field", nil)
+}
+
+func (v *Value) Add(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "+", asExpression(rhs)) }
+func (v *Value) Sub(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "-", asExpression(rhs)) }
+func (v *Value) Mul(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "*", asExpression(rhs)) }
+func (v *Value) Div(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "/", asExpression(rhs)) }
+func (v *Value) Mod(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "%%", asExpression(rhs)) }
+func (v *Value) Pow(rhs any) *CombinedExpression            { return NewCombinedExpression(v, "**", asExpression(rhs)) }
+func (v *Value) BitAnd(rhs any) *CombinedExpression         { return NewCombinedExpression(v, "&", asExpression(rhs)) }
+func (v *Value) BitOr(rhs any) *CombinedExpression          { return NewCombinedExpression(v, "|", asExpression(rhs)) }
+func (v *Value) BitXor(rhs any) *CombinedExpression         { return NewCombinedExpression(v, "^", asExpression(rhs)) }
+func (v *Value) BitLeftShift(rhs any) *CombinedExpression   { return NewCombinedExpression(v, "<<", asExpression(rhs)) }
+func (v *Value) BitRightShift(rhs any) *CombinedExpression  { return NewCombinedExpression(v, ">>", asExpression(rhs)) }
+func (v *Value) Negate() *NegatedExpression                 { return NotExpr(v) }
 
 func formatExprValueRepr(val any) string {
 	switch x := val.(type) {
@@ -408,14 +504,216 @@ func (f *FExpr) Clone() Expression {
 	return &cp
 }
 
-func (f *FExpr) Add(rhs any) *CombinedExpression { return NewCombinedExpression(f, "+", asExpression(rhs)) }
-func (f *FExpr) Sub(rhs any) *CombinedExpression { return NewCombinedExpression(f, "-", asExpression(rhs)) }
-func (f *FExpr) Mul(rhs any) *CombinedExpression { return NewCombinedExpression(f, "*", asExpression(rhs)) }
-func (f *FExpr) Div(rhs any) *CombinedExpression { return NewCombinedExpression(f, "/", asExpression(rhs)) }
-func (f *FExpr) Mod(rhs any) *CombinedExpression { return NewCombinedExpression(f, "%%", asExpression(rhs)) }
-func (f *FExpr) Asc(opts ...OrderOption) *OrderBy  { return NewOrderBy(f, false, opts...) }
-func (f *FExpr) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, opts...) }
-func (f *FExpr) Negate() *NegatedExpression        { return NotExpr(f) }
+func (f *FExpr) Add(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "+", asExpression(rhs)) }
+func (f *FExpr) Sub(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "-", asExpression(rhs)) }
+func (f *FExpr) Mul(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "*", asExpression(rhs)) }
+func (f *FExpr) Div(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "/", asExpression(rhs)) }
+func (f *FExpr) Mod(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "%%", asExpression(rhs)) }
+func (f *FExpr) Pow(rhs any) *CombinedExpression           { return NewCombinedExpression(f, "**", asExpression(rhs)) }
+func (f *FExpr) BitAnd(rhs any) *CombinedExpression        { return NewCombinedExpression(f, "&", asExpression(rhs)) }
+func (f *FExpr) BitOr(rhs any) *CombinedExpression         { return NewCombinedExpression(f, "|", asExpression(rhs)) }
+func (f *FExpr) BitXor(rhs any) *CombinedExpression        { return NewCombinedExpression(f, "^", asExpression(rhs)) }
+func (f *FExpr) BitLeftShift(rhs any) *CombinedExpression  { return NewCombinedExpression(f, "<<", asExpression(rhs)) }
+func (f *FExpr) BitRightShift(rhs any) *CombinedExpression { return NewCombinedExpression(f, ">>", asExpression(rhs)) }
+func (f *FExpr) Asc(opts ...OrderOption) *OrderBy          { return NewOrderBy(f, false, opts...) }
+func (f *FExpr) Desc(opts ...OrderOption) *OrderBy         { return NewOrderBy(f, true, opts...) }
+func (f *FExpr) Negate() *NegatedExpression                { return NotExpr(f) }
+func (f *FExpr) String() string                            { return fmt.Sprintf("F(%s)", f.Name) }
+
+func (f *FExpr) Equal(other any) bool {
+	o, ok := other.(*FExpr)
+	if !ok || o == nil {
+		return f == nil
+	}
+	return f != nil && f.Name == o.Name
+}
+
+func (f *FExpr) Hash() uint64 {
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "F(%s)", f.Name)
+	return h.Sum64()
+}
+
+func (f *FExpr) Index(idx int) *SliceExpr { return newSliceIndexExpr(f, idx) }
+func (f *FExpr) Slice(start, stop int) *SliceExpr {
+	var sPtr, ePtr *int
+	s := start
+	sPtr = &s
+	if stop >= 0 {
+		e := stop
+		ePtr = &e
+	}
+	return newSliceRangeExpr(f, sPtr, ePtr, nil)
+}
+func (f *FExpr) SliceChecked(start, stop, step *int) *SliceExpr {
+	return newSliceRangeExpr(f, start, stop, step)
+}
+
+func (f *FExpr) ReplaceExpressions(replacements map[string]Expression) Expression {
+	if f == nil || len(replacements) == 0 {
+		return f
+	}
+	if rep, ok := replacements[f.Name]; ok && rep != nil {
+		return rep
+	}
+	parts := strings.Split(f.Name, LookupSep)
+	if len(parts) <= 1 {
+		return f
+	}
+	rep, ok := replacements[parts[0]]
+	if !ok || rep == nil {
+		return f
+	}
+	expr := rep.Clone()
+	for _, trName := range parts[1:] {
+		trCtor, found := transformRegistryLookup(trName)
+		if !found {
+			return f
+		}
+		expr = trCtor(expr)
+	}
+	return expr
+}
+
+// SliceExpr represents a substring slice on an expression (Django's Sliced(F(...), slice(...))).
+type SliceExpr struct {
+	BaseExpression
+	LHS     Expression
+	Start   int
+	Stop    int
+	HasStop bool
+	Err     error
+}
+
+func newSliceIndexExpr(lhs Expression, idx int) *SliceExpr {
+	if idx < 0 {
+		return &SliceExpr{LHS: lhs, Err: dberr.NewFieldError("Negative indexing is not supported.", nil)}
+	}
+	return &SliceExpr{LHS: lhs, Start: idx, Stop: idx + 1, HasStop: true}
+}
+
+func newSliceRangeExpr(lhs Expression, start, stop, step *int) *SliceExpr {
+	if step != nil {
+		return &SliceExpr{LHS: lhs, Err: dberr.NewFieldError("Step argument is not supported.", nil)}
+	}
+	if (start != nil && *start < 0) || (stop != nil && *stop < 0) {
+		return &SliceExpr{LHS: lhs, Err: dberr.NewFieldError("Negative indexing is not supported.", nil)}
+	}
+	sVal := 0
+	if start != nil {
+		sVal = *start
+	}
+	if stop != nil {
+		if *stop < sVal {
+			return &SliceExpr{LHS: lhs, Err: dberr.NewFieldError("Slice stop must be greater than slice start.", nil)}
+		}
+		return &SliceExpr{LHS: lhs, Start: sVal, Stop: *stop, HasStop: true}
+	}
+	return &SliceExpr{LHS: lhs, Start: sVal, HasStop: false}
+}
+
+func (s *SliceExpr) Index(idx int) *SliceExpr         { return newSliceIndexExpr(s, idx) }
+func (s *SliceExpr) Slice(start, stop int) *SliceExpr {
+	var ePtr *int
+	st := start
+	if stop >= 0 {
+		e := stop
+		ePtr = &e
+	}
+	return newSliceRangeExpr(s, &st, ePtr, nil)
+}
+func (s *SliceExpr) SliceChecked(start, stop, step *int) *SliceExpr {
+	return newSliceRangeExpr(s, start, stop, step)
+}
+
+func (s *SliceExpr) GetSourceExpressions() []Expression {
+	if s.LHS == nil {
+		return nil
+	}
+	return []Expression{s.LHS}
+}
+func (s *SliceExpr) SetSourceExpressions(exprs []Expression) {
+	if len(exprs) > 0 {
+		s.LHS = exprs[0]
+	}
+}
+func (s *SliceExpr) ContainsAggregate() bool        { return s.LHS != nil && s.LHS.ContainsAggregate() }
+func (s *SliceExpr) ContainsOverClause() bool       { return s.LHS != nil && s.LHS.ContainsOverClause() }
+func (s *SliceExpr) ContainsColumnReferences() bool { return s.LHS != nil && s.LHS.ContainsColumnReferences() }
+func (s *SliceExpr) IsSummary() bool                { return s.LHS != nil && s.LHS.IsSummary() }
+func (s *SliceExpr) GetGroupByCols() []*Col {
+	if s.LHS == nil {
+		return nil
+	}
+	return s.LHS.GetGroupByCols()
+}
+func (s *SliceExpr) GetOutputField() (Field, error) {
+	if s.OutputField != nil {
+		return s.OutputField, nil
+	}
+	if s.LHS != nil {
+		return s.LHS.GetOutputField()
+	}
+	return nil, nil
+}
+func (s *SliceExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if s.Err != nil {
+		return nil, s.Err
+	}
+	if s.LHS == nil {
+		return nil, dberr.NewFieldError("Sliced expression has nil LHS", nil)
+	}
+	res, err := s.LHS.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	outF, err := res.GetOutputField()
+	if err != nil {
+		return nil, err
+	}
+	if outF != nil {
+		switch outF.InternalType() {
+		case "CharField", "TextField", "SlugField", "EmailField", "URLField":
+		default:
+			return nil, dberr.NewNotSupportedError("This field does not support slicing.", nil)
+		}
+	}
+	cp := *s
+	cp.LHS = res
+	if outF != nil {
+		cp.OutputField = outF
+	}
+	return &cp, nil
+}
+func (s *SliceExpr) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if s.Err != nil {
+		return "", nil, s.Err
+	}
+	lhsSQL, params, err := compiler.Compile(s.LHS)
+	if err != nil {
+		return "", nil, err
+	}
+	start1 := s.Start + 1
+	if s.HasStop {
+		length := s.Stop - s.Start
+		return fmt.Sprintf("SUBSTR(%s, %d, %d)", lhsSQL, start1, length), params, nil
+	}
+	return fmt.Sprintf("SUBSTR(%s, %d)", lhsSQL, start1), params, nil
+}
+func (s *SliceExpr) RelabeledClone(changeMap map[string]string) Expression {
+	cp := *s
+	if s.LHS != nil {
+		cp.LHS = s.LHS.RelabeledClone(changeMap)
+	}
+	return &cp
+}
+func (s *SliceExpr) Clone() Expression {
+	cp := *s
+	if s.LHS != nil {
+		cp.LHS = s.LHS.Clone()
+	}
+	return &cp
+}
 
 // --- OuterRef & ResolvedOuterRef ---
 
@@ -446,6 +744,44 @@ func OuterRef(nameOrOuter any) *OuterRefExpr {
 	}
 }
 
+func bumpOuterRefLevel(expr Expression) Expression {
+	if expr == nil {
+		return nil
+	}
+	switch v := expr.(type) {
+	case *ResolvedOuterRef:
+		cp := *v
+		cp.Level++
+		return &cp
+	case *OuterRefExpr:
+		cp := *v
+		cp.Level++
+		return &cp
+	default:
+		cp := expr.Clone()
+		srcs := cp.GetSourceExpressions()
+		if len(srcs) == 0 {
+			return cp
+		}
+		changed := false
+		updated := make([]Expression, len(srcs))
+		for i, src := range srcs {
+			if src == nil {
+				continue
+			}
+			rep := bumpOuterRefLevel(src)
+			updated[i] = rep
+			if rep != src {
+				changed = true
+			}
+		}
+		if changed {
+			cp.SetSourceExpressions(updated)
+		}
+		return cp
+	}
+}
+
 func resolveOuterRefTarget(targetQ *Query, name string, allowJoins bool, reuse map[string]struct{}, summarize bool) (Expression, error) {
 	res, err := targetQ.ResolveRef(name, allowJoins, reuse, summarize)
 	if err != nil {
@@ -454,8 +790,35 @@ func resolveOuterRefTarget(targetQ *Query, name string, allowJoins bool, reuse m
 	if res != nil && res.ContainsOverClause() {
 		return nil, dberr.NewNotSupportedError(fmt.Sprintf("Referencing outer query window expression is not supported: %s.", name), nil)
 	}
-	return res, nil
+	return bumpOuterRefLevel(res), nil
 }
+
+func (o *OuterRefExpr) Add(rhs any) *CombinedExpression {
+	return NewCombinedExpression(o, "+", asExpression(rhs))
+}
+func (o *OuterRefExpr) Sub(rhs any) *CombinedExpression {
+	return NewCombinedExpression(o, "-", asExpression(rhs))
+}
+func (o *OuterRefExpr) Mul(rhs any) *CombinedExpression {
+	return NewCombinedExpression(o, "*", asExpression(rhs))
+}
+func (o *OuterRefExpr) Div(rhs any) *CombinedExpression {
+	return NewCombinedExpression(o, "/", asExpression(rhs))
+}
+func (o *OuterRefExpr) Index(idx int) *SliceExpr { return newSliceIndexExpr(o, idx) }
+func (o *OuterRefExpr) Slice(start, stop int) *SliceExpr {
+	var ePtr *int
+	st := start
+	if stop >= 0 {
+		e := stop
+		ePtr = &e
+	}
+	return newSliceRangeExpr(o, &st, ePtr, nil)
+}
+func (o *OuterRefExpr) SliceChecked(start, stop, step *int) *SliceExpr {
+	return newSliceRangeExpr(o, start, stop, step)
+}
+func (o *OuterRefExpr) String() string { return fmt.Sprintf("OuterRef(%s)", o.Name) }
 
 func (o *OuterRefExpr) ContainsColumnReferences() bool { return true }
 func (o *OuterRefExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
@@ -506,7 +869,7 @@ func (r *ResolvedOuterRef) ResolveExpression(q *Query, allowJoins bool, reuse ma
 	return r.Clone(), nil
 }
 func (r *ResolvedOuterRef) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
-	return "", nil, dberr.NewFieldError(fmt.Sprintf("unresolved OuterRef(%q)", r.Name), nil)
+	return "", nil, dberr.NewFieldError("This queryset contains a reference to an outer query and may only be used in a subquery.", nil)
 }
 func (r *ResolvedOuterRef) RelabeledClone(map[string]string) Expression { return r.Clone() }
 func (r *ResolvedOuterRef) Clone() Expression                          { cp := *r; return &cp }
@@ -572,20 +935,15 @@ func (c *CombinedExpression) GetOutputField() (Field, error) {
 			rhsType = f.InternalType()
 		}
 	}
+	conn := c.Connector
+	if conn == "%%" {
+		conn = "%"
+	}
 	isTemporal := func(t string) bool {
 		return t == "DateField" || t == "DateTimeField" || t == "TimeField"
 	}
-	if c.Connector == "-" && isTemporal(lhsType) && lhsType == rhsType {
-		return NewDurationField(""), nil
-	}
-	if lhsType == "DurationField" && isTemporal(rhsType) {
-		return rhsField, nil
-	}
-	if rhsType == "DurationField" && isTemporal(lhsType) {
-		return lhsField, nil
-	}
-	if lhsType == "DurationField" || rhsType == "DurationField" {
-		return NewDurationField(""), nil
+	isPosInt := func(t string) bool {
+		return t == "PositiveIntegerField" || t == "PositiveBigIntegerField" || t == "PositiveSmallIntegerField"
 	}
 	isIntType := func(t string) bool {
 		switch t {
@@ -594,17 +952,76 @@ func (c *CombinedExpression) GetOutputField() (Field, error) {
 		}
 		return false
 	}
-	if (lhsType == "FloatField" && isIntType(rhsType)) || (rhsType == "FloatField" && isIntType(lhsType)) {
-		return NewFloatField(""), nil
+	isNumeric := func(t string) bool {
+		return isIntType(t) || t == "FloatField" || t == "DecimalField"
 	}
-	if (lhsType == "FloatField" && rhsType == "DecimalField") || (lhsType == "DecimalField" && rhsType == "FloatField") {
-		return nil, dberr.NewFieldError(fmt.Sprintf("Cannot infer type of '%s' expression involving these types: %s, %s. You must set output_field.", c.Connector, lhsType, rhsType), nil)
+	isNilValue := func(e Expression) bool {
+		v, ok := e.(*Value)
+		return ok && v != nil && v.Val == nil && v.OutputField == nil
 	}
-	if lhsField != nil {
+
+	// Temporal / Duration combinations matching Django _connector_combinations
+	if conn == "-" && (lhsType == "DateField" || lhsType == "DateTimeField") && (rhsType == "DateField" || rhsType == "DateTimeField") {
+		return NewDurationField(""), nil
+	}
+	if conn == "-" && lhsType == "TimeField" && rhsType == "TimeField" {
+		return NewDurationField(""), nil
+	}
+	if (conn == "+" || conn == "-") && lhsType == "DurationField" && rhsType == "DurationField" {
+		return NewDurationField(""), nil
+	}
+	if conn == "+" && ((lhsType == "DateField" || lhsType == "DateTimeField") && rhsType == "DurationField" || (rhsType == "DateField" || rhsType == "DateTimeField") && lhsType == "DurationField") {
+		return NewDateTimeField(""), nil
+	}
+	if conn == "-" && (lhsType == "DateField" || lhsType == "DateTimeField") && rhsType == "DurationField" {
+		return NewDateTimeField(""), nil
+	}
+	if conn == "+" && ((lhsType == "TimeField" && rhsType == "DurationField") || (rhsType == "TimeField" && lhsType == "DurationField")) {
+		return NewTimeField(""), nil
+	}
+	if conn == "-" && lhsType == "TimeField" && rhsType == "DurationField" {
+		return NewTimeField(""), nil
+	}
+	if (conn == "*" || conn == "/") && ((lhsType == "DurationField" && isNumeric(rhsType)) || (rhsType == "DurationField" && isNumeric(lhsType))) {
+		return NewDurationField(""), nil
+	}
+	if isTemporal(lhsType) || isTemporal(rhsType) || lhsType == "DurationField" || rhsType == "DurationField" {
+		return nil, dberr.NewFieldError(fmt.Sprintf("Cannot infer type of '%s' expression involving these types: %s, %s. You must set output_field.", conn, lhsType, rhsType), nil)
+	}
+
+	// Bitwise operators only on integers
+	if conn == "&" || conn == "|" || conn == "^" || conn == "<<" || conn == ">>" {
+		if isIntType(lhsType) && isIntType(rhsType) {
+			return NewIntegerField(""), nil
+		}
+		return nil, dberr.NewFieldError(fmt.Sprintf("Cannot infer type of '%s' expression involving these types: %s, %s. You must set output_field.", conn, lhsType, rhsType), nil)
+	}
+
+	// Numeric + NULL Value(nil)
+	if lhsField == nil && isNilValue(c.LHS) && isNumeric(rhsType) {
+		return rhsField, nil
+	}
+	if rhsField == nil && isNilValue(c.RHS) && isNumeric(lhsType) {
 		return lhsField, nil
 	}
-	if rhsField != nil {
-		return rhsField, nil
+
+	if lhsType != "" && rhsType != "" {
+		if isPosInt(lhsType) && isPosInt(rhsType) && conn != "-" {
+			return NewPositiveIntegerField(""), nil
+		}
+		if isIntType(lhsType) && isIntType(rhsType) {
+			return NewIntegerField(""), nil
+		}
+		if (lhsType == "DecimalField" && isIntType(rhsType)) || (rhsType == "DecimalField" && isIntType(lhsType)) || (lhsType == "DecimalField" && rhsType == "DecimalField") {
+			return NewDecimalField("", 20, 6), nil
+		}
+		if (lhsType == "FloatField" && isIntType(rhsType)) || (rhsType == "FloatField" && isIntType(lhsType)) || (lhsType == "FloatField" && rhsType == "FloatField") {
+			return NewFloatField(""), nil
+		}
+		return nil, dberr.NewFieldError(fmt.Sprintf("Cannot infer type of '%s' expression involving these types: %s, %s. You must set output_field.", conn, lhsType, rhsType), nil)
+	}
+	if lhsType != "" || rhsType != "" {
+		return nil, dberr.NewFieldError(fmt.Sprintf("Cannot infer type of '%s' expression involving these types: %s, %s. You must set output_field.", conn, lhsType, rhsType), nil)
 	}
 	return nil, nil
 }
@@ -653,9 +1070,12 @@ func (c *CombinedExpression) AsSQL(compiler *SQLCompiler, b backend.Backend) (st
 	isTemporal := func(t string) bool {
 		return t == "DateField" || t == "DateTimeField" || t == "TimeField"
 	}
+	if (conn == "*" || conn == "/") && (isTemporal(lhsType) || isTemporal(rhsType)) {
+		return "", nil, dberr.NewDatabaseError(fmt.Sprintf("Invalid connector for timedelta: %s.", conn), nil)
+	}
 	if b != nil && b.Vendor() == "sqlite" {
-		if conn == "-" && isTemporal(lhsType) && lhsType == rhsType {
-			if lhsType == "TimeField" {
+		if conn == "-" && isTemporal(lhsType) && isTemporal(rhsType) {
+			if lhsType == "TimeField" && rhsType == "TimeField" {
 				return fmt.Sprintf("django_time_diff(%s, %s)", lhsSQL, rhsSQL), params, nil
 			}
 			return fmt.Sprintf("django_timestamp_diff(%s, %s)", lhsSQL, rhsSQL), params, nil
@@ -664,7 +1084,32 @@ func (c *CombinedExpression) AsSQL(compiler *SQLCompiler, b backend.Backend) (st
 			switch conn {
 			case "+", "-", "*", "/":
 				return fmt.Sprintf("(django_format_dtdelta('%s', %s, %s))", conn, lhsSQL, rhsSQL), params, nil
+			default:
+				return "", nil, dberr.NewDatabaseError(fmt.Sprintf("Invalid connector for timedelta: %s.", conn), nil)
 			}
+		}
+		if conn == "**" {
+			return fmt.Sprintf("POWER(%s, %s)", lhsSQL, rhsSQL), params, nil
+		}
+		if conn == "^" {
+			return fmt.Sprintf("BITXOR(%s, %s)", lhsSQL, rhsSQL), params, nil
+		}
+	} else if b != nil && b.Vendor() == "postgresql" {
+		if conn == "-" && lhsType == "DateField" && rhsType == "DateField" {
+			return fmt.Sprintf("(interval '1 day' * (%s - %s))", lhsSQL, rhsSQL), params, nil
+		}
+		if conn == "**" {
+			return fmt.Sprintf("POWER(%s, %s)", lhsSQL, rhsSQL), params, nil
+		}
+		if conn == "^" {
+			return fmt.Sprintf("(%s # %s)", lhsSQL, rhsSQL), params, nil
+		}
+	} else {
+		if conn == "**" {
+			return fmt.Sprintf("POWER(%s, %s)", lhsSQL, rhsSQL), params, nil
+		}
+		if conn == "^" {
+			return fmt.Sprintf("(%s ^ %s)", lhsSQL, rhsSQL), params, nil
 		}
 	}
 
@@ -710,6 +1155,31 @@ func (c *CombinedExpression) Mul(rhs any) *CombinedExpression {
 }
 func (c *CombinedExpression) Div(rhs any) *CombinedExpression {
 	return NewCombinedExpression(c, "/", asExpression(rhs))
+}
+func (c *CombinedExpression) Mod(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "%%", asExpression(rhs))
+}
+func (c *CombinedExpression) Pow(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "**", asExpression(rhs))
+}
+func (c *CombinedExpression) BitAnd(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "&", asExpression(rhs))
+}
+func (c *CombinedExpression) BitOr(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "|", asExpression(rhs))
+}
+func (c *CombinedExpression) BitXor(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "^", asExpression(rhs))
+}
+func (c *CombinedExpression) BitLeftShift(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, "<<", asExpression(rhs))
+}
+func (c *CombinedExpression) BitRightShift(rhs any) *CombinedExpression {
+	return NewCombinedExpression(c, ">>", asExpression(rhs))
+}
+func (c *CombinedExpression) Negate() *NegatedExpression { return NotExpr(c) }
+func (c *CombinedExpression) String() string {
+	return fmt.Sprintf("<CombinedExpression: %v %s %v>", c.LHS, c.Connector, c.RHS)
 }
 
 // --- ExpressionWrapper ---
@@ -781,7 +1251,29 @@ func (e *ExpressionWrapper) ResolveExpression(q *Query, allowJoins bool, reuse m
 	}, nil
 }
 func (e *ExpressionWrapper) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-	return compiler.Compile(e.Expr)
+	sqlStr, params, err := compiler.Compile(e.Expr)
+	if err != nil {
+		return "", nil, err
+	}
+	if b != nil && b.Vendor() == "postgresql" && e.OutputField != nil {
+		switch e.OutputField.InternalType() {
+		case "DecimalField":
+			sqlStr = b.Operations().CastSQL(sqlStr, "numeric")
+		case "FloatField":
+			sqlStr = b.Operations().CastSQL(sqlStr, "double precision")
+		case "JSONField":
+			sqlStr = b.Operations().CastSQL(sqlStr, "jsonb")
+		case "UUIDField":
+			sqlStr = b.Operations().CastSQL(sqlStr, "uuid")
+		case "DateField":
+			sqlStr = b.Operations().CastSQL(sqlStr, "date")
+		case "DateTimeField":
+			sqlStr = b.Operations().CastSQL(sqlStr, "timestamptz")
+		case "TimeField":
+			sqlStr = b.Operations().CastSQL(sqlStr, "time")
+		}
+	}
+	return sqlStr, params, nil
 }
 func (e *ExpressionWrapper) RelabeledClone(changeMap map[string]string) Expression {
 	var expr Expression
@@ -887,6 +1379,10 @@ func (f *Func) ResolveExpression(q *Query, allowJoins bool, reuse map[string]str
 
 func emptyResultSetValue(expr Expression) (any, bool) {
 	switch e := expr.(type) {
+	case *Ref:
+		if e != nil && e.Source != nil {
+			return emptyResultSetValue(e.Source)
+		}
 	case *Subquery:
 		return nil, true
 	case *Exists:
@@ -1270,15 +1766,21 @@ func (c *Case) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 		if outF, err := c.GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DecimalField" {
 			sqlOut = fmt.Sprintf("(CAST(%s AS NUMERIC))", sqlOut)
 		}
-	} else if b != nil && b.Vendor() == "postgresql" && c.OutputField != nil {
-		switch c.OutputField.InternalType() {
-		case "GenericIPAddressField", "IPAddressField", "TimeField", "UUIDField":
-			dbType := c.OutputField.DBType(b)
-			if idx := strings.IndexByte(dbType, '('); idx >= 0 {
-				dbType = dbType[:idx]
-			}
-			if dbType != "" {
-				sqlOut = b.Operations().CastSQL(sqlOut, dbType)
+	} else if b != nil && b.Vendor() == "postgresql" {
+		outF := c.OutputField
+		if outF == nil {
+			outF, _ = c.GetOutputField()
+		}
+		if outF != nil {
+			switch outF.InternalType() {
+			case "GenericIPAddressField", "IPAddressField", "TimeField", "UUIDField", "JSONField":
+				dbType := outF.DBType(b)
+				if idx := strings.IndexByte(dbType, '('); idx >= 0 {
+					dbType = dbType[:idx]
+				}
+				if dbType != "" {
+					sqlOut = b.Operations().CastSQL(sqlOut, dbType)
+				}
 			}
 		}
 	}
@@ -1450,6 +1952,13 @@ func (s *Subquery) GetOutputField() (Field, error) {
 	return nil, nil
 }
 
+func (s *Subquery) Conditional() bool {
+	if f, err := s.GetOutputField(); err == nil && f != nil && f.InternalType() == "BooleanField" {
+		return true
+	}
+	return false
+}
+
 func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	if s.Query == nil {
 		return nil, dberr.NewFieldError("Subquery has nil Query", nil)
@@ -1459,7 +1968,26 @@ func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[st
 	sub.Subquery = true
 	sub.OuterQuery = outer
 	if outer != nil {
-		sub.BumpPrefix(outer)
+		needsBump := sub.AliasPrefix == "" || sub.AliasPrefix == "T"
+		if !needsBump {
+			for a := range sub.AliasMap {
+				if _, col := outer.AliasMap[a]; col {
+					needsBump = true
+					break
+				}
+				if _, col := outer.ExternalAliases[a]; col {
+					needsBump = true
+					break
+				}
+			}
+		}
+		if needsBump {
+			sub.BumpPrefix(outer)
+		} else {
+			for outerAlias := range outer.AliasMap {
+				sub.ExternalAliases[outerAlias] = true
+			}
+		}
 	}
 	// Resolve any pending OuterRef filters/expressions inside sub.
 	if err := sub.ResolveDeferredOuterRefs(); err != nil {
@@ -1489,6 +2017,24 @@ func (s *Subquery) RelabeledClone(changeMap map[string]string) Expression {
 	cp := *s
 	if s.Query != nil {
 		sub := s.Query.Clone()
+		// If changeMap introduces an alias that collides with an internal alias of sub,
+		// bump sub's own prefix first so external references aren't mixed with internal aliases.
+		collides := false
+		for oldA, newA := range changeMap {
+			if _, isInternal := sub.AliasMap[newA]; isInternal {
+				if _, renamedSelf := changeMap[newA]; !renamedSelf || oldA != newA {
+					collides = true
+					break
+				}
+			}
+		}
+		if collides {
+			nextPrefix := "V"
+			if sub.AliasPrefix == "V" || (sub.AliasPrefix != "" && sub.AliasPrefix != "U" && sub.AliasPrefix != "T") {
+				nextPrefix = sub.AliasPrefix + "V"
+			}
+			sub.bumpPrefixWithName(nextPrefix, nil)
+		}
 		sub.ChangeAliases(changeMap)
 		cp.Query = sub
 	}
@@ -1501,6 +2047,19 @@ func (s *Subquery) Clone() Expression {
 		cp.Query = s.Query.Clone()
 	}
 	return &cp
+}
+
+func (s *Subquery) Add(rhs any) *CombinedExpression { return NewCombinedExpression(s, "+", asExpression(rhs)) }
+func (s *Subquery) Sub(rhs any) *CombinedExpression { return NewCombinedExpression(s, "-", asExpression(rhs)) }
+func (s *Subquery) Mul(rhs any) *CombinedExpression { return NewCombinedExpression(s, "*", asExpression(rhs)) }
+func (s *Subquery) Div(rhs any) *CombinedExpression { return NewCombinedExpression(s, "/", asExpression(rhs)) }
+
+func (s *Subquery) Equal(other any) bool {
+	o, ok := other.(*Subquery)
+	if !ok || o == nil {
+		return s == nil
+	}
+	return s == o || (s.Template == o.Template && s.Query == o.Query)
 }
 
 // Exists wraps a Subquery in an EXISTS(...) boolean expression.
@@ -1528,13 +2087,33 @@ func (e *Exists) ResolveExpression(outer *Query, allowJoins bool, reuse map[stri
 		return nil, err
 	}
 	sub := res.(*Subquery)
-	// Optimize Exists subquery: clear ordering & select 1.
+	// Optimize Exists subquery: clear ordering, select 1, and LIMIT 1.
 	sub.Query.ClearOrdering(true, true)
 	if len(sub.Query.Select) == 0 && len(sub.Query.Annotations) == 0 {
 		sub.Query.ClearSelectClause()
 		sub.Query.AddSelect(NewRawSQL("1", nil, NewIntegerField("")))
 	}
+	if !sub.Query.IsSliced() {
+		one := int64(1)
+		sub.Query.SetLimits(nil, &one)
+	}
 	return &Exists{Subquery: *sub, Negated: e.Negated}, nil
+}
+
+func (e *Exists) Not() *Exists {
+	cp := e.Clone().(*Exists)
+	cp.Negated = !cp.Negated
+	return cp
+}
+
+func (e *Exists) Negate() *Exists { return e.Not() }
+
+func (e *Exists) Equal(other any) bool {
+	o, ok := other.(*Exists)
+	if !ok || o == nil {
+		return e == nil
+	}
+	return e == o
 }
 
 func (e *Exists) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
@@ -1635,6 +2214,26 @@ func WithNullsLast() OrderOption {
 	return func(o *OrderBy) { o.NullsLast = true }
 }
 
+func WithNullsFirstBool(b bool) OrderOption {
+	return func(o *OrderBy) {
+		if !b {
+			o.Err = dberr.NewFieldError("nulls_first and nulls_last values must be True or None.", nil)
+			return
+		}
+		o.NullsFirst = true
+	}
+}
+
+func WithNullsLastBool(b bool) OrderOption {
+	return func(o *OrderBy) {
+		if !b {
+			o.Err = dberr.NewFieldError("nulls_first and nulls_last values must be True or None.", nil)
+			return
+		}
+		o.NullsLast = true
+	}
+}
+
 // OrderBy wraps an Expression with sort direction and NULLS FIRST/LAST ordering.
 type OrderBy struct {
 	BaseExpression
@@ -1642,6 +2241,7 @@ type OrderBy struct {
 	Descending bool
 	NullsFirst bool
 	NullsLast  bool
+	Err        error
 }
 
 // NewOrderBy constructs an OrderBy expression.
@@ -1688,6 +2288,9 @@ func (o *OrderBy) ReverseOrdering() *OrderBy {
 }
 
 func (o *OrderBy) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if o.Err != nil {
+		return nil, o.Err
+	}
 	if o.NullsFirst && o.NullsLast {
 		return nil, dberr.NewFieldError("nulls_first and nulls_last are mutually exclusive", nil)
 	}
@@ -1701,6 +2304,9 @@ func (o *OrderBy) ResolveExpression(q *Query, allowJoins bool, reuse map[string]
 }
 
 func (o *OrderBy) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if o.Err != nil {
+		return "", nil, o.Err
+	}
 	if o.NullsFirst && o.NullsLast {
 		return "", nil, dberr.NewFieldError("nulls_first and nulls_last are mutually exclusive", nil)
 	}
@@ -1743,6 +2349,27 @@ func (o *OrderBy) Clone() Expression {
 		cp.Expr = o.Expr.Clone()
 	}
 	return &cp
+}
+
+func (o *OrderBy) Equal(other any) bool {
+	oth, ok := other.(*OrderBy)
+	if !ok || oth == nil {
+		return o == nil
+	}
+	if o.Descending != oth.Descending || o.NullsFirst != oth.NullsFirst || o.NullsLast != oth.NullsLast {
+		return false
+	}
+	return lookupArgEqual(o.Expr, oth.Expr)
+}
+
+func (o *OrderBy) Hash() uint64 {
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "OrderBy(%s,%v,%v,%v)", formatLookupArgRepr(o.Expr), o.Descending, o.NullsFirst, o.NullsLast)
+	return h.Sum64()
+}
+
+func (o *OrderBy) String() string {
+	return fmt.Sprintf("OrderBy(%v, descending=%v)", o.Expr, o.Descending)
 }
 
 // --- Ref ---
@@ -1799,7 +2426,21 @@ func (r *Ref) GetGroupByCols() []*Col {
 	return r.Source.GetGroupByCols()
 }
 func (r *Ref) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
-	return r.Clone(), nil
+	cp := *r
+	if q != nil && r.Refs != "" {
+		if ann, ok := q.Annotations[r.Refs]; ok && ann != nil {
+			cp.Source = ann
+			return &cp, nil
+		}
+	}
+	if r.Source != nil && q != nil {
+		res, err := r.Source.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.Source = res
+	}
+	return &cp, nil
 }
 func (r *Ref) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	return b.Operations().QuoteName(r.Refs), nil, nil
@@ -1964,4 +2605,78 @@ func (n *NegatedExpression) Clone() Expression {
 		cp.Inner = n.Inner.Clone()
 	}
 	return &cp
+}
+
+func (n *NegatedExpression) Negate() *NegatedExpression { return NotExpr(n) }
+
+func (n *NegatedExpression) Equal(other any) bool {
+	o, ok := other.(*NegatedExpression)
+	if !ok || o == nil {
+		return n == nil
+	}
+	return lookupArgEqual(n.Inner, o.Inner)
+}
+
+func (n *NegatedExpression) String() string {
+	return fmt.Sprintf("NegatedExpression(%v)", n.Inner)
+}
+
+// ExpressionList represents a comma-separated list of expressions.
+type ExpressionList struct {
+	BaseExpression
+	Expressions []Expression
+}
+
+func NewExpressionList(exprs ...Expression) *ExpressionList {
+	return &ExpressionList{Expressions: exprs}
+}
+
+func (el *ExpressionList) GetSourceExpressions() []Expression { return el.Expressions }
+func (el *ExpressionList) SetSourceExpressions(exprs []Expression) {
+	el.Expressions = exprs
+}
+func (el *ExpressionList) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	resolved := make([]Expression, len(el.Expressions))
+	for i, e := range el.Expressions {
+		r, err := e.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		resolved[i] = r
+	}
+	return &ExpressionList{BaseExpression: el.BaseExpression, Expressions: resolved}, nil
+}
+func (el *ExpressionList) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	var parts []string
+	var params []any
+	for _, e := range el.Expressions {
+		s, p, err := compiler.Compile(e)
+		if err != nil {
+			return "", nil, err
+		}
+		parts = append(parts, s)
+		params = append(params, p...)
+	}
+	return strings.Join(parts, ", "), params, nil
+}
+func (el *ExpressionList) RelabeledClone(changeMap map[string]string) Expression {
+	out := make([]Expression, len(el.Expressions))
+	for i, e := range el.Expressions {
+		out[i] = e.RelabeledClone(changeMap)
+	}
+	return &ExpressionList{BaseExpression: el.BaseExpression, Expressions: out}
+}
+func (el *ExpressionList) Clone() Expression {
+	out := make([]Expression, len(el.Expressions))
+	for i, e := range el.Expressions {
+		out[i] = e.Clone()
+	}
+	return &ExpressionList{BaseExpression: el.BaseExpression, Expressions: out}
+}
+func (el *ExpressionList) String() string {
+	parts := make([]string, len(el.Expressions))
+	for i, e := range el.Expressions {
+		parts[i] = fmt.Sprint(e)
+	}
+	return fmt.Sprintf("ExpressionList(%s)", strings.Join(parts, ", "))
 }

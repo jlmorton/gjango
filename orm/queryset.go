@@ -804,18 +804,34 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 	}
 
 	addedAgg := false
-	for _, alias := range exprKeys {
-		expr := annotations[alias]
-		if err := cp.query.AddAnnotation(alias, expr); err != nil {
-			cp.err = err
+	for len(exprKeys) > 0 {
+		var nextExprs []string
+		progressed := false
+		var lastErr error
+		for _, alias := range exprKeys {
+			expr := annotations[alias]
+			if err := cp.query.AddAnnotation(alias, expr); err != nil {
+				if errors.Is(err, dberr.ErrFieldDoesNotExist) {
+					lastErr = err
+					nextExprs = append(nextExprs, alias)
+					continue
+				}
+				cp.err = err
+				return cp
+			}
+			if cp.query.AnnotationMask != nil {
+				cp.query.AnnotationMask[alias] = selectCol
+			}
+			if cp.query.Annotations[alias].ContainsAggregate() {
+				addedAgg = true
+			}
+			progressed = true
+		}
+		if !progressed {
+			cp.err = lastErr
 			return cp
 		}
-		if cp.query.AnnotationMask != nil {
-			cp.query.AnnotationMask[alias] = selectCol
-		}
-		if cp.query.Annotations[alias].ContainsAggregate() {
-			addedAgg = true
-		}
+		exprKeys = nextExprs
 	}
 	if addedAgg {
 		cp.query.GroupByAll = true
@@ -1999,6 +2015,54 @@ func (qs *QuerySet[T]) ValuesList(ctx context.Context, fields ...string) ([][]an
 // ValuesListFlat executes the query for a single field and returns a flat []any slice.
 func (qs *QuerySet[T]) ValuesListFlat(ctx context.Context, field string) ([]any, error) {
 	return qs.ValuesListQuery(field).Flat(ctx)
+}
+
+// ValuesQueryExpr selects fields and named expressions (matching Django's QuerySet.values(*fields, **expressions)).
+func (qs *QuerySet[T]) ValuesQueryExpr(fields []string, exprs map[string]Expression) *ValuesQuerySet {
+	cp := qs.clone()
+	if cp.err != nil {
+		return newValuesQuerySet(cp.toModelQS(), fields...)
+	}
+	selFields := append([]string(nil), fields...)
+	if len(exprs) > 0 {
+		keys := make([]string, 0, len(exprs))
+		for k := range exprs {
+			if err := checkAlias(k); err != nil {
+				cp.err = err
+				return newValuesQuerySet(cp.toModelQS(), selFields...)
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		cp = cp.Annotate(exprs)
+		selFields = append(selFields, keys...)
+	}
+	return newValuesQuerySet(cp.toModelQS(), selFields...)
+}
+
+// ValuesListQueryExpr selects fields and/or positional expressions (matching Django's QuerySet.values_list(*fields)).
+func (qs *QuerySet[T]) ValuesListQueryExpr(items ...any) *ValuesQuerySet {
+	var fields []string
+	exprs := make(map[string]Expression)
+	for i, it := range items {
+		switch v := it.(type) {
+		case string:
+			fields = append(fields, v)
+		case Expression:
+			alias := fmt.Sprintf("__expr_%d", i)
+			exprs[alias] = v
+			fields = append(fields, alias)
+		default:
+			cp := qs.clone()
+			cp.err = dberr.NewFieldError(fmt.Sprintf("values_list() expects string or Expression, got %T", it), nil)
+			return newValuesQuerySet(cp.toModelQS())
+		}
+	}
+	cp := qs.clone()
+	if len(exprs) > 0 && cp.err == nil {
+		cp = cp.Annotate(exprs)
+	}
+	return newValuesQuerySet(cp.toModelQS(), fields...)
 }
 
 // ValuesQuery returns a chainable ValuesQuerySet selecting fields (or all concrete fields if empty).
@@ -3701,6 +3765,26 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 // ValuesListQuery narrows or replaces the selected fields on a ValuesQuerySet.
 func (v *ValuesQuerySet) ValuesListQuery(fields ...string) *ValuesQuerySet {
 	return v.ValuesQuery(fields...)
+}
+
+// ValuesQueryExpr narrows or replaces the selected fields and named expressions on a ValuesQuerySet.
+func (v *ValuesQuerySet) ValuesQueryExpr(fields []string, exprs map[string]Expression) *ValuesQuerySet {
+	cp := v.clone()
+	selFields := append([]string(nil), fields...)
+	if len(exprs) > 0 {
+		keys := make([]string, 0, len(exprs))
+		for k := range exprs {
+			if err := checkAlias(k); err != nil {
+				cp.base.err = err
+				return cp
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		cp = cp.Annotate(exprs)
+		selFields = append(selFields, keys...)
+	}
+	return cp.ValuesQuery(selFields...)
 }
 
 // Extra adds raw SQL select expressions to a ValuesQuerySet.
