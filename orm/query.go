@@ -1136,7 +1136,7 @@ func (q *Query) buildFilterPredicate(
 
 	clause := NewWhereNode(cond)
 	lookupType := cond.LookupName()
-	requireOuter := lookupType == "isnull" && val == true && !currentNegated
+	requireOuter := ((lookupType == "isnull" && val == true) || (lookupType == "exact" && val == nil)) && !currentNegated
 
 	if currentNegated && (lookupType != "isnull" || val == false) && val != nil {
 		requireOuter = true
@@ -1155,6 +1155,7 @@ func (q *Query) buildFilterPredicate(
 	}
 
 	if requireOuter {
+		q.PromoteJoins(usedJoins)
 		return clause, nil, nil
 	}
 	return clause, usedJoins, nil
