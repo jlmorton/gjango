@@ -1466,13 +1466,203 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 
 	// FOR UPDATE
 	if q.SelectForUpdate && c.Backend != nil && c.Backend.Features().SupportsSelectForUpdate() {
-		fuSQL := c.Backend.Operations().ForUpdateSQL(q.ForUpdateNowait, q.ForUpdateSkipLock, q.ForUpdateOf, q.ForUpdateNoKey)
+		features := c.Backend.Features()
+		if withLimits && (q.HighMark != nil || q.LowMark > 0) && !features.SupportsSelectForUpdateWithLimit() {
+			return "", nil, dberr.NewNotSupportedError("LIMIT/OFFSET is not supported with select_for_update on this database backend.", nil)
+		}
+		if q.ForUpdateNowait && !features.SupportsSelectForUpdateNowait() {
+			return "", nil, dberr.NewNotSupportedError("NOWAIT is not supported on this database backend.", nil)
+		}
+		if q.ForUpdateSkipLock && !features.SupportsSelectForUpdateSkipLocked() {
+			return "", nil, dberr.NewNotSupportedError("SKIP LOCKED is not supported on this database backend.", nil)
+		}
+		if len(q.ForUpdateOf) > 0 && !features.SupportsSelectForUpdateOf() {
+			return "", nil, dberr.NewNotSupportedError("FOR UPDATE OF is not supported on this database backend.", nil)
+		}
+		if q.ForUpdateNoKey && c.Backend.Vendor() != "postgresql" {
+			return "", nil, dberr.NewNotSupportedError("FOR NO KEY UPDATE is not supported on this database backend.", nil)
+		}
+		var ofArgs []string
+		if len(q.ForUpdateOf) > 0 {
+			var err error
+			ofArgs, err = c.getSelectForUpdateOfArguments()
+			if err != nil {
+				return "", nil, err
+			}
+		}
+		fuSQL := c.Backend.Operations().ForUpdateSQL(q.ForUpdateNowait, q.ForUpdateSkipLock, ofArgs, q.ForUpdateNoKey)
 		if fuSQL != "" {
 			result = append(result, fuSQL)
 		}
 	}
 
 	return strings.Join(result, " "), params, nil
+}
+
+func (c *SQLCompiler) getSelectForUpdateOfArguments() ([]string, error) {
+	if c.KlassInfo == nil {
+		return nil, nil
+	}
+
+	getParentKlassInfos := func(ki *KlassInfo) []*KlassInfo {
+		if ki == nil || ki.Model == nil {
+			return nil
+		}
+		concreteModel := ki.Model.GetConcreteModel()
+		if concreteModel == nil || len(concreteModel.Parents) == 0 {
+			return nil
+		}
+		var out []*KlassInfo
+		for _, parentModel := range concreteModel.orderedParents() {
+			parentLink := concreteModel.Parents[parentModel]
+			if parentLink == nil {
+				continue
+			}
+			allParentSet := map[*ModelMeta]struct{}{parentModel: {}}
+			for _, ap := range parentModel.GetParentList() {
+				allParentSet[ap] = struct{}{}
+			}
+			var selFields []int
+			for _, idx := range ki.SelectFields {
+				if idx < 0 || idx >= len(c.Select) {
+					continue
+				}
+				col, ok := c.Select[idx].Expr.(*Col)
+				if !ok || col.Target == nil {
+					continue
+				}
+				tm := col.Target.ModelMeta()
+				if _, ok := allParentSet[tm]; ok {
+					selFields = append(selFields, idx)
+				}
+			}
+			out = append(out, &KlassInfo{
+				Model:        parentModel,
+				Field:        parentLink,
+				Reverse:      false,
+				SelectFields: selFields,
+			})
+		}
+		return out
+	}
+
+	getFirstSelectedColFromModel := func(ki *KlassInfo) *Col {
+		if ki == nil || ki.Model == nil {
+			return nil
+		}
+		concreteModel := ki.Model.GetConcreteModel()
+		for _, idx := range ki.SelectFields {
+			if idx < 0 || idx >= len(c.Select) {
+				continue
+			}
+			col, ok := c.Select[idx].Expr.(*Col)
+			if !ok || col.Target == nil {
+				continue
+			}
+			if col.Target.ModelMeta() == concreteModel {
+				return col
+			}
+		}
+		return nil
+	}
+
+	klassRelationName := func(ki *KlassInfo) string {
+		if ki == nil {
+			return ""
+		}
+		if ki.Reverse {
+			if ki.ReverseRel != nil && ki.ReverseRel.QueryName() != "" {
+				return ki.ReverseRel.QueryName()
+			}
+			if ki.RemoteName != "" {
+				return ki.RemoteName
+			}
+			if ki.Field != nil {
+				return ki.Field.Name()
+			}
+			return ""
+		}
+		if ki.RemoteName != "" {
+			return ki.RemoteName
+		}
+		if ki.Field != nil {
+			return ki.Field.Name()
+		}
+		return ""
+	}
+
+	getFieldChoices := func() []string {
+		type queueItem struct {
+			parentPath []string
+			ki         *KlassInfo
+		}
+		queue := []queueItem{{parentPath: nil, ki: c.KlassInfo}}
+		var choices []string
+		for len(queue) > 0 {
+			item := queue[0]
+			queue = queue[1:]
+			var path []string
+			if item.parentPath == nil {
+				path = nil
+				choices = append(choices, "self")
+			} else {
+				name := klassRelationName(item.ki)
+				path = append(append([]string(nil), item.parentPath...), name)
+				choices = append(choices, strings.Join(path, LookupSep))
+			}
+			for _, pki := range getParentKlassInfos(item.ki) {
+				queue = append(queue, queueItem{parentPath: path, ki: pki})
+			}
+			for _, rki := range item.ki.RelatedKlasses {
+				queue = append(queue, queueItem{parentPath: path, ki: rki})
+			}
+		}
+		return choices
+	}
+
+	var result []string
+	var invalidNames []string
+	for _, name := range c.Query.ForUpdateOf {
+		ki := c.KlassInfo
+		if name != "self" {
+			parts := strings.Split(name, LookupSep)
+			for _, part := range parts {
+				candidates := make([]*KlassInfo, 0, len(ki.RelatedKlasses)+2)
+				candidates = append(candidates, ki.RelatedKlasses...)
+				candidates = append(candidates, getParentKlassInfos(ki)...)
+				var matched *KlassInfo
+				for _, rki := range candidates {
+					if klassRelationName(rki) == part {
+						matched = rki
+						break
+					}
+				}
+				ki = matched
+				if ki == nil {
+					break
+				}
+			}
+			if ki == nil {
+				invalidNames = append(invalidNames, name)
+				continue
+			}
+		}
+		col := getFirstSelectedColFromModel(ki)
+		if col != nil {
+			result = append(result, c.QuoteNameUnlessAlias(col.Alias))
+		}
+	}
+	if len(invalidNames) > 0 {
+		return nil, dberr.NewFieldError(
+			fmt.Sprintf(
+				"Invalid field name(s) given in select_for_update(of=(...)): %s. Only relational fields followed in the query are allowed. Choices are: %s.",
+				strings.Join(invalidNames, ", "),
+				strings.Join(getFieldChoices(), ", "),
+			),
+			nil,
+		)
+	}
+	return result, nil
 }
 
 func selectItemOutputName(si SelectItem, idx int) string {

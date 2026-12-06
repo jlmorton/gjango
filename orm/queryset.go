@@ -1104,6 +1104,9 @@ func (qs *QuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkSelectForUpdateTx(ctx, db, qs.query); err != nil {
+		return nil, err
+	}
 	models, extraRows, err := materializeQueryModels(ctx, db, qs.query)
 	if err != nil {
 		return nil, err
@@ -1415,6 +1418,9 @@ func (qs *QuerySet[T]) Exists(ctx context.Context) (bool, error) {
 	}
 	db, err := qs.resolveDB()
 	if err != nil {
+		return false, err
+	}
+	if err := checkSelectForUpdateTx(ctx, db, qs.query); err != nil {
 		return false, err
 	}
 	return queryExists(ctx, db, qs.query)
@@ -2003,6 +2009,10 @@ func (qs *QuerySet[T]) DatetimesIterator(ctx context.Context, field, kind, order
 var errStopIteration = errors.New("stop iteration")
 
 func streamSingleColumn(ctx context.Context, db *conn.DB, q *Query, onRow func(any) error, onErr func(error)) {
+	if err := checkSelectForUpdateTx(ctx, db, q); err != nil {
+		onErr(err)
+		return
+	}
 	compiler := NewSQLCompiler(q, db.Backend())
 	sqlStr, args, err := compiler.AsSQL(true, true)
 	if err != nil {
@@ -3043,6 +3053,10 @@ func (qs *QuerySet[T]) Iterator(ctx context.Context, chunkSize ...int) iter.Seq2
 			yield(zero, err)
 			return
 		}
+		if err := checkSelectForUpdateTx(ctx, db, qs.query); err != nil {
+			yield(zero, err)
+			return
+		}
 
 		b := db.Backend()
 		compiler := NewSQLCompiler(qs.query, b)
@@ -3167,6 +3181,9 @@ func (qs *QuerySet[T]) Explain(ctx context.Context, opts ...ExplainOption) (stri
 	}
 	db, err := qs.resolveDB()
 	if err != nil {
+		return "", err
+	}
+	if err := checkSelectForUpdateTx(ctx, db, qs.query); err != nil {
 		return "", err
 	}
 	b := db.Backend()
@@ -3476,6 +3493,9 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 	}
 	db, err := v.base.resolveDB()
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkSelectForUpdateTx(ctx, db, v.base.query); err != nil {
 		return nil, nil, err
 	}
 	b := db.Backend()
@@ -3814,7 +3834,24 @@ func (r *RawQuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 
 // --- Internal Helpers ---
 
+func checkSelectForUpdateTx(ctx context.Context, db *conn.DB, q *Query) error {
+	if q == nil || !q.SelectForUpdate || db == nil {
+		return nil
+	}
+	f := db.Features()
+	if f == nil || !f.SupportsSelectForUpdate() {
+		return nil
+	}
+	if f.SupportsTransactions() && conn.GetAutocommit(ctx, db) {
+		return dberr.NewTransactionManagementError("select_for_update cannot be used outside of a transaction.", nil)
+	}
+	return nil
+}
+
 func executeRawSelect(ctx context.Context, db *conn.DB, q *Query) ([][]any, error) {
+	if err := checkSelectForUpdateTx(ctx, db, q); err != nil {
+		return nil, err
+	}
 	compiler := NewSQLCompiler(q, db.Backend())
 	sqlStr, args, err := compiler.AsSQL(true, true)
 	if err != nil {
