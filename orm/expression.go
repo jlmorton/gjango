@@ -2123,6 +2123,45 @@ func (s *Subquery) Conditional() bool {
 	return false
 }
 
+func subqueryHasOuterAliasCollision(sub *Query, outer *Query) bool {
+	if sub == nil || outer == nil {
+		return false
+	}
+	for a := range sub.AliasMap {
+		if _, col := outer.AliasMap[a]; col {
+			return true
+		}
+		if _, col := outer.ExternalAliases[a]; col {
+			return true
+		}
+	}
+	for _, cq := range sub.CombinedQueries {
+		if subqueryHasOuterAliasCollision(cq, outer) {
+			return true
+		}
+	}
+	return false
+}
+
+func subqueryHasChangeCollision(sub *Query, changeMap map[string]string) bool {
+	if sub == nil || len(changeMap) == 0 {
+		return false
+	}
+	for oldA, newA := range changeMap {
+		if _, isInternal := sub.AliasMap[newA]; isInternal {
+			if _, renamedSelf := changeMap[newA]; !renamedSelf || oldA != newA {
+				return true
+			}
+		}
+	}
+	for _, cq := range sub.CombinedQueries {
+		if subqueryHasChangeCollision(cq, changeMap) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	if s.Query == nil {
 		return nil, dberr.NewFieldError("Subquery has nil Query", nil)
@@ -2134,23 +2173,12 @@ func (s *Subquery) ResolveExpression(outer *Query, allowJoins bool, reuse map[st
 	if outer != nil {
 		needsBump := sub.AliasPrefix == "" || sub.AliasPrefix == "T"
 		if !needsBump {
-			for a := range sub.AliasMap {
-				if _, col := outer.AliasMap[a]; col {
-					needsBump = true
-					break
-				}
-				if _, col := outer.ExternalAliases[a]; col {
-					needsBump = true
-					break
-				}
-			}
+			needsBump = subqueryHasOuterAliasCollision(sub, outer)
 		}
 		if needsBump {
 			sub.BumpPrefix(outer)
 		} else {
-			for outerAlias := range outer.AliasMap {
-				sub.ExternalAliases[outerAlias] = true
-			}
+			sub.addExternalAliasesFrom(outer)
 		}
 	}
 	// Resolve any pending OuterRef filters/expressions inside sub.
@@ -2183,15 +2211,7 @@ func (s *Subquery) RelabeledClone(changeMap map[string]string) Expression {
 		sub := s.Query.Clone()
 		// If changeMap introduces an alias that collides with an internal alias of sub,
 		// bump sub's own prefix first so external references aren't mixed with internal aliases.
-		collides := false
-		for oldA, newA := range changeMap {
-			if _, isInternal := sub.AliasMap[newA]; isInternal {
-				if _, renamedSelf := changeMap[newA]; !renamedSelf || oldA != newA {
-					collides = true
-					break
-				}
-			}
-		}
+		collides := subqueryHasChangeCollision(sub, changeMap)
 		if collides {
 			nextPrefix := "V"
 			if sub.AliasPrefix == "V" || (sub.AliasPrefix != "" && sub.AliasPrefix != "U" && sub.AliasPrefix != "T") {

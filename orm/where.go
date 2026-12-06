@@ -302,7 +302,10 @@ type NothingNode struct {
 func (n *NothingNode) ResolveExpression(*Query, bool, map[string]struct{}, bool, bool) (Expression, error) {
 	return n, nil
 }
-func (n *NothingNode) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
+func (n *NothingNode) AsSQL(c *SQLCompiler, _ backend.Backend) (string, []any, error) {
+	if c != nil && c.IgnoreEmptyElision {
+		return "0 = 1", nil, nil
+	}
 	return "", nil, dberr.ErrEmptyResultSet
 }
 func (n *NothingNode) RelabeledClone(map[string]string) Expression { return n }

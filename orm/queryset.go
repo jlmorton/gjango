@@ -731,6 +731,11 @@ func (qs *QuerySet[T]) AnnotateWithPositional(positional []Expression, annotatio
 
 // Alias attaches named Expression aliases usable in Filter/OrderBy without adding them to SELECT.
 func (qs *QuerySet[T]) Alias(aliases map[string]Expression) *QuerySet[T] {
+	if err := qs.checkNotCombined("alias"); err != nil {
+		cp := qs.clone()
+		cp.err = err
+		return cp
+	}
 	return qs.annotate(aliases, false)
 }
 
@@ -932,6 +937,10 @@ func (qs *QuerySet[T]) ExtraOpts(opts ExtraArgs) *QuerySet[T] {
 	if cp.err != nil {
 		return cp
 	}
+	if err := cp.checkNotCombined("extra"); err != nil {
+		cp.err = err
+		return cp
+	}
 	if len(opts.Select) > 0 {
 		keys := make([]string, 0, len(opts.Select))
 		for k := range opts.Select {
@@ -1089,14 +1098,15 @@ func (qs *QuerySet[T]) combineBoolean(connType types.Connector, other *QuerySet[
 		cp.err = other.err
 		return cp
 	}
-	if err := qs.checkNotCombined(connType.String()); err != nil {
-		cp := qs.clone()
-		cp.err = err
-		return cp
+	opSym := "|"
+	if connType == types.AND {
+		opSym = "&"
+	} else if connType == types.XOR {
+		opSym = "^"
 	}
-	if err := other.checkNotCombined(connType.String()); err != nil {
+	if (qs.query != nil && qs.query.Combinator != "") || (other.query != nil && other.query.Combinator != "") {
 		cp := qs.clone()
-		cp.err = err
+		cp.err = dberr.NewNotSupportedError(fmt.Sprintf("Cannot use %s operator with combined queryset.", opSym), nil)
 		return cp
 	}
 
@@ -1366,7 +1376,7 @@ func (qs *QuerySet[T]) Get(ctx context.Context, args ...any) (T, error) {
 		return zero, qs.err
 	}
 	if qs.query.Combinator != "" && len(args) > 0 {
-		return zero, dberr.NewNotSupportedError(fmt.Sprintf("Calling QuerySet.Get(...) with filters after %s() is not supported.", qs.query.Combinator), nil)
+		return zero, dberr.NewNotSupportedError(fmt.Sprintf("Calling QuerySet.get(...) with filters after %s() is not supported.", qs.query.Combinator), nil)
 	}
 	clone := qs.clone()
 	if len(args) > 0 {
@@ -2130,7 +2140,11 @@ func (qs *QuerySet[T]) ValuesQueryExpr(fields []string, exprs map[string]Express
 		}
 		sort.Strings(keys)
 		cp = cp.Annotate(exprs)
-		selFields = append(selFields, keys...)
+		for _, k := range keys {
+			if !containsString(selFields, k) {
+				selFields = append(selFields, k)
+			}
+		}
 	}
 	return newValuesQuerySet(cp.toModelQS(), selFields...)
 }
@@ -4092,7 +4106,11 @@ func (v *ValuesQuerySet) ValuesQueryExpr(fields []string, exprs map[string]Expre
 		}
 		sort.Strings(keys)
 		cp = cp.Annotate(exprs)
-		selFields = append(selFields, keys...)
+		for _, k := range keys {
+			if !containsString(selFields, k) {
+				selFields = append(selFields, k)
+			}
+		}
 	}
 	return cp.ValuesQuery(selFields...)
 }

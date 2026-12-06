@@ -1239,6 +1239,18 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		params = append(params, subParams...)
 		return fmt.Sprintf("%s IN %s", lhsSQL, subSQL), params, nil
 	}
+	if rhsExpr, ok := rhs.(Expression); ok {
+		lhsSQL, params, err := l.processLHS(compiler, b)
+		if err != nil {
+			return "", nil, err
+		}
+		rhsSQL, rhsParams, err := compiler.Compile(rhsExpr)
+		if err != nil {
+			return "", nil, err
+		}
+		params = append(params, rhsParams...)
+		return fmt.Sprintf("%s IN (%s)", lhsSQL, rhsSQL), params, nil
+	}
 
 	items, ok := sliceToAny(l.Rhs)
 	if !ok {

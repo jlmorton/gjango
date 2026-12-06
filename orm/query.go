@@ -476,7 +476,20 @@ func (q *Query) ResetRefcounts(toCounts map[string]int) {
 }
 
 // ChangeAliases renames aliases across AliasMap, Where, Select, Annotations, OrderBy, GroupBy.
+// ChangeAliases renames aliases throughout q and any combined queries according to changeMap.
 func (q *Query) ChangeAliases(changeMap map[string]string) {
+	if len(changeMap) == 0 {
+		return
+	}
+	q.changeAliasesSelf(changeMap)
+	for _, cq := range q.CombinedQueries {
+		if cq != nil {
+			cq.ChangeAliases(changeMap)
+		}
+	}
+}
+
+func (q *Query) changeAliasesSelf(changeMap map[string]string) {
 	if len(changeMap) == 0 {
 		return
 	}
@@ -540,6 +553,17 @@ func (q *Query) ChangeAliases(changeMap map[string]string) {
 	for i, g := range q.GroupBy {
 		q.GroupBy[i] = g.RelabeledClone(changeMap)
 	}
+	if len(q.ExternalAliases) > 0 {
+		newExt := make(map[string]bool, len(q.ExternalAliases))
+		for a, v := range q.ExternalAliases {
+			if mapped, ok := changeMap[a]; ok {
+				newExt[mapped] = v
+			} else {
+				newExt[a] = v
+			}
+		}
+		q.ExternalAliases = newExt
+	}
 }
 
 // BumpPrefix re-prefixes aliases in q to avoid colliding with outerQuery (e.g. "U0", "U1").
@@ -558,8 +582,18 @@ func (q *Query) BumpPrefix(outerQuery *Query, exclude ...map[string]struct{}) {
 		prefix = outerQuery.AliasPrefix + "U"
 	}
 	q.bumpPrefixWithName(prefix, excl)
+	q.addExternalAliasesFrom(outerQuery)
+}
+
+func (q *Query) addExternalAliasesFrom(outerQuery *Query) {
+	if q == nil || outerQuery == nil {
+		return
+	}
 	for outerAlias := range outerQuery.AliasMap {
 		q.ExternalAliases[outerAlias] = true
+	}
+	for _, cq := range q.CombinedQueries {
+		cq.addExternalAliasesFrom(outerQuery)
 	}
 }
 
@@ -574,7 +608,12 @@ func (q *Query) bumpPrefixWithName(prefix string, excl map[string]struct{}) {
 		}
 		changeMap[oldAlias] = fmt.Sprintf("%s%d", prefix, i)
 	}
-	q.ChangeAliases(changeMap)
+	q.changeAliasesSelf(changeMap)
+	for _, cq := range q.CombinedQueries {
+		if cq != nil {
+			cq.bumpPrefixWithName(prefix, excl)
+		}
+	}
 }
 
 // Combine merges rhs's WHERE clause, joins, annotations, and ordering into q using conn
@@ -744,6 +783,18 @@ func (q *Query) ResolveDeferredOuterRefs() error {
 				return err
 			}
 			q.OrderBy[i] = res
+		}
+	}
+	for _, cq := range q.CombinedQueries {
+		if cq == nil {
+			continue
+		}
+		cq.OuterQuery = q.OuterQuery
+		for a, v := range q.ExternalAliases {
+			cq.ExternalAliases[a] = v
+		}
+		if err := cq.ResolveDeferredOuterRefs(); err != nil {
+			return err
 		}
 	}
 	return nil
