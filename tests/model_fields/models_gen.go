@@ -5704,7 +5704,7 @@ var GeneratedModelUniqueConstraintMeta = &orm.ModelMeta{
 		orm.NewGeneratedField("a_squared", orm.NewRawSQL("(\"a\" * \"a\")", nil), orm.NewBigIntegerField(""), true, orm.WithBlank()),
 	},
 	Constraints: []orm.ConstraintDef{
-		orm.UniqueConstraintExpr("Generated model unique constraint a", []orm.Expression{orm.NewRawSQL("F(a)", nil)}),
+		orm.UniqueConstraintExpr("Generated model unique constraint a", []orm.Expression{orm.F("a")}),
 	},
 	New: func() orm.Model { return NewGeneratedModelUniqueConstraint() },
 }
@@ -5846,7 +5846,7 @@ var GeneratedModelUniqueConstraintVirtualMeta = &orm.ModelMeta{
 		orm.NewGeneratedField("a_squared", orm.NewRawSQL("(\"a\" * \"a\")", nil), orm.NewBigIntegerField(""), false, orm.WithBlank()),
 	},
 	Constraints: []orm.ConstraintDef{
-		orm.UniqueConstraintExpr("Generated model unique constraint virtual a", []orm.Expression{orm.NewRawSQL("F(a)", nil)}),
+		orm.UniqueConstraintExpr("Generated model unique constraint virtual a", []orm.Expression{orm.F("a")}),
 	},
 	New: func() orm.Model { return NewGeneratedModelUniqueConstraintVirtual() },
 }
