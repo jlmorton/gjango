@@ -355,6 +355,7 @@ func (qs *QuerySet[T]) RawQuery() *Query             { return qs.query }
 func (qs *QuerySet[T]) DB() *conn.DB                 { db, _ := qs.resolveDB(); return db }
 func (qs *QuerySet[T]) Err() error                   { return qs.err }
 func (qs *QuerySet[T]) HasResultCache() bool         { return qs != nil && qs.hasResultCache }
+func (qs *QuerySet[T]) Ordered() bool                { return qs != nil && qs.query != nil && qs.query.HasOrdering() }
 func (qs *QuerySet[T]) PrefetchLookups() []*PrefetchSpec { return qs.prefetchLookups }
 func (qs *QuerySet[T]) CloneAny() AnyQuerySet        { return qs.clone() }
 func (qs *QuerySet[T]) FilterAny(args ...any) AnyQuerySet {
@@ -954,6 +955,10 @@ func (qs *QuerySet[T]) ExtraOpts(opts ExtraArgs) *QuerySet[T] {
 		sort.Strings(keys)
 		paramIdx := 0
 		for _, k := range keys {
+			if err := checkAlias(k); err != nil {
+				cp.err = err
+				return cp
+			}
 			sqlExpr := opts.Select[k]
 			nPh := strings.Count(sqlExpr, "?")
 			var itemParams []any
@@ -3977,6 +3982,7 @@ func (v *ValuesQuerySet) clone() *ValuesQuerySet {
 func (v *ValuesQuerySet) All() *ValuesQuerySet { return v.clone() }
 func (v *ValuesQuerySet) RawQuery() *Query   { return v.base.query }
 func (v *ValuesQuerySet) Err() error         { return v.base.err }
+func (v *ValuesQuerySet) Ordered() bool      { return v != nil && v.base.Ordered() }
 func (v *ValuesQuerySet) InBulk(_ context.Context, _ []any, _ ...string) (map[any]Model, error) {
 	return nil, dberr.NewFieldError("in_bulk() cannot be used with values() or values_list().", nil)
 }
@@ -4014,6 +4020,20 @@ func (v *ValuesQuerySet) SelectRelated(_ ...string) *ValuesQuerySet {
 	cp := v.clone()
 	if cp.base.err == nil {
 		cp.base.err = dberr.NewFieldError("Cannot call select_related() after .values() or .values_list()", nil)
+	}
+	return cp
+}
+func (v *ValuesQuerySet) Only(_ ...string) *ValuesQuerySet {
+	cp := v.clone()
+	if cp.base.err == nil {
+		cp.base.err = dberr.NewFieldError("Cannot call only() after .values() or .values_list()", nil)
+	}
+	return cp
+}
+func (v *ValuesQuerySet) Defer(_ ...string) *ValuesQuerySet {
+	cp := v.clone()
+	if cp.base.err == nil {
+		cp.base.err = dberr.NewFieldError("Cannot call defer() after .values() or .values_list()", nil)
 	}
 	return cp
 }

@@ -809,6 +809,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 		result = append(result, item)
 	}
 
+	probe := NewSQLCompiler(c.Query, c.Backend)
 	if isExtraOrderBy {
 		qn := c.Backend.Operations().QuoteName
 		for _, item := range rawOrdering {
@@ -827,30 +828,36 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if q.Reversed {
 				desc = !desc
 			}
-			dir := "ASC"
-			if desc {
-				dir = "DESC"
-			}
-			var colSQL string
-			if _, isExtra := q.ExtraSelect[name]; isExtra {
-				colSQL = qn(name)
-			} else if dot := strings.IndexByte(name, '.'); dot > 0 {
-				colSQL = qn(name[:dot]) + "." + qn(name[dot+1:])
+			var raw *RawSQL
+			if es, isExtra := q.ExtraSelect[name]; isExtra && q.ValuesMode && !containsString(q.ValuesSelect, name) && !q.Distinct {
+				raw = NewRawSQL(es.SQL, es.Params)
 			} else {
-				colSQL = qn(name)
+				var colSQL string
+				if isExtra {
+					colSQL = qn(name)
+				} else if dot := strings.IndexByte(name, '.'); dot > 0 {
+					colSQL = qn(name[:dot]) + "." + qn(name[dot+1:])
+				} else {
+					colSQL = qn(name)
+				}
+				raw = NewRawSQL(colSQL, nil)
 			}
-			raw := NewRawSQL(colSQL, nil)
 			ob := NewOrderBy(raw, desc)
+			sqlStr, params, err := probe.Compile(ob)
+			if err != nil {
+				return nil, err
+			}
 			appendItem(OrderByItem{
 				Expr:       ob,
-				SQL:        fmt.Sprintf("%s %s", colSQL, dir),
+				RawExpr:    F(name),
+				SQL:        sqlStr,
+				Params:     params,
 				Descending: desc,
 			})
 		}
 		return result, nil
 	}
 
-	probe := NewSQLCompiler(c.Query, c.Backend)
 	for _, item := range rawOrdering {
 		switch v := item.(type) {
 		case string:
@@ -1090,10 +1097,28 @@ func (c *SQLCompiler) findOrderingName(
 		return []*OrderBy{nil}, nil
 	}
 
+	existingInner := make(map[string]struct{})
+	for a, entry := range q.AliasMap {
+		if entry.GetJoinType() == types.INNER && q.AliasRefcount[a] > 0 {
+			existingInner[a] = struct{}{}
+		}
+	}
 	parts := strings.Split(name, LookupSep)
 	joinInfo, err := q.SetupJoins(parts, opts, alias, nil, true)
 	if err != nil {
 		return nil, err
+	}
+
+	promoteNew := func(joins []string) {
+		var toPromote []string
+		for _, a := range joins {
+			if _, wasInner := existingInner[a]; !wasInner {
+				toPromote = append(toPromote, a)
+			}
+		}
+		if len(toPromote) > 0 {
+			q.PromoteJoins(toPromote)
+		}
 	}
 
 	// If ordering directly by a relation field name (e.g. "author", not "author_id" or "pk"),
@@ -1112,7 +1137,7 @@ func (c *SQLCompiler) findOrderingName(
 					targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
 					// Promote relation joins to LEFT OUTER if nullable so NULL FKs aren't dropped.
 					if len(joinInfo.Joins) > 1 {
-						q.PromoteJoins(joinInfo.Joins[1:])
+						promoteNew(joinInfo.Joins[1:])
 					}
 					var out []*OrderBy
 					if len(targetMeta.Ordering) > 0 {
@@ -1132,7 +1157,7 @@ func (c *SQLCompiler) findOrderingName(
 
 	targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
 	if len(joinList) > 1 {
-		q.PromoteJoins(joinList[1:])
+		promoteNew(joinList[1:])
 	}
 	if len(targets) == 0 {
 		return nil, dberr.NewFieldError(fmt.Sprintf("ordering %q resolved to no target columns", name), nil)

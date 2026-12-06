@@ -408,21 +408,16 @@ func (q *Query) CountActiveTables() int {
 // when nullable or when parent is already LOUTER.
 func (q *Query) PromoteJoins(aliases []string) {
 	queue := append([]string(nil), aliases...)
-	seen := make(map[string]struct{})
 	for len(queue) > 0 {
 		alias := queue[0]
 		queue = queue[1:]
-		if _, ok := seen[alias]; ok {
-			continue
-		}
-		seen[alias] = struct{}{}
 
 		entry, ok := q.AliasMap[alias]
 		if !ok || entry.GetJoinType() == "" {
 			continue
 		}
 		j, ok := entry.(*Join)
-		if !ok {
+		if !ok || j.JoinType == types.LOUTER {
 			continue
 		}
 		parentLouter := false
@@ -431,7 +426,7 @@ func (q *Query) PromoteJoins(aliases []string) {
 				parentLouter = true
 			}
 		}
-		if (j.Nullable || parentLouter) && j.JoinType != types.LOUTER {
+		if j.Nullable || parentLouter {
 			q.AliasMap[alias] = j.Promote()
 			for _, candidateAlias := range q.AliasOrder {
 				if cand, ok := q.AliasMap[candidateAlias]; ok && cand.GetParentAlias() == alias {
@@ -1414,6 +1409,11 @@ func (q *Query) buildLookupWithField(lookups []string, lhs Expression, initialFi
 		} else if okSub {
 			rhs = sqRhs
 		}
+		if stepField != nil && stepField.IsRelation() {
+			if err := validateSavedRelationRHS(lookupName, rhs); err != nil {
+				return nil, err
+			}
+		}
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
 			if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); ok && canNone.CanUseNoneAsRHS() {
@@ -1443,6 +1443,11 @@ func (q *Query) buildLookupWithField(lookups []string, lhs Expression, initialFi
 		if !okExact || ctor == nil {
 			return nil, unsupportedLookupError(curLHS, nil, []string{"exact"}, "exact", false)
 		}
+		if stepField != nil && stepField.IsRelation() {
+			if err := validateSavedRelationRHS(lookupName, rhs); err != nil {
+				return nil, err
+			}
+		}
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
 			if canNone, ok := l.(interface{ CanUseNoneAsRHS() bool }); ok && canNone.CanUseNoneAsRHS() {
@@ -1453,6 +1458,25 @@ func (q *Query) buildLookupWithField(lookups []string, lhs Expression, initialFi
 		return l, nil
 	}
 	return nil, unsupportedLookupError(curLHS, stepField, []string{lookupName}, lookupName, isRevRel && isFirstStep)
+}
+
+func validateSavedRelationRHS(lookupName string, rhs any) error {
+	if lookupName == "exact" || lookupName == "isnull" {
+		if m, ok := rhs.(Model); ok && !isNilModel(m) && !isModelPKSet(m, m.ModelMeta()) {
+			return dberr.NewFieldError("Model instances passed to related filters must be saved.", nil)
+		}
+		return nil
+	}
+	if lookupName == "in" {
+		if items, ok := sliceToAny(rhs); ok {
+			for _, it := range items {
+				if m, ok := it.(Model); ok && !isNilModel(m) && !isModelPKSet(m, m.ModelMeta()) {
+					return dberr.NewFieldError("Model instances passed to related filters must be saved.", nil)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func resolveSubqueryRHS(q *Query, lookupName string, rhs any) (Expression, bool, error) {
@@ -1786,7 +1810,7 @@ func (q *Query) buildFilterQ(
 			return nil, nil, err
 		}
 		jp.AddVotes(neededInner)
-		if childClause != nil && (len(childClause.Children) > 0 || childClause.Negated) {
+		if childClause != nil && len(childClause.Children) > 0 {
 			targetClause.Add(childClause, conn)
 		}
 	}
@@ -2977,24 +3001,31 @@ func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *t
 	} else if dq.Config != nil {
 		tzName = dq.Config.TZName()
 	}
+	resolvedFieldExpr, err := F(fieldName).ResolveExpression(dq, true, nil, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if outF, fErr := resolvedFieldExpr.GetOutputField(); fErr == nil && outF != nil {
+		name := outF.Name()
+		if name == "" {
+			name = fieldName
+		}
+		it := outF.InternalType()
+		if isDatetime {
+			if it == "DateField" {
+				return nil, dberr.NewFieldError(fmt.Sprintf("Cannot truncate DateField '%s' to DateTimeField", name), nil)
+			}
+			if it != "DateTimeField" {
+				return nil, dberr.NewFieldError(fmt.Sprintf("'%s' isn't a DateField, TimeField, or DateTimeField.", name), nil)
+			}
+		} else if it != "DateField" && it != "DateTimeField" {
+			return nil, dberr.NewFieldError(fmt.Sprintf("'%s' isn't a DateField, TimeField, or DateTimeField.", name), nil)
+		}
+	}
 	truncFunc := newDateTruncFunc(F(fieldName), kind, isDatetime, tzName)
 
 	if err := dq.AddAnnotation("datefield", truncFunc); err != nil {
 		return nil, err
-	}
-	if isDatetime {
-		if ann, ok := dq.Annotations["datefield"]; ok {
-			srcs := ann.GetSourceExpressions()
-			if len(srcs) > 0 && srcs[0] != nil {
-				if outF, err := srcs[0].GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DateField" {
-					name := outF.Name()
-					if name == "" {
-						name = fieldName
-					}
-					return nil, dberr.NewFieldError(fmt.Sprintf("Cannot truncate DateField '%s' to DateTimeField", name), nil)
-				}
-			}
-		}
 	}
 	if err := dq.AddFilter(fieldName+LookupSep+"isnull", false); err != nil {
 		return nil, err
