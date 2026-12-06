@@ -570,7 +570,7 @@ func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 		qs.prefetchDone = true
 		return qs
 	}
-	return qs.Filter(m.coreFilters)
+	return qs.nextIsSticky().Filter(m.coreFilters)
 }
 
 func (m *ManyRelatedManager) All() *QuerySet[Model]                  { return m.GetQuerySet() }

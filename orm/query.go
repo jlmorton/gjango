@@ -74,6 +74,7 @@ type Query struct {
 	OuterQuery         *Query
 	BaseTable          string
 	UsingAlias         string
+	FilterIsSticky     bool
 }
 
 // NewQuery creates a new Query rooted at model meta.
@@ -201,6 +202,20 @@ func (q *Query) Clone() *Query {
 		cp.CombinedQueries[i] = cq.Clone()
 	}
 	return &cp
+}
+
+// Chain returns a cloned Query ready for a chained QuerySet operation, clearing
+// UsedAliases unless FilterIsSticky is set.
+func (q *Query) Chain() *Query {
+	if q == nil {
+		return nil
+	}
+	obj := q.Clone()
+	if !obj.FilterIsSticky {
+		obj.UsedAliases = make(map[string]struct{})
+	}
+	obj.FilterIsSticky = false
+	return obj
 }
 
 func cloneSelectRelatedMap(m map[string]any) map[string]any {
@@ -1402,10 +1417,10 @@ func (q *Query) AddQ(qObj *QNode) error {
 			existingInner[alias] = struct{}{}
 		}
 	}
-	canReuse := make(map[string]struct{}, len(q.UsedAliases))
-	for a := range q.UsedAliases {
-		canReuse[a] = struct{}{}
+	if q.UsedAliases == nil {
+		q.UsedAliases = make(map[string]struct{})
 	}
+	canReuse := q.UsedAliases
 	clause, _, err := q.buildFilterQ(qObj, false, false, canReuse, true, true, true, false, true)
 	if err != nil {
 		return err
