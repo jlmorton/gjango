@@ -738,3 +738,139 @@ func TestCrossAppFK(t *testing.T) {
 	}
 	runTempGoTest(t, outDir)
 }
+
+func TestArrayFieldVirtualFieldsAndDefaultCoercions(t *testing.T) {
+	maxLen := 32
+	maxDig := 10
+	decPlaces := 2
+
+	schema := &ir.SchemaIR{
+		Version:       ir.SchemaVersion,
+		DjangoVersion: "5.2",
+		Apps: []ir.AppIR{
+			{
+				Label: "compat",
+				Name:  "compat",
+				Models: []ir.ModelIR{
+					{
+						AppLabel:   "compat",
+						ModelName:  "record",
+						ObjectName: "Record",
+						DBTable:    "compat_record",
+						Managed:    true,
+						PKField:    "id",
+						Fields: []ir.FieldIR{
+							{Name: "id", Attname: "id", Column: "id", InternalType: "AutoField", GoTypeHint: "int32", PrimaryKey: true, AutoCreated: true, Unique: true},
+							// Virtual fields (GenericForeignKey, GenericRelation) should be omitted from struct & LocalFields.
+							{Name: "content_object", Attname: "content_object", Column: "", FieldClass: "django.contrib.contenttypes.fields.GenericForeignKey", InternalType: "GenericForeignKey", Virtual: true},
+							{Name: "rel_items", Attname: "rel_items", Column: "", FieldClass: "django.contrib.contenttypes.fields.GenericRelation", InternalType: "ManyToManyField", Virtual: true, Relation: &ir.RelationIR{Kind: "generic_relation", TargetApp: "compat", TargetModel: "record"}},
+							// ArrayField with builtin list default & null int array
+							{
+								Name:                "tags",
+								Attname:             "tags",
+								Column:              "tags",
+								FieldClass:          "django.contrib.postgres.fields.array.ArrayField",
+								InternalType:        "ArrayField",
+								GoTypeHint:          "[]string",
+								HasDefault:          true,
+								DefaultIsCallable:   true,
+								DefaultCallableName: "builtins.list",
+								BaseField:           &ir.FieldIR{InternalType: "CharField", GoTypeHint: "string", MaxLength: &maxLen},
+							},
+							{
+								Name:         "scores",
+								Attname:      "scores",
+								Column:       "scores",
+								FieldClass:   "django.contrib.postgres.fields.array.ArrayField",
+								InternalType: "ArrayField",
+								GoTypeHint:   "[]int32",
+								Null:         true,
+								BaseField:    &ir.FieldIR{InternalType: "IntegerField", GoTypeHint: "int32"},
+							},
+							// JSONField with builtins.dict default
+							{Name: "meta", Attname: "meta", Column: "meta", InternalType: "JSONField", GoTypeHint: "json.RawMessage", HasDefault: true, DefaultIsCallable: true, DefaultCallableName: "builtins.dict"},
+							// Coerced / mismatched static defaults that appear in real Django codebases
+							{Name: "amount", Attname: "amount", Column: "amount", InternalType: "DecimalField", GoTypeHint: "decimal.Decimal", MaxDigits: &maxDig, DecimalPlaces: &decPlaces, HasDefault: true, Default: &ir.DefaultIR{Kind: "int", Value: float64(0)}},
+							{Name: "ratio", Attname: "ratio", Column: "ratio", InternalType: "DecimalField", GoTypeHint: "decimal.Decimal", MaxDigits: &maxDig, DecimalPlaces: &decPlaces, Null: true, HasDefault: true, Default: &ir.DefaultIR{Kind: "float", Value: float64(1.5)}},
+							{Name: "code", Attname: "code", Column: "code", InternalType: "CharField", GoTypeHint: "string", MaxLength: &maxLen, HasDefault: true, Default: &ir.DefaultIR{Kind: "int", Value: float64(48)}},
+							{Name: "channels", Attname: "channels", Column: "channels", InternalType: "CharField", GoTypeHint: "string", MaxLength: &maxLen, HasDefault: true, Default: &ir.DefaultIR{Kind: "json", Value: []any{"sms", "email"}}},
+							{Name: "weird_dt", Attname: "weird_dt", Column: "weird_dt", InternalType: "DateTimeField", GoTypeHint: "time.Time", Null: true, HasDefault: true, Default: &ir.DefaultIR{Kind: "bool", Value: false}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	outDir := t.TempDir()
+	files, err := codegen.GenerateFiles(schema, codegen.Options{OutDir: outDir, SinglePackage: true})
+	if err != nil {
+		t.Fatalf("GenerateFiles: %v", err)
+	}
+	assertAllGofmt(t, files)
+	if _, err := codegen.Generate(schema, codegen.Options{OutDir: outDir, SinglePackage: true}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	compatTest := `package compat
+
+import (
+	"context"
+	"testing"
+
+	"github.com/go-django-orm/go-django-orm/db/backends/sqlite3"
+	"github.com/go-django-orm/go-django-orm/db/conn"
+	"github.com/go-django-orm/go-django-orm/orm"
+)
+
+func TestCompatGenerated(t *testing.T) {
+	reg := orm.NewRegistry()
+	if err := RegisterModels(reg); err != nil {
+		t.Fatalf("RegisterModels: %v", err)
+	}
+	if _, err := RecordMeta.GetField("content_object"); err == nil {
+		t.Fatalf("virtual GenericForeignKey should not be in LocalFields")
+	}
+	if _, err := RecordMeta.GetField("rel_items"); err == nil {
+		t.Fatalf("virtual GenericRelation should not be in LocalFields")
+	}
+
+	r := NewRecord()
+	if r.Tags == nil || len(r.Tags) != 0 {
+		t.Fatalf("expected non-nil empty []string from builtins.list default, got %#v", r.Tags)
+	}
+	if r.Meta == nil {
+		t.Fatalf("expected non-nil map from builtins.dict default")
+	}
+	if r.Code != "48" || r.Amount.String() != "0" || !r.Ratio.Valid || r.Ratio.V.String() != "1.5" {
+		t.Fatalf("unexpected coerced defaults: code=%q amount=%s ratio=%+v", r.Code, r.Amount.String(), r.Ratio)
+	}
+	r.Tags = []string{"alpha", "beta"}
+
+	b := sqlite3.New()
+	db, err := conn.Open("default", b, ":memory:")
+	if err != nil {
+		t.Fatalf("conn.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	if err := orm.CreateSchema(ctx, db, reg); err != nil {
+		t.Fatalf("CreateSchema: %v", err)
+	}
+	if err := r.Save(ctx, db); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := RecordObjects(db).Get(ctx, orm.KV{"id": r.ID})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if len(got.Tags) != 2 || got.Tags[0] != "alpha" || got.Tags[1] != "beta" {
+		t.Fatalf("unexpected round-tripped tags: %#v", got.Tags)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(outDir, "compat_test.go"), []byte(compatTest), 0o644); err != nil {
+		t.Fatalf("write compat_test.go: %v", err)
+	}
+	runTempGoTest(t, outDir)
+}
