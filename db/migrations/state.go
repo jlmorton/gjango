@@ -128,6 +128,7 @@ type FieldState struct {
 	GeneratedSQL        string
 	GeneratedPersist    bool
 	BaseField           *FieldState
+	CompositeFields     []string
 	Choices             []orm.Choice
 	Relation            *RelationState
 	ORMField            orm.Field // optional cached/source orm.Field
@@ -237,6 +238,7 @@ func (f FieldState) Clone() FieldState {
 		bf := f.BaseField.Clone()
 		cp.BaseField = &bf
 	}
+	cp.CompositeFields = append([]string(nil), f.CompositeFields...)
 	if len(f.Choices) > 0 {
 		cp.Choices = append([]orm.Choice(nil), f.Choices...)
 	}
@@ -1209,6 +1211,15 @@ func (idx IndexState) ToIndexSpec(model *ModelState, b backend.Backend) (backend
 		}
 		spec.Include = append(spec.Include, col)
 	}
+	if spec.Where == "" && idx.Condition != nil && model != nil && b != nil {
+		if m, err := model.ToORMModelMeta(nil); err == nil {
+			if wSQL, err := orm.CompileDDLWhere(b, m, idx.Condition); err == nil {
+				spec.Where = wSQL
+			} else {
+				return spec, err
+			}
+		}
+	}
 	if spec.Name == "" && tableName != "" && len(spec.Columns) > 0 {
 		spec.Name = defaultIndexName(tableName, spec.Columns, spec.Orders, b)
 	}
@@ -1352,13 +1363,102 @@ func (c ConstraintState) Equal(other ConstraintState) bool {
 		c.ViolationErrorMessage == other.ViolationErrorMessage
 }
 
+// IsUniqueIndex reports whether this ConstraintState is emitted as a UNIQUE INDEX
+// rather than an ALTER TABLE ADD CONSTRAINT (i.e., partial or expression-based UniqueConstraint).
+func (c ConstraintState) IsUniqueIndex() bool {
+	return c.Kind == backend.ConstraintUnique &&
+		(c.Condition != nil || c.ConditionSQL != "" || len(c.Expressions) > 0)
+}
+
+// SupportsOnBackend reports whether backend features support this constraint.
+func (c ConstraintState) SupportsOnBackend(b backend.Backend) bool {
+	if b == nil || b.Features() == nil {
+		return true
+	}
+	f := b.Features()
+	if c.NullsDistinct != nil && !f.SupportsNullsDistinctUniqueConstraints() {
+		return false
+	}
+	if len(c.Expressions) > 0 && !f.SupportsExpressionIndexes() {
+		return false
+	}
+	if (c.Condition != nil || c.ConditionSQL != "") && !f.SupportsPartialIndexes() {
+		return false
+	}
+	if len(c.Include) > 0 && !f.SupportsCoveringIndexes() {
+		return false
+	}
+	if c.Deferrable != "" && !f.SupportsDeferrableUniqueConstraints() {
+		return false
+	}
+	return true
+}
+
+// ToUniqueIndexSpec converts a partial/functional UniqueConstraint into a backend.IndexSpec.
+func (c ConstraintState) ToUniqueIndexSpec(model *ModelState, b backend.Backend) (backend.IndexSpec, error) {
+	tableName := ""
+	if model != nil {
+		tableName = model.EffectiveDBTable()
+	}
+	condSQL := c.ConditionSQL
+	if condSQL == "" && c.Condition != nil && model != nil && b != nil {
+		if m, err := model.ToORMModelMeta(nil); err == nil {
+			w, err := orm.CompileDDLWhere(b, m, c.Condition)
+			if err != nil {
+				return backend.IndexSpec{}, err
+			}
+			condSQL = w
+		}
+	}
+	spec := backend.IndexSpec{
+		Name:        c.Name,
+		Table:       tableName,
+		Columns:     append([]string(nil), c.Columns...),
+		Unique:      true,
+		Where:       condSQL,
+		Expressions: append([]string(nil), c.Expressions...),
+		OpClasses:   append([]string(nil), c.OpClasses...),
+	}
+	if len(spec.Columns) == 0 && len(c.Fields) > 0 {
+		for _, fname := range c.Fields {
+			col := fname
+			if model != nil {
+				if fs, ok := model.GetField(fname); ok {
+					col = fs.EffectiveColumn()
+				}
+			}
+			spec.Columns = append(spec.Columns, col)
+		}
+	}
+	for _, inc := range c.Include {
+		col := inc
+		if model != nil {
+			if fs, ok := model.GetField(inc); ok {
+				col = fs.EffectiveColumn()
+			}
+		}
+		spec.Include = append(spec.Include, col)
+	}
+	return spec, nil
+}
+
 // ToConstraintSpec converts ConstraintState into a backend.ConstraintSpec for DDL execution.
 func (c ConstraintState) ToConstraintSpec(model *ModelState, b backend.Backend) (backend.ConstraintSpec, error) {
+	checkSQL := c.CheckSQL
+	if checkSQL == "" && c.Check != nil && model != nil && b != nil {
+		if m, err := model.ToORMModelMeta(nil); err == nil {
+			compiled, err := orm.CompileDDLWhere(b, m, c.Check)
+			if err != nil {
+				return backend.ConstraintSpec{}, err
+			}
+			checkSQL = compiled
+		}
+	}
 	spec := backend.ConstraintSpec{
 		Name:                  c.Name,
 		Type:                  c.Kind,
 		Columns:               append([]string(nil), c.Columns...),
-		CheckSQL:              c.CheckSQL,
+		CheckSQL:              checkSQL,
 		Deferrable:            c.Deferrable,
 		NullsDistinct:         c.NullsDistinct,
 		ViolationErrorMessage: c.ViolationErrorMessage,
@@ -1567,6 +1667,9 @@ func NewModelState(appLabel, name string, fields []FieldState, opts ModelOptions
 	}
 	for i, f := range fields {
 		ms.Fields[i] = f.Clone()
+		if f.Type == "CompositePrimaryKey" && len(f.CompositeFields) > 0 {
+			ms.CompositePKFields = append([]string(nil), f.CompositeFields...)
+		}
 	}
 	return ms
 }
@@ -1843,6 +1946,17 @@ func (m *ModelState) ToTableSpec(state *ProjectState, b backend.Backend) (backen
 	}
 
 	for _, c := range m.Options.Constraints {
+		if !c.SupportsOnBackend(b) {
+			continue
+		}
+		if c.IsUniqueIndex() {
+			is, err := c.ToUniqueIndexSpec(m, b)
+			if err != nil {
+				return spec, err
+			}
+			spec.Indexes = append(spec.Indexes, is)
+			continue
+		}
 		cs, err := c.ToConstraintSpec(m, b)
 		if err != nil {
 			return spec, err
@@ -1914,7 +2028,7 @@ func (m *ModelState) ImplicitM2MTableSpecs(state *ProjectState, b backend.Backen
 func implicitM2MTableSpec(state *ProjectState, source *ModelState, f FieldState, b backend.Backend) (backend.TableSpec, error) {
 	tableName := f.Relation.DBTable
 	if tableName == "" {
-		tableName = source.EffectiveDBTable() + "_" + f.Name
+		tableName = truncateName(b, source.EffectiveDBTable()+"_"+f.Name)
 	}
 
 	targetKey, ok := f.ResolvedTargetKey(source.AppLabel, source.Name)
@@ -1925,24 +2039,36 @@ func implicitM2MTableSpec(state *ProjectState, source *ModelState, f FieldState,
 
 	fromCol := source.NameLower + "_id"
 	toCol := targetKey.Model + "_id"
-	if target != nil && target.Key() == source.Key() {
+	if strings.EqualFold(targetKey.Model, source.NameLower) {
 		fromCol = "from_" + source.NameLower + "_id"
-		toCol = "to_" + target.NameLower + "_id"
+		toCol = "to_" + targetKey.Model + "_id"
 	} else if toCol == "_id" {
 		toCol = f.Name + "_id"
 	}
 
 	fromType := "IntegerField"
+	var fromMaxLen, fromMaxDigits, fromDecPlaces int
+	var fromCollation string
 	if pk := source.PrimaryKeyField(); pk != nil {
 		fromType = relTargetColumnType(pk.Type)
+		fromMaxLen = pk.MaxLength
+		fromMaxDigits = pk.MaxDigits
+		fromDecPlaces = pk.DecimalPlaces
+		fromCollation = pk.DBCollation
 	}
 	toType := "IntegerField"
+	var toMaxLen, toMaxDigits, toDecPlaces int
+	var toCollation string
 	toTable := ""
 	toTargetCol := "id"
 	if target != nil {
 		toTable = target.EffectiveDBTable()
 		if pk := target.PrimaryKeyField(); pk != nil {
 			toType = relTargetColumnType(pk.Type)
+			toMaxLen = pk.MaxLength
+			toMaxDigits = pk.MaxDigits
+			toDecPlaces = pk.DecimalPlaces
+			toCollation = pk.DBCollation
 			toTargetCol = pk.EffectiveColumn()
 		}
 	}
@@ -1953,9 +2079,13 @@ func implicitM2MTableSpec(state *ProjectState, source *ModelState, f FieldState,
 
 	dbCon := f.Relation.HasDBConstraint()
 	fromSpec := backend.ColumnSpec{
-		Name:     fromCol,
-		Type:     fromType,
-		Nullable: false,
+		Name:          fromCol,
+		Type:          fromType,
+		MaxLength:     fromMaxLen,
+		MaxDigits:     fromMaxDigits,
+		DecimalPlaces: fromDecPlaces,
+		Collation:     fromCollation,
+		Nullable:      false,
 		References: &backend.ForeignKeySpec{
 			ToTable:          source.EffectiveDBTable(),
 			ToColumn:         fromTargetCol,
@@ -1964,9 +2094,13 @@ func implicitM2MTableSpec(state *ProjectState, source *ModelState, f FieldState,
 		},
 	}
 	toSpec := backend.ColumnSpec{
-		Name:     toCol,
-		Type:     toType,
-		Nullable: false,
+		Name:          toCol,
+		Type:          toType,
+		MaxLength:     toMaxLen,
+		MaxDigits:     toMaxDigits,
+		DecimalPlaces: toDecPlaces,
+		Collation:     toCollation,
+		Nullable:      false,
 	}
 	if toTable != "" {
 		toSpec.References = &backend.ForeignKeySpec{
@@ -2855,6 +2989,9 @@ func (s *ProjectState) AddField(appLabel, modelName string, field FieldState, pr
 		f.ORMField = nil
 	}
 	ms.SetField(f)
+	if f.Type == "CompositePrimaryKey" && len(f.CompositeFields) > 0 {
+		ms.CompositePKFields = append([]string(nil), f.CompositeFields...)
+	}
 	s.ClearAppsCache()
 	return nil
 }
@@ -2865,8 +3002,12 @@ func (s *ProjectState) RemoveField(appLabel, modelName, fieldName string) error 
 	if !ok {
 		return dberr.NewFieldError(fmt.Sprintf("model %s.%s not found in ProjectState", appLabel, modelName), nil)
 	}
-	if _, removed := ms.RemoveField(fieldName); !removed {
+	removedField, removed := ms.RemoveField(fieldName)
+	if !removed {
 		return dberr.NewFieldError(fmt.Sprintf("field %s.%s.%s not found in ProjectState", appLabel, modelName, fieldName), nil)
+	}
+	if removedField.Type == "CompositePrimaryKey" {
+		ms.CompositePKFields = nil
 	}
 	s.ClearAppsCache()
 	return nil
@@ -2914,7 +3055,6 @@ func (s *ProjectState) RenameField(appLabel, modelName, oldName, newName string)
 		if ms.Fields[i].Name == oldName {
 			f := &ms.Fields[i]
 			oldAtt := f.EffectiveAttname()
-			oldCol := f.EffectiveColumn()
 			f.Name = newName
 			if f.Attname == "" || f.Attname == oldAtt {
 				if f.Type == "ForeignKey" || f.Type == "OneToOneField" ||
@@ -2924,7 +3064,7 @@ func (s *ProjectState) RenameField(appLabel, modelName, oldName, newName string)
 					f.Attname = newName
 				}
 			}
-			if f.Column == "" || f.Column == oldCol {
+			if f.Column == "" || f.Column == oldAtt {
 				f.Column = f.Attname
 			}
 			f.ORMField = nil

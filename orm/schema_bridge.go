@@ -370,6 +370,11 @@ func hasMatchingOuterParens(s string) bool {
 	return depth == 0
 }
 
+// CompileDDLWhere compiles a QNode condition into a DDL WHERE/CHECK SQL string.
+func CompileDDLWhere(b backend.Backend, meta *ModelMeta, qNode *QNode) (string, error) {
+	return compileDDLWhere(b, meta, qNode)
+}
+
 func compileDDLWhere(b backend.Backend, meta *ModelMeta, qNode *QNode) (string, error) {
 	q := NewQuery(meta)
 	q.AliasCols = false

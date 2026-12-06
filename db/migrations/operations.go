@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/jlmorton/gjango/db/backend"
@@ -47,6 +48,8 @@ type MigrationSchemaEditor struct {
 	atomicMigration bool
 	routers         []DatabaseRouter
 	deferredSQL     []func(context.Context) error
+	CollectSQL      bool
+	CollectedSQL    []string
 }
 
 var _ backend.SchemaEditor = (*MigrationSchemaEditor)(nil)
@@ -126,8 +129,18 @@ func (m *MigrationSchemaEditor) QuoteValue(val any) (string, error) {
 	return m.editor.QuoteValue(val)
 }
 
-// Execute executes raw SQL against the underlying conn.DB.
+// Execute executes raw SQL against the underlying conn.DB (or appends to CollectedSQL when CollectSQL is true).
 func (m *MigrationSchemaEditor) Execute(ctx context.Context, query string, args ...any) error {
+	if m.CollectSQL {
+		stmt := strings.TrimSpace(query)
+		if stmt != "" && !strings.HasSuffix(stmt, ";") {
+			stmt += ";"
+		}
+		if stmt != "" {
+			m.CollectedSQL = append(m.CollectedSQL, stmt)
+		}
+		return nil
+	}
 	if m.db == nil {
 		return dberr.NewInterfaceError("MigrationSchemaEditor has nil *conn.DB", nil)
 	}
@@ -164,6 +177,101 @@ func reduceElidable(self, other Operation) (ReduceResult, bool) {
 		return ReduceResult{Reduced: true, Ops: []Operation{self}}, true
 	}
 	return ReduceResult{}, false
+}
+
+// OperationCategory classifies schema operations matching Django 5.2 OperationCategory.
+type OperationCategory string
+
+const (
+	CategoryAddition   OperationCategory = "+"
+	CategoryRemoval    OperationCategory = "-"
+	CategoryAlteration OperationCategory = "~"
+	CategoryMixed      OperationCategory = "?"
+)
+
+// Category returns the Django OperationCategory symbol for op.
+func Category(op Operation) OperationCategory {
+	switch op.(type) {
+	case *CreateModel, *AddField, *AddIndex, *AddConstraint:
+		return CategoryAddition
+	case *DeleteModel, *RemoveField, *RemoveIndex, *RemoveConstraint:
+		return CategoryRemoval
+	case *RenameModel, *AlterModelTable, *AlterModelTableComment, *AlterModelOptions,
+		*AlterUniqueTogether, *AlterIndexTogether, *AlterOrderWithRespectTo, *AlterModelManagers,
+		*AlterField, *RenameField, *RenameIndex, *AlterConstraint:
+		return CategoryAlteration
+	default:
+		return CategoryMixed
+	}
+}
+
+// FormattedDescription returns "<category> <describe>" matching Django Operation.formatted_description().
+func FormattedDescription(op Operation) string {
+	if op == nil {
+		return "? Operation: ((), {})"
+	}
+	return fmt.Sprintf("%s %s", Category(op), op.Describe())
+}
+
+// NewCreateModel validates CreateModel fields, bases, and managers against duplicates.
+func NewCreateModel(appLabel, name string, fields []FieldState, opts ModelOptions, bases []string, managers []string) (*CreateModel, error) {
+	seenFields := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		k := strings.ToLower(f.Name)
+		if _, dup := seenFields[k]; dup {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Found duplicate value %s in CreateModel fields argument.", f.Name), "invalid", nil)
+		}
+		seenFields[k] = struct{}{}
+	}
+	seenBases := make(map[string]struct{}, len(bases))
+	for _, base := range bases {
+		norm := strings.ToLower(base)
+		if !strings.Contains(norm, ".") && appLabel != "" && norm != "models.model" {
+			norm = strings.ToLower(appLabel) + "." + norm
+		}
+		if _, dup := seenBases[norm]; dup {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Found duplicate value %s in CreateModel bases argument.", norm), "invalid", nil)
+		}
+		seenBases[norm] = struct{}{}
+	}
+	seenMgrs := make(map[string]struct{}, len(managers))
+	for _, m := range managers {
+		if _, dup := seenMgrs[m]; dup {
+			return nil, dberr.NewValidationError(fmt.Sprintf("Found duplicate value %s in CreateModel managers argument.", m), "invalid", nil)
+		}
+		seenMgrs[m] = struct{}{}
+	}
+	return &CreateModel{
+		Name:     name,
+		Fields:   fields,
+		Options:  opts,
+		Bases:    bases,
+		Managers: managers,
+	}, nil
+}
+
+// NewAddIndex validates that idx has an explicit name before constructing AddIndex.
+func NewAddIndex(modelName string, idx IndexState) (*AddIndex, error) {
+	if idx.Name == "" {
+		return nil, dberr.NewValidationError(fmt.Sprintf("Indexes passed to AddIndex operations require a name argument. <Index: fields=%v> doesn't have one.", idx.Fields), "invalid", nil)
+	}
+	return &AddIndex{ModelName: modelName, Index: idx}, nil
+}
+
+// NewRenameIndex validates mutually exclusive old_name and old_fields arguments.
+func NewRenameIndex(modelName, newName, oldName string, oldFields ...string) (*RenameIndex, error) {
+	if oldName != "" && len(oldFields) > 0 {
+		return nil, dberr.NewValidationError("RenameIndex.old_name and old_fields are mutually exclusive.", "invalid", nil)
+	}
+	if oldName == "" && len(oldFields) == 0 {
+		return nil, dberr.NewValidationError("RenameIndex requires one of old_name and old_fields arguments to be set.", "invalid", nil)
+	}
+	return &RenameIndex{
+		ModelName: modelName,
+		NewName:   newName,
+		OldName:   oldName,
+		OldFields: oldFields,
+	}, nil
 }
 
 // --- Model Operations ---
@@ -743,6 +851,46 @@ func renameModelDB(ctx context.Context, appLabel, oldName, newName string, schem
 			}
 		}
 	}
+	// Rename columns on other models' implicit M2M tables targeting the renamed model.
+	oldKey := NewModelKey(appLabel, oldName)
+	for _, k := range toState.SortedModelKeys() {
+		otherTo := toState.Models[k]
+		if otherTo == nil || !shouldMigrateModel(otherTo) || otherTo.Key() == newModel.Key() {
+			continue
+		}
+		otherFrom, ok := fromState.Models[k]
+		if !ok {
+			continue
+		}
+		for _, tf := range otherTo.Fields {
+			if !tf.IsManyToMany() || tf.Relation == nil || tf.Relation.Through != "" {
+				continue
+			}
+			ff, ok := otherFrom.GetField(tf.Name)
+			if !ok || !ff.IsManyToMany() || ff.Relation == nil || ff.Relation.Through != "" {
+				continue
+			}
+			fk, ok := ff.ResolvedTargetKey(otherFrom.AppLabel, otherFrom.Name)
+			if !ok || fk != oldKey {
+				continue
+			}
+			oldSpec, err := implicitM2MTableSpec(fromState, otherFrom, *ff, b)
+			if err != nil {
+				return err
+			}
+			newSpec, err := implicitM2MTableSpec(toState, otherTo, tf, b)
+			if err != nil {
+				return err
+			}
+			for c := 0; c < len(oldSpec.Columns) && c < len(newSpec.Columns); c++ {
+				if oldSpec.Columns[c].Name != newSpec.Columns[c].Name {
+					if err := schemaEditor.AlterColumn(ctx, newSpec.Name, oldSpec.Columns[c], newSpec.Columns[c]); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -1031,6 +1179,16 @@ func applyAlterModelOptions(dst *ModelOptions, src map[string]any) {
 		dst.DefaultManagerName = v
 	} else if _, exists := src["default_manager_name"]; !exists {
 		dst.DefaultManagerName = ""
+	}
+	if v, ok := src["permissions"].([][2]string); ok {
+		dst.Permissions = append([][2]string(nil), v...)
+	} else if _, exists := src["permissions"]; !exists {
+		dst.Permissions = nil
+	}
+	if v, ok := src["default_permissions"].([]string); ok {
+		dst.DefaultPermissions = append([]string(nil), v...)
+	} else if _, exists := src["default_permissions"]; !exists {
+		dst.DefaultPermissions = nil
 	}
 }
 
@@ -1396,12 +1554,26 @@ func fieldReferencesField(opModelName string, field *FieldState, appLabel, model
 		}
 	}
 	if field != nil && field.Relation != nil {
-		if tk, ok := field.ResolvedTargetKey(appLabel, opModelName); ok && tk == NewModelKey(appLabel, modelName) {
-			if field.Relation.ToField == "" || field.Relation.ToField == fieldName {
+		targetQuery := NewModelKey(appLabel, modelName)
+		if tk, ok := field.ResolvedTargetKey(appLabel, opModelName); ok && tk == targetQuery {
+			if field.Relation.ToField == "" && len(field.Relation.ToFields) == 0 {
+				return true
+			}
+			if field.Relation.ToField == fieldName {
 				return true
 			}
 			for _, tf := range field.Relation.ToFields {
 				if tf == fieldName {
+					return true
+				}
+			}
+		}
+		if field.Relation.Through != "" {
+			if parseModelRef(appLabel, field.Relation.Through) == targetQuery {
+				if field.Relation.ThroughFields == [2]string{} {
+					return true
+				}
+				if field.Relation.ThroughFields[0] == fieldName || field.Relation.ThroughFields[1] == fieldName {
 					return true
 				}
 			}
@@ -1768,6 +1940,14 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 	if !oldField.IsConcrete() || !newField.IsConcrete() {
 		return nil
 	}
+	if oldField.GeneratedSQL != "" || newField.GeneratedSQL != "" {
+		if oldField.GeneratedSQL != newField.GeneratedSQL || oldField.GeneratedPersist != newField.GeneratedPersist {
+			return dberr.NewValidationError(fmt.Sprintf(
+				"Modifying GeneratedFields is not supported - the field %s.%s.%s must be removed and re-added with the new definition.",
+				appLabel, toModel.Name, op.Name,
+			), "invalid", nil)
+		}
+	}
 	newCopy := newField.Clone()
 	if !op.preserveDefault() && op.Field.HasDefault {
 		newCopy.HasDefault = true
@@ -1781,6 +1961,11 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 	if err != nil {
 		return err
 	}
+	hadIdx := oldField.DBIndex && !oldField.PrimaryKey && !oldField.Unique
+	hasIdx := newCopy.DBIndex && !newCopy.PrimaryKey && !newCopy.Unique
+	if !columnSpecAlterNeeded(oldCol, newCol) && hadIdx == hasIdx {
+		return nil
+	}
 	tableName := toModel.EffectiveDBTable()
 	relUpdates, err := prepareReferencingFKUpdates(ctx, schemaEditor, fromState, toState, fromModel, toModel, *oldField, newCopy, oldCol, newCol, b)
 	if err != nil {
@@ -1793,8 +1978,76 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 			}
 		}
 	}
+	me := asMigrationEditor(schemaEditor)
+	if oldCol.Nullable && !newCol.Nullable && me != nil && me.DB() != nil && me.Backend() != nil && me.Backend().Vendor() != "sqlite" {
+		ops := me.Operations()
+		qt := ops.QuoteName(tableName)
+		qc := ops.QuoteName(newCol.Name)
+		if newCol.DBDefaultSQL != "" {
+			if err := me.Execute(ctx, fmt.Sprintf("UPDATE %s SET %s = %s WHERE %s IS NULL", qt, qc, newCol.DBDefaultSQL, qc)); err != nil {
+				return err
+			}
+		} else if !op.preserveDefault() && newCol.HasDefault {
+			if qDef, qerr := schemaEditor.QuoteValue(newCol.Default); qerr == nil {
+				if err := me.Execute(ctx, fmt.Sprintf("UPDATE %s SET %s = %s WHERE %s IS NULL", qt, qc, qDef, qc)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	oldOwnFK := oldCol.References != nil && oldCol.References.CreateConstraint
+	newOwnFK := newCol.References != nil && newCol.References.CreateConstraint
+	ownFKChanged := oldOwnFK && (!newOwnFK ||
+		oldCol.References.ToTable != newCol.References.ToTable ||
+		oldCol.References.ToColumn != newCol.References.ToColumn ||
+		oldCol.References.Deferrable != newCol.References.Deferrable)
+	isNonSQLite := me != nil && me.DB() != nil && me.Backend() != nil && me.Backend().Vendor() != "sqlite"
+
+	if ownFKChanged && isNonSQLite && me.DB().Introspection() != nil {
+		if cons, cerr := me.DB().Introspection().Constraints(ctx, tableName); cerr == nil {
+			for cName, ci := range cons {
+				if ci.ForeignKey != nil && len(ci.Columns) == 1 && ci.Columns[0] == oldCol.Name {
+					if err := schemaEditor.DropConstraint(ctx, tableName, cName); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if oldCol.PrimaryKey && !newCol.PrimaryKey && isNonSQLite && me.DB().Introspection() != nil {
+		if cons, cerr := me.DB().Introspection().Constraints(ctx, tableName); cerr == nil {
+			for cName, ci := range cons {
+				if ci.PrimaryKey {
+					if err := schemaEditor.DropConstraint(ctx, tableName, cName); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
+	}
 	if err := schemaEditor.AlterColumn(ctx, tableName, oldCol, newCol); err != nil {
 		return err
+	}
+	if newOwnFK && (!oldOwnFK || ownFKChanged) && isNonSQLite {
+		fkName := truncateName(b, fmt.Sprintf("%s_%s_%s_fk_%s_%s", tableName, newCol.Name, backend.NamesDigestLen(8, tableName, newCol.Name), newCol.References.ToTable, newCol.References.ToColumn))
+		if err := schemaEditor.AddConstraint(ctx, tableName, backend.ConstraintSpec{
+			Type:       backend.ConstraintForeignKey,
+			Name:       fkName,
+			Columns:    []string{newCol.Name},
+			ForeignKey: newCol.References,
+		}); err != nil {
+			return err
+		}
+	}
+	if !oldCol.PrimaryKey && newCol.PrimaryKey && isNonSQLite {
+		if err := schemaEditor.AddConstraint(ctx, tableName, backend.ConstraintSpec{
+			Type:    backend.ConstraintPrimaryKey,
+			Name:    truncateName(b, tableName+"_pkey"),
+			Columns: []string{newCol.Name},
+		}); err != nil {
+			return err
+		}
 	}
 	for _, ru := range relUpdates {
 		if err := schemaEditor.AlterColumn(ctx, ru.relTable, ru.oldRelCol, ru.newRelCol); err != nil {
@@ -1816,8 +2069,6 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 		}
 	}
 	// Handle DBIndex transitions on AlterField.
-	hadIdx := oldField.DBIndex && !oldField.PrimaryKey && !oldField.Unique
-	hasIdx := newCopy.DBIndex && !newCopy.PrimaryKey && !newCopy.Unique
 	if hadIdx && !hasIdx {
 		idxName := truncateName(b, fmt.Sprintf("%s_%s_%s_idx", tableName, oldCol.Name, backend.NamesDigestLen(8, tableName, oldCol.Name)))
 		_ = schemaEditor.DropIndex(ctx, tableName, idxName)
@@ -1835,6 +2086,40 @@ func (op *AlterField) DatabaseForwards(ctx context.Context, appLabel string, sch
 }
 func (op *AlterField) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
 	return op.DatabaseForwards(ctx, appLabel, schemaEditor, fromState, toState)
+}
+
+func columnSpecAlterNeeded(oldCol, newCol backend.ColumnSpec) bool {
+	if oldCol.Name != newCol.Name ||
+		oldCol.Type != newCol.Type ||
+		oldCol.DBType != newCol.DBType ||
+		oldCol.MaxLength != newCol.MaxLength ||
+		oldCol.MaxDigits != newCol.MaxDigits ||
+		oldCol.DecimalPlaces != newCol.DecimalPlaces ||
+		oldCol.Nullable != newCol.Nullable ||
+		oldCol.PrimaryKey != newCol.PrimaryKey ||
+		oldCol.AutoIncrement != newCol.AutoIncrement ||
+		oldCol.Unique != newCol.Unique ||
+		oldCol.DBDefaultSQL != newCol.DBDefaultSQL ||
+		oldCol.Collation != newCol.Collation ||
+		oldCol.Comment != newCol.Comment ||
+		oldCol.CheckSQL != newCol.CheckSQL ||
+		oldCol.GeneratedSQL != newCol.GeneratedSQL ||
+		oldCol.GeneratedPersisted != newCol.GeneratedPersisted {
+		return true
+	}
+	oldFK := oldCol.References != nil && oldCol.References.CreateConstraint
+	newFK := newCol.References != nil && newCol.References.CreateConstraint
+	if oldFK != newFK {
+		return true
+	}
+	if oldFK && newFK {
+		if oldCol.References.ToTable != newCol.References.ToTable ||
+			oldCol.References.ToColumn != newCol.References.ToColumn ||
+			oldCol.References.Deferrable != newCol.References.Deferrable {
+			return true
+		}
+	}
+	return false
 }
 
 type referencingFKUpdate struct {
@@ -1864,12 +2149,13 @@ func prepareReferencingFKUpdates(
 		return nil, nil
 	}
 	me := asMigrationEditor(schemaEditor)
-	if me == nil || me.DB() == nil || me.Backend() == nil || me.Backend().Vendor() == "sqlite" || me.DB().Introspection() == nil {
-		return nil, nil
-	}
+	isSQLite := me != nil && me.Backend() != nil && me.Backend().Vendor() == "sqlite"
 	targetKey := NewModelKey(toModel.AppLabel, toModel.Name)
 	oldTable := fromModel.EffectiveDBTable()
-	intro := me.DB().Introspection()
+	var intro backend.Introspection
+	if !isSQLite && me != nil && me.DB() != nil {
+		intro = me.DB().Introspection()
+	}
 
 	var updates []referencingFKUpdate
 	for _, k := range toState.SortedModelKeys() {
@@ -1906,14 +2192,16 @@ func prepareReferencingFKUpdates(
 				return nil, err
 			}
 			relTable := relToModel.EffectiveDBTable()
-			cons, err := intro.Constraints(ctx, relTable)
-			if err != nil {
-				return nil, err
-			}
 			var fkNames []string
-			for cName, ci := range cons {
-				if ci.ForeignKey != nil && strings.EqualFold(ci.ForeignKey.Table, oldTable) && len(ci.Columns) == 1 && ci.Columns[0] == oldRelCol.Name {
-					fkNames = append(fkNames, cName)
+			if intro != nil {
+				cons, err := intro.Constraints(ctx, relTable)
+				if err != nil {
+					return nil, err
+				}
+				for cName, ci := range cons {
+					if ci.ForeignKey != nil && strings.EqualFold(ci.ForeignKey.Table, oldTable) && len(ci.Columns) == 1 && ci.Columns[0] == oldRelCol.Name {
+						fkNames = append(fkNames, cName)
+					}
 				}
 			}
 			readdName := ""
@@ -1925,9 +2213,65 @@ func prepareReferencingFKUpdates(
 				oldRelCol:         oldRelCol,
 				newRelCol:         newRelCol,
 				fkConstraintNames: fkNames,
-				readdFK:           rf.Relation.HasDBConstraint() && newRelCol.References != nil && newRelCol.References.CreateConstraint,
+				readdFK:           !isSQLite && rf.Relation.HasDBConstraint() && newRelCol.References != nil && newRelCol.References.CreateConstraint,
 				readdName:         readdName,
 			})
+		}
+
+		if !oldField.PrimaryKey {
+			continue
+		}
+		for _, m2m := range relToModel.Fields {
+			if !m2m.IsManyToMany() || m2m.Relation == nil || m2m.Relation.Through != "" {
+				continue
+			}
+			oldM2MField, ok := relFromModel.GetField(m2m.Name)
+			if !ok {
+				continue
+			}
+			oldM2MSpec, err := implicitM2MTableSpec(fromState, relFromModel, *oldM2MField, b)
+			if err != nil {
+				return nil, err
+			}
+			newM2MSpec, err := implicitM2MTableSpec(toState, relToModel, m2m, b)
+			if err != nil {
+				return nil, err
+			}
+			m2mTable := newM2MSpec.Name
+			var cons map[string]backend.ConstraintInfo
+			for ciIdx := 0; ciIdx < len(oldM2MSpec.Columns) && ciIdx < len(newM2MSpec.Columns); ciIdx++ {
+				oc := oldM2MSpec.Columns[ciIdx]
+				nc := newM2MSpec.Columns[ciIdx]
+				if oc.References == nil || !strings.EqualFold(oc.References.ToTable, oldTable) || oc.References.ToColumn != oldCol.Name {
+					continue
+				}
+				var fkNames []string
+				if intro != nil {
+					if cons == nil {
+						cons, err = intro.Constraints(ctx, m2mTable)
+						if err != nil {
+							return nil, err
+						}
+					}
+					for cName, cInfo := range cons {
+						if cInfo.ForeignKey != nil && strings.EqualFold(cInfo.ForeignKey.Table, oldTable) && len(cInfo.Columns) == 1 && cInfo.Columns[0] == oc.Name {
+							fkNames = append(fkNames, cName)
+						}
+					}
+				}
+				readdName := ""
+				if len(fkNames) > 0 {
+					readdName = fkNames[0]
+				}
+				updates = append(updates, referencingFKUpdate{
+					relTable:          m2mTable,
+					oldRelCol:         oc,
+					newRelCol:         nc,
+					fkConstraintNames: fkNames,
+					readdFK:           !isSQLite && m2m.Relation.HasDBConstraint() && nc.References != nil && nc.References.CreateConstraint,
+					readdName:         readdName,
+				})
+			}
 		}
 	}
 	return updates, nil
@@ -2343,14 +2687,34 @@ func renameIndexDB(ctx context.Context, appLabel, modelName, oldName, newName st
 	b := backendFromEditor(schemaEditor)
 	tableName := toModel.EffectiveDBTable()
 	effectiveOldName := oldName
+	me := asMigrationEditor(schemaEditor)
 	if len(oldFields) > 0 {
 		cols := fromModel.resolveFieldColumns(oldFields)
-		effectiveOldName = indexTogetherIndexSpec(tableName, cols, b).Name
+		if me != nil && me.DB() != nil && me.DB().Introspection() != nil {
+			cons, err := me.DB().Introspection().Constraints(ctx, tableName)
+			if err != nil {
+				return err
+			}
+			var matching []string
+			for cName, ci := range cons {
+				if ci.Index && !ci.Unique && !ci.PrimaryKey && slices.Equal(ci.Columns, cols) {
+					matching = append(matching, cName)
+				}
+			}
+			if len(matching) != 1 {
+				return dberr.NewValidationError(fmt.Sprintf(
+					"Found wrong number (%d) of indexes for %s(%s).",
+					len(matching), tableName, strings.Join(cols, ", "),
+				), "invalid", nil)
+			}
+			effectiveOldName = matching[0]
+		} else {
+			effectiveOldName = indexTogetherIndexSpec(tableName, cols, b).Name
+		}
 	}
 	if effectiveOldName == "" || effectiveOldName == newName {
 		return nil
 	}
-	me := asMigrationEditor(schemaEditor)
 	if me != nil && me.Features() != nil && me.Features().CanRenameIndex() {
 		ops := me.Operations()
 		switch me.Backend().Vendor() {
@@ -2444,7 +2808,18 @@ func (op *AddConstraint) DatabaseForwards(ctx context.Context, appLabel string, 
 	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
-	spec, err := op.Constraint.ToConstraintSpec(ms, backendFromEditor(schemaEditor))
+	b := backendFromEditor(schemaEditor)
+	if !op.Constraint.SupportsOnBackend(b) {
+		return nil
+	}
+	if op.Constraint.IsUniqueIndex() {
+		idxSpec, err := op.Constraint.ToUniqueIndexSpec(ms, b)
+		if err != nil {
+			return err
+		}
+		return schemaEditor.CreateIndex(ctx, ms.EffectiveDBTable(), idxSpec)
+	}
+	spec, err := op.Constraint.ToConstraintSpec(ms, b)
 	if err != nil {
 		return err
 	}
@@ -2455,7 +2830,14 @@ func (op *AddConstraint) DatabaseBackwards(ctx context.Context, appLabel string,
 	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
-	spec, err := op.Constraint.ToConstraintSpec(ms, backendFromEditor(schemaEditor))
+	b := backendFromEditor(schemaEditor)
+	if !op.Constraint.SupportsOnBackend(b) {
+		return nil
+	}
+	if op.Constraint.IsUniqueIndex() {
+		return schemaEditor.DropIndex(ctx, ms.EffectiveDBTable(), op.Constraint.Name)
+	}
+	spec, err := op.Constraint.ToConstraintSpec(ms, b)
 	if err != nil {
 		return err
 	}
@@ -2514,6 +2896,15 @@ func (op *RemoveConstraint) DatabaseForwards(ctx context.Context, appLabel strin
 	if !ok || !allowMigrateModelOp(schemaEditor, appLabel, ms) {
 		return nil
 	}
+	b := backendFromEditor(schemaEditor)
+	if c, found := ms.GetConstraintByName(op.Name); found {
+		if !c.SupportsOnBackend(b) {
+			return nil
+		}
+		if c.IsUniqueIndex() {
+			return schemaEditor.DropIndex(ctx, ms.EffectiveDBTable(), c.Name)
+		}
+	}
 	return schemaEditor.DropConstraint(ctx, ms.EffectiveDBTable(), op.Name)
 }
 func (op *RemoveConstraint) DatabaseBackwards(ctx context.Context, appLabel string, schemaEditor backend.SchemaEditor, fromState, toState *ProjectState) error {
@@ -2525,7 +2916,18 @@ func (op *RemoveConstraint) DatabaseBackwards(ctx context.Context, appLabel stri
 	if !found {
 		return dberr.NewFieldError(fmt.Sprintf("constraint %q not found on %s.%s in toState", op.Name, appLabel, op.ModelName), nil)
 	}
-	spec, err := c.ToConstraintSpec(ms, backendFromEditor(schemaEditor))
+	b := backendFromEditor(schemaEditor)
+	if !c.SupportsOnBackend(b) {
+		return nil
+	}
+	if c.IsUniqueIndex() {
+		idxSpec, err := c.ToUniqueIndexSpec(ms, b)
+		if err != nil {
+			return err
+		}
+		return schemaEditor.CreateIndex(ctx, ms.EffectiveDBTable(), idxSpec)
+	}
+	spec, err := c.ToConstraintSpec(ms, b)
 	if err != nil {
 		return err
 	}
