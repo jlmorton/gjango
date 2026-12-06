@@ -49,12 +49,25 @@ func (b *BaseTable) RelabeledClone(changeMap map[string]string) TableOrJoin {
 
 // FilteredRelation attaches an extra ON condition to a relation join.
 type FilteredRelation struct {
+	BaseExpression
 	RelationName string
 	Condition    *QNode
 	Alias        string
 }
 
-func (fr *FilteredRelation) Clone() *FilteredRelation {
+// NewFilteredRelation constructs a FilteredRelation for relationName with optional Q condition.
+func NewFilteredRelation(relationName string, condition ...*QNode) *FilteredRelation {
+	var cond *QNode
+	if len(condition) > 0 {
+		cond = condition[0]
+	}
+	return &FilteredRelation{
+		RelationName: relationName,
+		Condition:    cond,
+	}
+}
+
+func (fr *FilteredRelation) CloneFilteredRelation() *FilteredRelation {
 	if fr == nil {
 		return nil
 	}
@@ -63,6 +76,22 @@ func (fr *FilteredRelation) Clone() *FilteredRelation {
 		cp.Condition = fr.Condition.Clone()
 	}
 	return &cp
+}
+
+func (fr *FilteredRelation) Clone() Expression {
+	return fr.CloneFilteredRelation()
+}
+
+func (fr *FilteredRelation) RelabeledClone(changeMap map[string]string) Expression {
+	return fr.CloneFilteredRelation()
+}
+
+func (fr *FilteredRelation) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	return fr.CloneFilteredRelation(), nil
+}
+
+func (fr *FilteredRelation) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	return "", nil, nil
 }
 
 // Join represents a SQL JOIN between ParentAlias and TableName/TableAlias.

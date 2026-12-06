@@ -377,15 +377,25 @@ func (c *SQLCompiler) appendSelectRelated(
 	}
 }
 
-// GetOrderBy compiles the ORDER BY expressions from Query.OrderBy or ModelMeta.Ordering.
+// GetOrderBy compiles the ORDER BY expressions from Query.OrderBy, ExtraOrderBy, or ModelMeta.Ordering.
 func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 	q := c.Query
 	var rawOrdering []any
+	isExtraOrderBy := false
 	if len(q.OrderBy) > 0 {
 		rawOrdering = q.OrderBy
-	} else if q.DefaultOrdering && q.Model != nil && len(q.Model.Ordering) > 0 {
-		for _, o := range q.Model.Ordering {
+	} else if len(q.ExtraOrderBy) > 0 {
+		isExtraOrderBy = true
+		for _, o := range q.ExtraOrderBy {
 			rawOrdering = append(rawOrdering, o)
+		}
+	} else if q.DefaultOrdering && q.Model != nil && !q.GroupByAll && len(q.GroupBy) == 0 {
+		if len(q.Model.OrderingExprs) > 0 {
+			rawOrdering = q.Model.OrderingExprs
+		} else if len(q.Model.Ordering) > 0 {
+			for _, o := range q.Model.Ordering {
+				rawOrdering = append(rawOrdering, o)
+			}
 		}
 	}
 	if len(rawOrdering) == 0 {
@@ -393,6 +403,62 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 	}
 
 	var result []OrderByItem
+	seenExprs := make(map[string]struct{})
+	appendItem := func(item OrderByItem) {
+		if item.SQL == "" {
+			return
+		}
+		if item.Expr != nil {
+			key := stripOrderByDirection(item.SQL) + "|" + fmt.Sprintf("%v", item.Params)
+			if _, seen := seenExprs[key]; seen {
+				return
+			}
+			seenExprs[key] = struct{}{}
+		}
+		result = append(result, item)
+	}
+
+	if isExtraOrderBy {
+		qn := c.Backend.Operations().QuoteName
+		for _, item := range rawOrdering {
+			s, _ := item.(string)
+			if s == "" {
+				continue
+			}
+			desc := false
+			name := s
+			if strings.HasPrefix(name, "-") {
+				desc = true
+				name = name[1:]
+			} else if strings.HasPrefix(name, "+") {
+				name = name[1:]
+			}
+			if q.Reversed {
+				desc = !desc
+			}
+			dir := "ASC"
+			if desc {
+				dir = "DESC"
+			}
+			var colSQL string
+			if _, isExtra := q.ExtraSelect[name]; isExtra {
+				colSQL = qn(name)
+			} else if dot := strings.IndexByte(name, '.'); dot > 0 {
+				colSQL = qn(name[:dot]) + "." + qn(name[dot+1:])
+			} else {
+				colSQL = qn(name)
+			}
+			raw := NewRawSQL(colSQL, nil)
+			ob := NewOrderBy(raw, desc)
+			appendItem(OrderByItem{
+				Expr:       ob,
+				SQL:        fmt.Sprintf("%s %s", colSQL, dir),
+				Descending: desc,
+			})
+		}
+		return result, nil
+	}
+
 	for _, item := range rawOrdering {
 		switch v := item.(type) {
 		case string:
@@ -401,7 +467,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				if c.Backend != nil {
 					randSQL = c.Backend.Operations().RandomFunctionSQL()
 				}
-				result = append(result, OrderByItem{
+				appendItem(OrderByItem{
 					SQL: randSQL,
 				})
 				continue
@@ -417,27 +483,59 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if q.Reversed {
 				desc = !desc
 			}
-			var resolved Expression
 			if ann, ok := q.Annotations[fieldPath]; ok {
-				resolved = NewRef(fieldPath, ann)
-			} else {
-				var err error
-				resolved, err = q.ResolveRef(fieldPath, true, nil, false)
+				ob := NewOrderBy(NewRef(fieldPath, ann), desc)
+				sqlStr, params, err := c.Compile(ob)
 				if err != nil {
 					return nil, err
 				}
+				appendItem(OrderByItem{
+					Expr:       ob,
+					SQL:        sqlStr,
+					Params:     params,
+					Descending: desc,
+				})
+				continue
 			}
-			ob := NewOrderBy(resolved, desc)
-			sqlStr, params, err := c.Compile(ob)
+			if _, ok := q.ExtraSelect[fieldPath]; ok {
+				qn := c.Backend.Operations().QuoteName
+				ob := NewOrderBy(NewRawSQL(qn(fieldPath), nil), desc)
+				sqlStr, params, err := c.Compile(ob)
+				if err != nil {
+					return nil, err
+				}
+				appendItem(OrderByItem{
+					Expr:       ob,
+					SQL:        sqlStr,
+					Params:     params,
+					Descending: desc,
+				})
+				continue
+			}
+			expanded, err := c.findOrderingName(fieldPath, q.GetMeta(), q.GetInitialAlias(), !desc, nil)
 			if err != nil {
 				return nil, err
 			}
-			result = append(result, OrderByItem{
-				Expr:       ob,
-				SQL:        sqlStr,
-				Params:     params,
-				Descending: desc,
-			})
+			for _, ob := range expanded {
+				if ob == nil {
+					randSQL := "RANDOM()"
+					if c.Backend != nil {
+						randSQL = c.Backend.Operations().RandomFunctionSQL()
+					}
+					appendItem(OrderByItem{SQL: randSQL})
+					continue
+				}
+				sqlStr, params, err := c.Compile(ob)
+				if err != nil {
+					return nil, err
+				}
+				appendItem(OrderByItem{
+					Expr:       ob,
+					SQL:        sqlStr,
+					Params:     params,
+					Descending: ob.Descending,
+				})
+			}
 		case *OrderBy:
 			res, err := v.ResolveExpression(q, true, nil, false, false)
 			if err != nil {
@@ -451,7 +549,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if err != nil {
 				return nil, err
 			}
-			result = append(result, OrderByItem{
+			appendItem(OrderByItem{
 				Expr:       obRes,
 				SQL:        sqlStr,
 				Params:     params,
@@ -467,7 +565,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if err != nil {
 				return nil, err
 			}
-			result = append(result, OrderByItem{
+			appendItem(OrderByItem{
 				Expr:       ob,
 				SQL:        sqlStr,
 				Params:     params,
@@ -478,6 +576,90 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 		}
 	}
 	return result, nil
+}
+
+func stripOrderByDirection(sqlStr string) string {
+	for _, suf := range []string{" NULLS FIRST", " NULLS LAST"} {
+		sqlStr = strings.TrimSuffix(sqlStr, suf)
+	}
+	for _, suf := range []string{" ASC", " DESC"} {
+		if strings.HasSuffix(sqlStr, suf) {
+			return strings.TrimSuffix(sqlStr, suf)
+		}
+	}
+	return sqlStr
+}
+
+func (c *SQLCompiler) findOrderingName(
+	name string,
+	opts *ModelMeta,
+	alias string,
+	defaultAsc bool,
+	seen map[string]struct{},
+) ([]*OrderBy, error) {
+	q := c.Query
+	if strings.HasPrefix(name, "-") {
+		defaultAsc = !defaultAsc
+		name = name[1:]
+	} else if strings.HasPrefix(name, "+") {
+		name = name[1:]
+	}
+	if name == "?" {
+		return []*OrderBy{nil}, nil
+	}
+
+	parts := strings.Split(name, LookupSep)
+	joinInfo, err := q.SetupJoins(parts, opts, alias, nil, true)
+	if err != nil {
+		return nil, err
+	}
+
+	// If ordering directly by a relation field name (e.g. "author", not "author_id" or "pk"),
+	// inherit the target model's Meta.Ordering when defined.
+	if len(parts) > 0 && parts[len(parts)-1] != "pk" && !joinInfo.HasTransforms {
+		if rf, ok := joinInfo.FinalField.(RelatedField); ok && parts[len(parts)-1] == rf.Name() {
+			targetMeta := rf.TargetModelMeta()
+			if targetMeta != nil && (len(targetMeta.OrderingExprs) > 0 || len(targetMeta.Ordering) > 0) {
+				seenKey := fmt.Sprintf("%p:%s:%s", targetMeta, alias, rf.Name())
+				if _, already := seen[seenKey]; !already {
+					nextSeen := make(map[string]struct{}, len(seen)+1)
+					for k := range seen {
+						nextSeen[k] = struct{}{}
+					}
+					nextSeen[seenKey] = struct{}{}
+					targetAlias := joinInfo.Joins[len(joinInfo.Joins)-1]
+					// Promote relation joins to LEFT OUTER if nullable so NULL FKs aren't dropped.
+					if len(joinInfo.Joins) > 1 {
+						q.PromoteJoins(joinInfo.Joins[1:])
+					}
+					var out []*OrderBy
+					if len(targetMeta.Ordering) > 0 {
+						for _, subOrd := range targetMeta.Ordering {
+							subItems, err := c.findOrderingName(subOrd, targetMeta, targetAlias, defaultAsc, nextSeen)
+							if err != nil {
+								return nil, err
+							}
+							out = append(out, subItems...)
+						}
+						return out, nil
+					}
+				}
+			}
+		}
+	}
+
+	targets, finalAlias, joinList := q.TrimJoins(joinInfo.Targets, joinInfo.Joins, joinInfo.Path)
+	if len(joinList) > 1 {
+		q.PromoteJoins(joinList[1:])
+	}
+	if len(targets) == 0 {
+		return nil, dberr.NewFieldError(fmt.Sprintf("ordering %q resolved to no target columns", name), nil)
+	}
+	expr, err := joinInfo.TransformFunc(targets[0], finalAlias)
+	if err != nil {
+		return nil, err
+	}
+	return []*OrderBy{NewOrderBy(expr, !defaultAsc)}, nil
 }
 
 // GetGroupBy computes GROUP BY items when aggregates or explicit GroupBy are present.

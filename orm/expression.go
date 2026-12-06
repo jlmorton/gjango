@@ -1141,6 +1141,9 @@ func (o *OrderBy) ReverseOrdering() *OrderBy {
 }
 
 func (o *OrderBy) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if o.NullsFirst && o.NullsLast {
+		return nil, dberr.NewFieldError("nulls_first and nulls_last are mutually exclusive", nil)
+	}
 	res, err := o.Expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 	if err != nil {
 		return nil, err
@@ -1151,6 +1154,9 @@ func (o *OrderBy) ResolveExpression(q *Query, allowJoins bool, reuse map[string]
 }
 
 func (o *OrderBy) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if o.NullsFirst && o.NullsLast {
+		return "", nil, dberr.NewFieldError("nulls_first and nulls_last are mutually exclusive", nil)
+	}
 	exprSQL, params, err := compiler.Compile(o.Expr)
 	if err != nil {
 		return "", nil, err

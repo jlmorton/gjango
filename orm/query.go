@@ -42,6 +42,7 @@ type Query struct {
 	AnnotationMask     map[string]bool
 	ExtraSelect        map[string]ExtraSelectItem
 	ExtraSelectOrder   []string
+	ExtraOrderBy       []string
 	Select             []Expression
 	DefaultCols        bool
 	AliasCols          bool
@@ -157,6 +158,7 @@ func (q *Query) Clone() *Query {
 		cp.ExtraSelect[k] = ExtraSelectItem{SQL: v.SQL, Params: append([]any(nil), v.Params...)}
 	}
 	cp.ExtraSelectOrder = append([]string(nil), q.ExtraSelectOrder...)
+	cp.ExtraOrderBy = append([]string(nil), q.ExtraOrderBy...)
 	cp.Select = make([]Expression, len(q.Select))
 	for i, s := range q.Select {
 		cp.Select[i] = s.Clone()
@@ -190,7 +192,7 @@ func (q *Query) Clone() *Query {
 	cp.ValuesSelect = append([]string(nil), q.ValuesSelect...)
 	cp.FilteredRelations = make(map[string]*FilteredRelation, len(q.FilteredRelations))
 	for k, v := range q.FilteredRelations {
-		cp.FilteredRelations[k] = v.Clone()
+		cp.FilteredRelations[k] = v.CloneFilteredRelation()
 	}
 	cp.ForUpdateOf = append([]string(nil), q.ForUpdateOf...)
 	cp.CombinedQueries = make([]*Query, len(q.CombinedQueries))
@@ -1326,6 +1328,7 @@ func (q *Query) AddOrdering(ordering ...any) error {
 func (q *Query) ClearOrdering(force bool, clearDefault bool) {
 	if force || clearDefault {
 		q.OrderBy = nil
+		q.ExtraOrderBy = nil
 	}
 	if clearDefault {
 		q.DefaultOrdering = false
@@ -1358,10 +1361,10 @@ func (q *Query) HasOrdering() bool {
 	if q.IsEmpty() {
 		return true
 	}
-	if len(q.OrderBy) > 0 {
+	if len(q.OrderBy) > 0 || len(q.ExtraOrderBy) > 0 {
 		return true
 	}
-	if q.DefaultOrdering && q.Model != nil && len(q.Model.Ordering) > 0 && !q.GroupByAll && len(q.GroupBy) == 0 {
+	if q.DefaultOrdering && q.Model != nil && (len(q.Model.Ordering) > 0 || len(q.Model.OrderingExprs) > 0) && !q.GroupByAll && len(q.GroupBy) == 0 {
 		return true
 	}
 	return false

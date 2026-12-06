@@ -103,6 +103,7 @@ type ModelMeta struct {
 	RelatedObjects     []ReverseRelation
 	ReverseManyToMany  []*ManyToManyRel
 	Ordering           []string
+	OrderingExprs      []any // Optional expression ordering items (overrides Ordering when non-empty)
 	GetLatestBy        []string
 	OrderWithRespectTo string
 	UniqueTogether     [][]string

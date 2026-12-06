@@ -643,7 +643,13 @@ func (qs *QuerySet[T]) annotate(annotations map[string]Expression, selectCol boo
 			return cp
 		}
 		if fr, ok := any(expr).(*FilteredRelation); ok {
-			cp.query.FilteredRelations[alias] = fr.Clone()
+			if strings.Contains(alias, ".") {
+				cp.err = dberr.NewFieldError(fmt.Sprintf("FilteredRelation doesn't support aliases with periods (got %q).", alias), nil)
+				return cp
+			}
+			cloned := fr.CloneFilteredRelation()
+			cloned.Alias = alias
+			cp.query.FilteredRelations[alias] = cloned
 			continue
 		}
 		if err := cp.query.AddAnnotation(alias, expr); err != nil {
@@ -709,6 +715,18 @@ func (qs *QuerySet[T]) Offset(n int64) *QuerySet[T] {
 		return cp
 	}
 	return qs.Slice(n, -1)
+}
+
+// ExtraWithOrderBy adds raw SQL select expressions and extra order_by items (matching Django's QuerySet.extra(select=..., order_by=...)).
+func (qs *QuerySet[T]) ExtraWithOrderBy(selectMap map[string]string, orderBy []string, params ...any) *QuerySet[T] {
+	cp := qs.Extra(selectMap, params...)
+	if cp.err != nil {
+		return cp
+	}
+	if len(orderBy) > 0 {
+		cp.query.ExtraOrderBy = append([]string(nil), orderBy...)
+	}
+	return cp
 }
 
 // Extra adds raw SQL select expressions to the QuerySet (matching Django's QuerySet.extra(select=...)).
