@@ -317,6 +317,12 @@ func substituteDDLParams(b backend.Backend, sqlStr string, params []any) (string
 // CreateSchema finalizes reg, topologically sorts managed concrete models (including
 // auto-created M2M through tables), and creates their tables via db.SchemaEditor().
 func CreateSchema(ctx context.Context, db *conn.DB, reg *Registry) error {
+	return CreateSchemaFiltered(ctx, db, reg, nil)
+}
+
+// CreateSchemaFiltered behaves like CreateSchema but only includes managed concrete
+// models for which include returns true (all models when include is nil).
+func CreateSchemaFiltered(ctx context.Context, db *conn.DB, reg *Registry, include func(*ModelMeta) bool) error {
 	if db == nil {
 		return dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
@@ -331,7 +337,7 @@ func CreateSchema(ctx context.Context, db *conn.DB, reg *Registry) error {
 		return dberr.NewInterfaceError("backend SchemaEditor is nil", nil)
 	}
 
-	ordered, cyclicFKs := topologicalModelOrder(reg)
+	ordered, cyclicFKs := topologicalModelOrderFiltered(reg, include)
 	b := db.Backend()
 	canInlineDeferred := b != nil && b.Vendor() == "sqlite"
 
@@ -383,6 +389,12 @@ func CreateSchema(ctx context.Context, db *conn.DB, reg *Registry) error {
 
 // DropSchema drops all managed concrete tables in reg in reverse topological dependency order.
 func DropSchema(ctx context.Context, db *conn.DB, reg *Registry) error {
+	return DropSchemaFiltered(ctx, db, reg, nil)
+}
+
+// DropSchemaFiltered behaves like DropSchema but only includes managed concrete
+// models for which include returns true (all models when include is nil).
+func DropSchemaFiltered(ctx context.Context, db *conn.DB, reg *Registry, include func(*ModelMeta) bool) error {
 	if db == nil {
 		return dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
@@ -396,20 +408,24 @@ func DropSchema(ctx context.Context, db *conn.DB, reg *Registry) error {
 	if editor == nil {
 		return dberr.NewInterfaceError("backend SchemaEditor is nil", nil)
 	}
-	ordered, _ := topologicalModelOrder(reg)
+	ordered, _ := topologicalModelOrderFiltered(reg, include)
+	cascade := db.Backend() != nil && db.Backend().Vendor() == "postgresql"
 	for i := len(ordered) - 1; i >= 0; i-- {
-		if err := editor.DropTable(ctx, ordered[i].DBTable, false); err != nil {
+		if err := editor.DropTable(ctx, ordered[i].DBTable, cascade); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func managedConcreteModels(reg *Registry) []*ModelMeta {
+func managedConcreteModels(reg *Registry, include func(*ModelMeta) bool) []*ModelMeta {
 	var models []*ModelMeta
 	seenTable := make(map[string]struct{})
 	for _, m := range reg.AllModels() {
 		if m.Abstract || m.Proxy || !m.Managed {
+			continue
+		}
+		if include != nil && !include(m) {
 			continue
 		}
 		if _, ok := seenTable[m.DBTable]; ok {
@@ -424,7 +440,11 @@ func managedConcreteModels(reg *Registry) []*ModelMeta {
 // topologicalModelOrder returns models ordered so referenced target tables appear before
 // dependent tables, plus a map of back-edge FK column names that broke any cycles.
 func topologicalModelOrder(reg *Registry) ([]*ModelMeta, map[*ModelMeta]map[string]struct{}) {
-	models := managedConcreteModels(reg)
+	return topologicalModelOrderFiltered(reg, nil)
+}
+
+func topologicalModelOrderFiltered(reg *Registry, include func(*ModelMeta) bool) ([]*ModelMeta, map[*ModelMeta]map[string]struct{}) {
+	models := managedConcreteModels(reg, include)
 	modelSet := make(map[*ModelMeta]struct{}, len(models))
 	for _, m := range models {
 		modelSet[m] = struct{}{}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
@@ -35,7 +36,35 @@ func assertValidationMsg(t *testing.T, err error, wantSub string, wantCode ...st
 
 // TestConstraints ports Django's constraints.tests suite (103 tests).
 func TestConstraints(t *testing.T) {
-	suite := ormtest.NewSuite(t, ormtest.Config{Registry: orm.DefaultRegistry})
+	// Django's GeneratedFieldStoredProduct/VirtualProduct define lower_name with
+	// output_field=CharField(max_length=255, null=True). Ensure runtime metadata matches.
+	for _, meta := range []*orm.ModelMeta{GeneratedFieldStoredProductMeta, GeneratedFieldVirtualProductMeta} {
+		if f, err := meta.GetField("lower_name"); err == nil {
+			if gf, ok := f.(*orm.GeneratedField); ok {
+				gf.Null = true
+			}
+		}
+	}
+	suite := ormtest.NewSuite(t, ormtest.Config{
+		Registry: orm.DefaultRegistry,
+		ModelFilter: func(b backend.Backend, m *orm.ModelMeta) bool {
+			if b == nil || b.Features() == nil {
+				return true
+			}
+			f := b.Features()
+			for _, field := range m.LocalConcreteFields {
+				if gf, ok := field.(*orm.GeneratedField); ok {
+					if gf.DBPersist && !f.SupportsStoredGeneratedColumns() {
+						return false
+					}
+					if !gf.DBPersist && !f.SupportsVirtualGeneratedColumns() {
+						return false
+					}
+				}
+			}
+			return true
+		},
+	})
 	tc := suite.TestCase(t)
 
 	// =========================================================================
