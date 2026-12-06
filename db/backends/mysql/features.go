@@ -27,6 +27,9 @@ func NewFeatures() MySQLFeatures {
 	f.HasCanRollbackDDL = false
 	f.HasCanCreateInlineFK = true
 	f.HasCanRenameIndex = true
+	f.HasUpdateCanSelfSelect = false
+	f.HasDeleteCanSelfReferenceSubquery = false
+	f.HasAllowsAutoPK0 = false
 
 	// Types and timezones
 	f.HasSupportsTimezones = false

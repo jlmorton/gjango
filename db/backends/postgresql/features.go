@@ -30,6 +30,7 @@ func NewFeatures() PostgresFeatures {
 	f.HasCanRenameIndex = true
 	f.HasCanCreateInlineFK = true
 	f.HasIndexesForeignKeys = true
+	f.HasCanDeferConstraintChecks = true
 
 	// Native types and timezones
 	f.HasSupportsTimezones = true

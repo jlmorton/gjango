@@ -363,6 +363,11 @@ type Features interface {
 	SupportsCommentsInline() bool
 	SupportsUnlimitedCharField() bool
 	SupportsTupleLookups() bool
+	CanDeferConstraintChecks() bool
+	TestDBAllowsMultipleConnections() bool
+	UpdateCanSelfSelect() bool
+	DeleteCanSelfReferenceSubquery() bool
+	AllowsAutoPK0() bool
 	MaxQueryParams() int
 	MaxInListSize() int
 }
@@ -440,6 +445,11 @@ type BaseFeatures struct {
 	HasSupportsCommentsInline                  bool
 	HasSupportsUnlimitedCharField              bool
 	HasSupportsTupleLookups                    bool
+	HasCanDeferConstraintChecks                bool
+	HasTestDBAllowsMultipleConnections         bool
+	HasUpdateCanSelfSelect                     bool
+	HasDeleteCanSelfReferenceSubquery          bool
+	HasAllowsAutoPK0                           bool
 	MaxQueryParamsLimit                        int
 	MaxInListLimit                             int
 }
@@ -477,6 +487,10 @@ func DefaultBaseFeatures() BaseFeatures {
 		HasSupportsParenthesesInCompound:         true,
 		HasSupportsRegexBackreferencing:          true,
 		HasSupportsTupleLookups:                  true,
+		HasTestDBAllowsMultipleConnections:       true,
+		HasUpdateCanSelfSelect:                   true,
+		HasDeleteCanSelfReferenceSubquery:        true,
+		HasAllowsAutoPK0:                         true,
 	}
 }
 
@@ -553,6 +567,11 @@ func (f BaseFeatures) SupportsComments() bool                      { return f.Ha
 func (f BaseFeatures) SupportsCommentsInline() bool                { return f.HasSupportsCommentsInline }
 func (f BaseFeatures) SupportsUnlimitedCharField() bool            { return f.HasSupportsUnlimitedCharField }
 func (f BaseFeatures) SupportsTupleLookups() bool                  { return f.HasSupportsTupleLookups }
+func (f BaseFeatures) CanDeferConstraintChecks() bool              { return f.HasCanDeferConstraintChecks }
+func (f BaseFeatures) TestDBAllowsMultipleConnections() bool       { return f.HasTestDBAllowsMultipleConnections }
+func (f BaseFeatures) UpdateCanSelfSelect() bool                   { return f.HasUpdateCanSelfSelect }
+func (f BaseFeatures) DeleteCanSelfReferenceSubquery() bool        { return f.HasDeleteCanSelfReferenceSubquery }
+func (f BaseFeatures) AllowsAutoPK0() bool                         { return f.HasAllowsAutoPK0 }
 func (f BaseFeatures) MaxQueryParams() int                         { return f.MaxQueryParamsLimit }
 func (f BaseFeatures) MaxInListSize() int                          { return f.MaxInListLimit }
 

@@ -28,6 +28,8 @@ func NewFeatures() SQLiteFeatures {
 	f.HasCanCreateInlineFK = false
 	f.HasRequiresLiteralDefaults = true
 	f.HasSupportsDefaultKeywordInInsert = false
+	f.HasCanDeferConstraintChecks = true
+	f.HasTestDBAllowsMultipleConnections = false
 
 	// Types and timezones
 	f.HasSupportsTimezones = false
