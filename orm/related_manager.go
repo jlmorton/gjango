@@ -837,6 +837,10 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 		}
 	}
 	copied := append([]any(nil), objs...)
+	newIDs, err := m.extractTargetIDs(m.targetField, copied)
+	if err != nil {
+		return err
+	}
 	m.removePrefetchedObjects()
 	spFalse := false
 	return conn.Atomic(ctx, m.db, conn.AtomicOptions{Savepoint: &spFalse}, func(txCtx context.Context) error {
@@ -861,10 +865,6 @@ func (m *ManyRelatedManager) Set(ctx context.Context, objs []any, opts ...Relate
 			oldMap[fmt.Sprintf("%T:%#v", normalizePKForCompare(v), normalizePKForCompare(v))] = v
 		}
 
-		newIDs, err := m.extractTargetIDs(m.targetField, copied)
-		if err != nil {
-			return err
-		}
 		var toAdd []any
 		for _, nid := range newIDs {
 			k := fmt.Sprintf("%T:%#v", normalizePKForCompare(nid), normalizePKForCompare(nid))
