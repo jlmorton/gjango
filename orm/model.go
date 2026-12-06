@@ -35,6 +35,7 @@ type ModelState struct {
 	Extra                  map[string]any
 	UpdateFields           []string
 	UnsetFields            map[string]struct{}
+	AutoParentCache        map[string]struct{}
 }
 
 // MarkFieldUnset marks attname as explicitly unset on creation.
@@ -163,6 +164,27 @@ func (s *ModelState) SetCachedField(fieldName string, val any) {
 		s.FieldsCache = make(map[string]any)
 	}
 	s.FieldsCache[fieldName] = val
+	if s.AutoParentCache != nil {
+		delete(s.AutoParentCache, fieldName)
+	}
+}
+
+// MarkAutoParentCached marks fieldName as implicitly populated by MTI parent instantiation
+// (not an explicit select_related/prefetch_related fetch).
+func (s *ModelState) MarkAutoParentCached(fieldName string) {
+	if s.AutoParentCache == nil {
+		s.AutoParentCache = make(map[string]struct{})
+	}
+	s.AutoParentCache[fieldName] = struct{}{}
+}
+
+// IsAutoParentCached reports whether fieldName was implicitly populated from MTI parent columns.
+func (s *ModelState) IsAutoParentCached(fieldName string) bool {
+	if s.AutoParentCache == nil {
+		return false
+	}
+	_, ok := s.AutoParentCache[fieldName]
+	return ok
 }
 
 // GetCachedField returns a cached related model instance if present.
@@ -178,6 +200,9 @@ func (s *ModelState) GetCachedField(fieldName string) (any, bool) {
 func (s *ModelState) DeleteCachedField(fieldName string) {
 	if s.FieldsCache != nil {
 		delete(s.FieldsCache, fieldName)
+	}
+	if s.AutoParentCache != nil {
+		delete(s.AutoParentCache, fieldName)
 	}
 }
 
@@ -1127,11 +1152,11 @@ func isAutoFieldOrParentLink(f Field) bool {
 			return false
 		}
 		seen[cur] = struct{}{}
-		rf, ok := cur.(RelatedField)
-		if !ok {
+		o2o, ok := cur.(*OneToOneField)
+		if !ok || !o2o.ParentLink {
 			return false
 		}
-		targets := rf.ForeignRelatedFields()
+		targets := o2o.ForeignRelatedFields()
 		if len(targets) != 1 {
 			return false
 		}

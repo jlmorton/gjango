@@ -327,6 +327,9 @@ func (r *Registry) Finalize() error {
 		} else if len(m.Parents) > 0 {
 			for _, parent := range m.GetParentList() {
 				for _, rel := range parent.RelatedObjects {
+					if fk, ok := asFK(rel.Field()); ok && fk.ParentLink && !m.IsSubclass(rel.RelatedModel()) {
+						continue
+					}
 					m.RelatedObjects = appendRelUnique(m.RelatedObjects, rel)
 				}
 				for _, m2m := range parent.ReverseManyToMany {

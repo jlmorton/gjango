@@ -158,12 +158,12 @@ func prefetchRelatedObjects(ctx context.Context, db *conn.DB, instances []Model,
 				return dberr.NewFieldError("prefetched model has nil ModelMeta", nil)
 			}
 			if isLeaf && asAttr {
-				if _, conflictErr := firstMeta.GetAnyField(toAttr); conflictErr == nil {
+				if _, conflictErr := firstMeta.GetPrefetchField(toAttr); conflictErr == nil {
 					return dberr.NewFieldError(fmt.Sprintf("to_attr=%s conflicts with a field on the %s model.", toAttr, firstMeta.ObjectName), nil)
 				}
 			}
 
-			relItem, err := firstMeta.GetAnyField(throughAttr)
+			relItem, err := firstMeta.GetPrefetchField(throughAttr)
 			if err != nil {
 				if !isLeaf {
 					if cachedObjs, found := collectCachedAttrModels(objList, throughAttr); found {
@@ -283,7 +283,7 @@ func prefetchForwardFK(
 	seenVals := make(map[string]struct{})
 
 	for _, inst := range instances {
-		if !asAttr {
+		if !asAttr && customQS == nil && !inst.State().IsAutoParentCached(fk.Name()) {
 			if cached, ok := inst.State().GetCachedField(fk.Name()); ok {
 				if cm, ok := cached.(Model); ok && cm != nil {
 					alreadyCached = append(alreadyCached, cm)

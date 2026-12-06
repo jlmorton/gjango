@@ -1503,6 +1503,7 @@ func populateParentCaches(inst Model, meta *ModelMeta, loadedAtts map[string]str
 			}
 		}
 		instState.SetCachedField(link.Name(), parentObj)
+		instState.MarkAutoParentCached(link.Name())
 		instState.SetCachedFKVal(link.Name(), linkVal)
 		if link.RemoteRel != nil && !link.RemoteRel.IsHidden() {
 			parentState.SetCachedField(link.RemoteRel.AccessorName(), inst)

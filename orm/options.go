@@ -216,10 +216,37 @@ func (m *ModelMeta) GetAnyField(name string) (any, error) {
 			continue
 		}
 		for _, rel := range p.RelatedObjects {
-			if fk, ok := asFK(rel.Field()); ok && fk.ParentLink {
+			if fk, ok := asFK(rel.Field()); ok && fk.ParentLink && !m.IsSubclass(rel.RelatedModel()) {
 				continue
 			}
 			if name != "" && rel.QueryName() == name {
+				return rel, nil
+			}
+		}
+	}
+	return nil, dberr.NewFieldDoesNotExistError(m.ObjectName, name, "", nil)
+}
+
+// GetPrefetchField looks up a forward field, query relation, or reverse accessor name
+// (such as "<model>_set") supported by prefetch_related().
+func (m *ModelMeta) GetPrefetchField(name string) (any, error) {
+	if item, err := m.GetAnyField(name); err == nil {
+		return item, nil
+	}
+	for _, rel := range m.RelatedObjects {
+		if name != "" && rel.AccessorName() == name {
+			return rel, nil
+		}
+	}
+	for _, p := range m.GetParentList() {
+		if p == nil {
+			continue
+		}
+		for _, rel := range p.RelatedObjects {
+			if fk, ok := asFK(rel.Field()); ok && fk.ParentLink && !m.IsSubclass(rel.RelatedModel()) {
+				continue
+			}
+			if name != "" && rel.AccessorName() == name {
 				return rel, nil
 			}
 		}
