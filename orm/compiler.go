@@ -269,7 +269,17 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 		for i, expr := range q.Select {
 			var colAlias string
 			if i < len(q.ValuesSelect) {
-				colAlias = q.ValuesSelect[i]
+				cand := q.ValuesSelect[i]
+				isCompositeGroup := false
+				for _, g := range q.ValuesFieldGroups {
+					if g.Width > 1 && g.Name == cand {
+						isCompositeGroup = true
+						break
+					}
+				}
+				if !isCompositeGroup {
+					colAlias = cand
+				}
 			} else if withColAliases {
 				colAlias = fmt.Sprintf("col%d", i+1)
 			}

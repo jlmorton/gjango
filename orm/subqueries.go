@@ -72,6 +72,49 @@ func (uq *UpdateQuery) AddUpdateValues(values map[string]any) error {
 		if name == "pk" && concreteRoot.IsCompositePK() {
 			return dberr.NewFieldError("Composite primary key fields must be updated individually.", nil)
 		}
+		if fo, isFO := field.(*ForeignObject); isFO {
+			pairs := fo.RelatedFields()
+			if len(pairs) == 0 {
+				return dberr.NewFieldError(fmt.Sprintf("Cannot update model field %q (only non-relations and foreign keys permitted).", field.Name()), nil)
+			}
+			m, isM := val.(Model)
+			if val != nil && !isM {
+				return dberr.NewFieldError(fmt.Sprintf("Cannot update field %q with %T", field.Name(), val), nil)
+			}
+			if val == nil || isNilModel(m) {
+				for _, p := range pairs {
+					owner := p[0].ModelMeta()
+					if owner != nil {
+						owner = owner.GetConcreteModel()
+					}
+					if owner != nil && owner != concreteRoot {
+						uq.AddRelatedUpdate(owner, p[0], nil)
+					} else {
+						seq = append(seq, UpdateValue{Field: p[0], Model: owner, Val: nil})
+					}
+				}
+				continue
+			}
+			if !isModelPKSetForRelation(m, m.ModelMeta()) {
+				return dberr.NewFieldError(fmt.Sprintf("Unsaved model instance %v cannot be used in an ORM query.", m), nil)
+			}
+			for _, p := range pairs {
+				tv, gErr := m.GetFieldValue(p[1].Attname())
+				if gErr != nil {
+					return gErr
+				}
+				owner := p[0].ModelMeta()
+				if owner != nil {
+					owner = owner.GetConcreteModel()
+				}
+				if owner != nil && owner != concreteRoot {
+					uq.AddRelatedUpdate(owner, p[0], tv)
+				} else {
+					seq = append(seq, UpdateValue{Field: p[0], Model: owner, Val: tv})
+				}
+			}
+			continue
+		}
 		if !field.IsConcrete() || field.IsManyToMany() {
 			return dberr.NewFieldError(fmt.Sprintf("Cannot update model field %q (only non-relations and foreign keys permitted).", field.Name()), nil)
 		}

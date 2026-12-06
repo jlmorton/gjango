@@ -1317,9 +1317,13 @@ func isModelPKSet(model Model, meta *ModelMeta) bool {
 	if len(pkFields) == 0 {
 		return false
 	}
+	adding := model.State().Adding
 	for _, pf := range pkFields {
 		val, err := model.GetFieldValue(pf.Attname())
 		if err != nil || !isValueSetForPK(pf, val) {
+			return false
+		}
+		if adding && isGoZeroValue(val) {
 			return false
 		}
 	}
@@ -1336,15 +1340,11 @@ func isAutoFieldOrParentLink(f Field) bool {
 			return false
 		}
 		seen[cur] = struct{}{}
-		o2o, ok := cur.(*OneToOneField)
-		if !ok || !o2o.ParentLink {
-			return false
+		if fk, ok := asFK(cur); ok {
+			cur = fk.resolveTargetField()
+			continue
 		}
-		targets := o2o.ForeignRelatedFields()
-		if len(targets) != 1 {
-			return false
-		}
-		cur = targets[0]
+		return false
 	}
 	return false
 }

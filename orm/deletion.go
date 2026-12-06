@@ -1401,17 +1401,16 @@ func instantiateFromKlassInfo(ki *KlassInfo, sel []SelectItem, row []any, b back
 	}
 	meta := ki.Model
 	if !isRoot {
-		// Check if PK column is NULL (for nullable LEFT OUTER JOIN select_related)
-		pkAtt := ""
-		if meta.PK != nil {
-			pkAtt = meta.PK.Attname()
+		// Check if any PK column is NULL (for nullable LEFT OUTER JOIN select_related)
+		pkAtts := make(map[string]struct{}, len(meta.PKFields()))
+		for _, pf := range meta.PKFields() {
+			pkAtts[pf.Attname()] = struct{}{}
 		}
 		for _, idx := range ki.SelectFields {
-			if idx < len(sel) && sel[idx].Target != nil && sel[idx].Target.Attname() == pkAtt {
-				if row[idx] == nil {
+			if idx < len(sel) && sel[idx].Target != nil {
+				if _, isPK := pkAtts[sel[idx].Target.Attname()]; isPK && row[idx] == nil {
 					return nil, nil
 				}
-				break
 			}
 		}
 	}

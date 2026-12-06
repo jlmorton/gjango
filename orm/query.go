@@ -1918,7 +1918,7 @@ func (q *Query) buildFilterPredicate(
 			LHSStr:       fmt.Sprintf("'%s'", relFieldName),
 			TargetFields: joinInfo.Targets,
 			TargetMeta:   joinInfo.Opts,
-			FromRelation: true,
+			FromRelation: joinInfo.FinalField == nil || joinInfo.FinalField.IsRelation(),
 		}
 		tl.validateAndPrep(q)
 		resExpr, rErr := tl.ResolveExpression(q, allowJoins, canReuse, summarize, false)

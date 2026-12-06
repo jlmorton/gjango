@@ -514,8 +514,17 @@ func (m *ModelMeta) Normalize() {
 	if !m.ManagedSet && !m.Managed {
 		m.Managed = true
 	}
-	if m.ConcreteModel == nil && !m.Proxy {
-		m.ConcreteModel = m
+	if m.ConcreteModel == nil {
+		if !m.Proxy {
+			m.ConcreteModel = m
+		} else {
+			for p := range m.Parents {
+				if p != nil {
+					m.ConcreteModel = p.GetConcreteModel()
+					break
+				}
+			}
+		}
 	}
 
 	if !m.localFieldsResolved {
@@ -806,6 +815,7 @@ func (m *ModelMeta) rebuildFieldCollections() {
 			m.CompositePKField.Meta = m
 			m.CompositePKField.Fields = append([]Field(nil), m.CompositePKFields...)
 		}
+		m.PK = m.CompositePKField
 		if _, exists := seenForward["pk"]; !exists {
 			seenForward["pk"] = struct{}{}
 			m.Fields = append(m.Fields, m.CompositePKField)
