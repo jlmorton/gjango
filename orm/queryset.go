@@ -1329,6 +1329,11 @@ func (qs *QuerySet[T]) Fetch(ctx context.Context) ([]T, error) {
 		}
 		out[i] = typed
 	}
+	qs.resultCache = append([]T(nil), out...)
+	qs.hasResultCache = true
+	if len(qs.prefetchLookups) > 0 {
+		qs.prefetchDone = true
+	}
 	return out, nil
 }
 
@@ -3634,7 +3639,11 @@ func (qs *QuerySet[T]) Explain(ctx context.Context, opts ...ExplainOption) (stri
 		}
 		parts := make([]string, len(vals))
 		for i, v := range vals {
-			parts[i] = fmt.Sprint(v)
+			if b, ok := v.([]byte); ok {
+				parts[i] = string(b)
+			} else {
+				parts[i] = fmt.Sprint(v)
+			}
 		}
 		lines = append(lines, strings.Join(parts, " | "))
 	}
@@ -4389,6 +4398,41 @@ func (r *RawQuerySet[T]) Iterator(ctx context.Context) ([]T, error) {
 		if m, ok := r.params[0].(map[string]any); ok {
 			sqlStr, params = expandNamedRawParams(sqlStr, m, b)
 		}
+	}
+	if b != nil && len(params) > 0 {
+		adapted := make([]any, len(params))
+		ops := b.Operations()
+		for i, p := range params {
+			switch v := p.(type) {
+			case time.Time:
+				if av, err := ops.AdaptDatetimeValue(v); err == nil {
+					adapted[i] = av
+				} else {
+					adapted[i] = v
+				}
+			case types.Date:
+				if av, err := ops.AdaptDateValue(v); err == nil {
+					adapted[i] = av
+				} else {
+					adapted[i] = v
+				}
+			case types.Time:
+				if av, err := ops.AdaptTimeValue(v); err == nil {
+					adapted[i] = av
+				} else {
+					adapted[i] = v
+				}
+			case Model:
+				if v != nil {
+					adapted[i] = v.PK()
+				} else {
+					adapted[i] = nil
+				}
+			default:
+				adapted[i] = p
+			}
+		}
+		params = adapted
 	}
 	rows, err := db.QueryContext(ctx, sqlStr, params...)
 	if err != nil {
