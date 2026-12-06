@@ -1256,7 +1256,10 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 
 		// 1. Single-field unique checks.
 		for _, f := range m.LocalConcreteFields {
-			if !f.IsUnique() || f.IsPrimaryKey() {
+			if !f.IsUnique() {
+				continue
+			}
+			if f.IsPrimaryKey() && f.IsAutoField() && instance.State().Adding {
 				continue
 			}
 			if _, excluded := exclSet[f.Name()]; excluded {

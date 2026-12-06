@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -228,4 +229,145 @@ func ResolveDefaultAutoField(
 		)
 	}
 	return factory, nil
+}
+
+// InitModelPositional populates model's concrete fields from positional arguments,
+// returning an IndexError-style error if len(args) exceeds the number of concrete fields.
+func InitModelPositional(model Model, args ...any) error {
+	if model == nil || model.ModelMeta() == nil {
+		return dberr.NewFieldError("model must not be nil", nil)
+	}
+	fields := model.ModelMeta().ConcreteFields
+	if len(args) > len(fields) {
+		return dberr.NewFieldError("Number of args exceeds number of fields", nil)
+	}
+	for i, arg := range args {
+		if err := model.SetFieldValue(fields[i].Attname(), arg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CopyModel creates a shallow copy of model with an independent ModelState whose
+// FieldsCache is reset, matching Django's Model.__copy__().
+func CopyModel[T Model](model T) (T, error) {
+	var zero T
+	if isNilModel(model) || model.ModelMeta() == nil {
+		return zero, dberr.NewFieldError("cannot copy nil model", nil)
+	}
+	meta := model.ModelMeta()
+	if meta.New == nil {
+		return zero, dberr.NewFieldError(fmt.Sprintf("model %s has no constructor", meta.ObjectName), nil)
+	}
+	raw := meta.New()
+	for _, f := range meta.ConcreteFields {
+		if val, err := model.GetFieldValue(f.Attname()); err == nil {
+			if err := raw.SetFieldValue(f.Attname(), val); err != nil {
+				return zero, err
+			}
+		}
+	}
+	srcState := model.State()
+	dstState := raw.State()
+	dstState.Adding = srcState.Adding
+	dstState.DB = srcState.DB
+	dstState.FieldsCache = make(map[string]any)
+	if len(srcState.DeferredFields) > 0 {
+		dstState.DeferredFields = make(map[string]struct{}, len(srcState.DeferredFields))
+		for k, v := range srcState.DeferredFields {
+			dstState.DeferredFields[k] = v
+		}
+	}
+	typed, ok := raw.(T)
+	if !ok {
+		return zero, dberr.NewFieldError(fmt.Sprintf("copy produced %T, expected %T", raw, zero), nil)
+	}
+	return typed, nil
+}
+
+// DjangoVersionKey is the key used in pickled model state payloads, matching DJANGO_VERSION_PICKLE_KEY.
+const DjangoVersionKey = "_django_version"
+
+// CurrentDjangoVersion is the Django version string recorded in pickled model payloads.
+const CurrentDjangoVersion = "5.2.20"
+
+// PickleWarning represents a non-fatal version mismatch or missing-version warning during UnpickleModel.
+type PickleWarning struct {
+	Message string
+}
+
+func (w *PickleWarning) Error() string { return w.Message }
+
+// ModelStateMap builds a serializable map of field values and state metadata for model.
+func ModelStateMap(model Model, includeVersion bool, skipKeys ...string) (map[string]any, error) {
+	if isNilModel(model) || model.ModelMeta() == nil {
+		return nil, dberr.NewFieldError("cannot serialize nil model", nil)
+	}
+	skip := make(map[string]struct{}, len(skipKeys))
+	for _, k := range skipKeys {
+		skip[k] = struct{}{}
+	}
+	state := make(map[string]any)
+	for _, f := range model.ModelMeta().ConcreteFields {
+		if _, s := skip[f.Attname()]; s {
+			continue
+		}
+		if val, err := model.GetFieldValue(f.Attname()); err == nil {
+			state[f.Attname()] = val
+		}
+	}
+	if model.State() != nil && len(model.State().Extra) > 0 {
+		for k, v := range model.State().Extra {
+			if _, s := skip[k]; !s {
+				state[k] = v
+			}
+		}
+	}
+	if includeVersion {
+		state[DjangoVersionKey] = CurrentDjangoVersion
+	}
+	return state, nil
+}
+
+// PickleModel serializes a model state map to JSON bytes.
+func PickleModel(state map[string]any) ([]byte, error) {
+	return json.Marshal(state)
+}
+
+// UnpickleModel restores a model instance from pickled JSON bytes and returns any Django version warning.
+func UnpickleModel(meta *ModelMeta, data []byte) (Model, *PickleWarning, error) {
+	if meta == nil || meta.New == nil {
+		return nil, nil, dberr.NewFieldError("model metadata/constructor required for UnpickleModel", nil)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, nil, err
+	}
+	var warn *PickleWarning
+	rawVer, hasVer := state[DjangoVersionKey]
+	if !hasVer {
+		warn = &PickleWarning{Message: "Pickled model instance's Django version is not specified."}
+	} else if verStr, ok := rawVer.(string); ok && verStr != CurrentDjangoVersion {
+		warn = &PickleWarning{
+			Message: fmt.Sprintf("Pickled model instance's Django version %s does not match the current version %s.", verStr, CurrentDjangoVersion),
+		}
+	}
+	inst := meta.New()
+	for _, f := range meta.ConcreteFields {
+		if val, ok := state[f.Attname()]; ok {
+			if err := inst.SetFieldValue(f.Attname(), val); err != nil {
+				return nil, warn, err
+			}
+		}
+	}
+	for k, v := range state {
+		if k == DjangoVersionKey {
+			continue
+		}
+		if _, err := meta.GetField(k); err != nil {
+			inst.State().SetExtra(k, v)
+		}
+	}
+	return inst, warn, nil
 }
