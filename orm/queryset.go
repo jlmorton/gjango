@@ -1944,6 +1944,9 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 		for _, name := range cfg.updateFields {
 			f, err := qs.meta.GetField(name)
 			if err != nil {
+				if _, anyErr := qs.meta.GetAnyField(name); anyErr == nil {
+					return nil, dberr.NewFieldError("bulk_create() can only be used with concrete fields in update_fields.", nil)
+				}
 				return nil, err
 			}
 			if !f.IsConcrete() || f.IsManyToMany() {
@@ -1961,6 +1964,9 @@ func (qs *QuerySet[T]) BulkCreate(ctx context.Context, objs []T, opts ...BulkCre
 			}
 			f, err := qs.meta.GetField(name)
 			if err != nil {
+				if _, anyErr := qs.meta.GetAnyField(name); anyErr == nil {
+					return nil, dberr.NewFieldError("bulk_create() can only be used with concrete fields in unique_fields.", nil)
+				}
 				return nil, err
 			}
 			if !f.IsConcrete() || f.IsManyToMany() {
