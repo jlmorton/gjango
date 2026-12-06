@@ -2,6 +2,7 @@ package orm
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"unicode"
 
@@ -9,8 +10,16 @@ import (
 	"github.com/go-django-orm/go-django-orm/db/dberr"
 )
 
+// DefaultIndexSuffix is the default suffix for auto-generated index names, matching Django's Index.suffix.
+const DefaultIndexSuffix = "idx"
+
 // IndexOption configures an IndexDef built by Index or IndexExpr.
 type IndexOption func(*IndexDef)
+
+// WithIndexSuffix sets the index name suffix (must be <= 3 characters).
+func WithIndexSuffix(suffix string) IndexOption {
+	return func(i *IndexDef) { i.Suffix = suffix }
+}
 
 // WithIndexName sets the explicit index name.
 func WithIndexName(name string) IndexOption {
@@ -116,7 +125,11 @@ func SetIndexName(meta *ModelMeta, idx *IndexDef) error {
 	if len(idx.Fields) == 0 {
 		return nil
 	}
-	tableName := meta.DBTable
+	suffix := idx.Suffix
+	if suffix == "" {
+		suffix = DefaultIndexSuffix
+	}
+	tableName := strings.Trim(meta.DBTable, "\"'`")
 	colNames := make([]string, 0, len(idx.Fields))
 	colWithOrder := make([]string, 0, len(idx.Fields))
 	for _, spec := range idx.Fields {
@@ -134,7 +147,7 @@ func SetIndexName(meta *ModelMeta, idx *IndexDef) error {
 		}
 	}
 	hashParts := append([]string{tableName}, colWithOrder...)
-	hashParts = append(hashParts, "idx")
+	hashParts = append(hashParts, suffix)
 	digest := backend.NamesDigestLen(6, hashParts...)
 
 	tPart := tableName
@@ -145,12 +158,131 @@ func SetIndexName(meta *ModelMeta, idx *IndexDef) error {
 	if len(cPart) > 7 {
 		cPart = cPart[:7]
 	}
-	name := fmt.Sprintf("%s_%s_%s_idx", tPart, cPart, digest)
+	name := fmt.Sprintf("%s_%s_%s_%s", tPart, cPart, digest, suffix)
 	if len(name) > 0 && (name[0] == '_' || unicode.IsDigit(rune(name[0]))) {
 		name = "D" + name[1:]
 	}
+	maxLen := 30
+	if len(name) > maxLen {
+		return dberr.NewFieldError("Index too long for multiple database support. Is self.suffix longer than 3 characters?", nil)
+	}
 	idx.Name = name
 	return nil
+}
+
+// EffectiveSuffix returns idx.Suffix or DefaultIndexSuffix when empty.
+func (idx IndexDef) EffectiveSuffix() string {
+	if idx.Suffix == "" {
+		return DefaultIndexSuffix
+	}
+	return idx.Suffix
+}
+
+// Clone returns a deep copy of idx.
+func (idx IndexDef) Clone() IndexDef {
+	cp := idx
+	if idx.Fields != nil {
+		cp.Fields = append([]string(nil), idx.Fields...)
+	}
+	if idx.Include != nil {
+		cp.Include = append([]string(nil), idx.Include...)
+	}
+	if idx.OpClasses != nil {
+		cp.OpClasses = append([]string(nil), idx.OpClasses...)
+	}
+	if idx.Expressions != nil {
+		cp.Expressions = make([]Expression, len(idx.Expressions))
+		for i, e := range idx.Expressions {
+			if e != nil {
+				cp.Expressions[i] = e.Clone()
+			}
+		}
+	}
+	if idx.Condition != nil {
+		cp.Condition = idx.Condition.Clone()
+	}
+	return cp
+}
+
+// Equal reports whether idx and other define the same index specification.
+func (idx IndexDef) Equal(other IndexDef) bool {
+	return idx.Name == other.Name &&
+		idx.DBTablespace == other.DBTablespace &&
+		idx.Unique == other.Unique &&
+		idx.Type == other.Type &&
+		idx.EffectiveSuffix() == other.EffectiveSuffix() &&
+		reflect.DeepEqual(idx.Fields, other.Fields) &&
+		reflect.DeepEqual(idx.Include, other.Include) &&
+		reflect.DeepEqual(idx.OpClasses, other.OpClasses) &&
+		reflect.DeepEqual(idx.Condition, other.Condition) &&
+		reflect.DeepEqual(idx.Expressions, other.Expressions)
+}
+
+// Deconstruct returns ("django.db.models.Index", args, kwargs) matching Django's Index.deconstruct.
+func (idx IndexDef) Deconstruct() (string, []any, map[string]any) {
+	kwargs := make(map[string]any)
+	if len(idx.Fields) > 0 {
+		kwargs["fields"] = append([]string(nil), idx.Fields...)
+	}
+	if idx.Name != "" {
+		kwargs["name"] = idx.Name
+	}
+	if idx.DBTablespace != "" {
+		kwargs["db_tablespace"] = idx.DBTablespace
+	}
+	if idx.Condition != nil {
+		kwargs["condition"] = idx.Condition
+	}
+	if len(idx.Include) > 0 {
+		kwargs["include"] = append([]string(nil), idx.Include...)
+	}
+	if len(idx.OpClasses) > 0 {
+		kwargs["opclasses"] = append([]string(nil), idx.OpClasses...)
+	}
+	args := make([]any, 0, len(idx.Expressions))
+	for _, e := range idx.Expressions {
+		args = append(args, e)
+	}
+	return "django.db.models.Index", args, kwargs
+}
+
+// String returns a Django-compatible repr string for idx.
+func (idx IndexDef) String() string {
+	var parts []string
+	if len(idx.Fields) > 0 {
+		quoted := make([]string, len(idx.Fields))
+		for i, f := range idx.Fields {
+			quoted[i] = fmt.Sprintf("'%s'", f)
+		}
+		parts = append(parts, fmt.Sprintf("fields=[%s]", strings.Join(quoted, ", ")))
+	}
+	if len(idx.Expressions) > 0 {
+		parts = append(parts, fmt.Sprintf("expressions=(%d)", len(idx.Expressions)))
+	}
+	if idx.Name != "" {
+		parts = append(parts, fmt.Sprintf("name='%s'", idx.Name))
+	}
+	if idx.Condition != nil {
+		parts = append(parts, fmt.Sprintf("condition=%v", idx.Condition))
+	}
+	if len(idx.Include) > 0 {
+		quoted := make([]string, len(idx.Include))
+		for i, f := range idx.Include {
+			quoted[i] = fmt.Sprintf("'%s'", f)
+		}
+		parts = append(parts, fmt.Sprintf("include=(%s)", strings.Join(quoted, ", ")))
+	}
+	if len(idx.OpClasses) > 0 {
+		quoted := make([]string, len(idx.OpClasses))
+		for i, f := range idx.OpClasses {
+			quoted[i] = fmt.Sprintf("'%s'", f)
+		}
+		parts = append(parts, fmt.Sprintf("opclasses=[%s]", strings.Join(quoted, ", ")))
+	}
+	if idx.DBTablespace != "" {
+		parts = append(parts, fmt.Sprintf("db_tablespace='%s'", idx.DBTablespace))
+	}
+	return fmt.Sprintf("<Index: %s>", strings.Join(parts, " "))
 }
 
 // OpClassExpr wraps an Expression or field with a PostgreSQL operator class (e.g. text_pattern_ops)

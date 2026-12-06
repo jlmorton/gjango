@@ -3,7 +3,9 @@ package orm
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
+	"unicode"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
 	"github.com/go-django-orm/go-django-orm/db/conn"
@@ -19,7 +21,85 @@ const (
 	DeferrableImmediate Deferrable = backend.DeferrableImmediate
 )
 
-// ExclusionOp represents a PostgreSQL/SQL exclusion operator pair (e.g. Op="&&", Expr=F("during")).
+// BaseConstraint represents Django 5.2's abstract models.BaseConstraint base type.
+type BaseConstraint struct {
+	Name                  string
+	ViolationErrorCode    string
+	ViolationErrorMessage string
+}
+
+// NewBaseConstraint constructs a BaseConstraint, requiring a non-empty name.
+func NewBaseConstraint(name string, opts ...ConstraintOption) (*BaseConstraint, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, dberr.NewFieldError("BaseConstraint.__init__() missing 1 required keyword-only argument: 'name'", nil)
+	}
+	var c ConstraintDef
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&c)
+		}
+	}
+	return &BaseConstraint{
+		Name:                  name,
+		ViolationErrorCode:    c.ViolationErrorCode,
+		ViolationErrorMessage: c.ViolationErrorMessage,
+	}, nil
+}
+
+// ContainsExpressions reports whether the base constraint contains expressions (always false).
+func (b *BaseConstraint) ContainsExpressions() bool { return false }
+
+// ConstraintSQL raises ErrNotSupported (matching Django's NotImplementedError).
+func (b *BaseConstraint) ConstraintSQL(backend.Backend, *ModelMeta) (string, error) {
+	return "", dberr.NewNotSupportedError("This method must be implemented by a subclass.", nil)
+}
+
+// CreateSQL raises ErrNotSupported (matching Django's NotImplementedError).
+func (b *BaseConstraint) CreateSQL(backend.Backend, *ModelMeta) (string, error) {
+	return "", dberr.NewNotSupportedError("This method must be implemented by a subclass.", nil)
+}
+
+// RemoveSQL raises ErrNotSupported (matching Django's NotImplementedError).
+func (b *BaseConstraint) RemoveSQL(backend.Backend, *ModelMeta) (string, error) {
+	return "", dberr.NewNotSupportedError("This method must be implemented by a subclass.", nil)
+}
+
+// Validate raises ErrNotSupported (matching Django's NotImplementedError).
+func (b *BaseConstraint) Validate(context.Context, *conn.DB, *ModelMeta, Model, ...string) error {
+	return dberr.NewNotSupportedError("This method must be implemented by a subclass.", nil)
+}
+
+// GetViolationErrorMessage returns the formatted violation error message.
+func (b *BaseConstraint) GetViolationErrorMessage() string {
+	msg := b.ViolationErrorMessage
+	if msg == "" {
+		msg = "Constraint \u201c%(name)s\u201d is violated."
+	}
+	return strings.ReplaceAll(msg, "%(name)s", b.Name)
+}
+
+// Clone returns a copy of b.
+func (b *BaseConstraint) Clone() *BaseConstraint {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	return &cp
+}
+
+// Deconstruct returns ("django.db.models.BaseConstraint", nil, kwargs).
+func (b *BaseConstraint) Deconstruct() (string, []any, map[string]any) {
+	kwargs := map[string]any{"name": b.Name}
+	if b.ViolationErrorMessage != "" {
+		kwargs["violation_error_message"] = b.ViolationErrorMessage
+	}
+	if b.ViolationErrorCode != "" {
+		kwargs["violation_error_code"] = b.ViolationErrorCode
+	}
+	return "django.db.models.BaseConstraint", nil, kwargs
+}
+
+// ExclusionExpression represents a PostgreSQL/SQL exclusion operator pair (e.g. Op="&&", Expr=F("during")).
 type ExclusionExpression struct {
 	Expr    Expression
 	Field   string
@@ -118,6 +198,21 @@ func CheckConstraint(name string, check *QNode, opts ...ConstraintOption) Constr
 	return c
 }
 
+// CheckConstraintExpr constructs a ConstraintDef for a CHECK constraint from a boolean Expression.
+func CheckConstraintExpr(name string, expr Expression, opts ...ConstraintOption) ConstraintDef {
+	c := ConstraintDef{
+		Kind:      backend.ConstraintCheck,
+		Name:      name,
+		CheckExpr: expr,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&c)
+		}
+	}
+	return c
+}
+
 // CheckConstraintSQL constructs a ConstraintDef for a CHECK constraint using raw SQL.
 func CheckConstraintSQL(name, checkSQL string, opts ...ConstraintOption) ConstraintDef {
 	c := ConstraintDef{
@@ -148,10 +243,9 @@ func ExclusionConstraint(name string, exprs []ExclusionExpression, opts ...Const
 			target = OpClass(target, ex.OpClass)
 		}
 		if ex.Op != "" {
-			target = NewRawSQL(fmt.Sprintf("%%s WITH %s", ex.Op), nil)
 			if fExpr, ok := ex.Expr.(*FExpr); ok {
-				target = NewFunc("", fExpr)
-				target.(*Func).CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+				fn := NewFunc("", fExpr)
+				fn.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 					s, p, err := compiler.Compile(fn.Expressions[0])
 					if err != nil {
 						return "", nil, err
@@ -161,6 +255,7 @@ func ExclusionConstraint(name string, exprs []ExclusionExpression, opts ...Const
 					}
 					return fmt.Sprintf("%s WITH %s", s, ex.Op), p, nil
 				}
+				target = fn
 			} else {
 				inner := ex.Expr
 				if inner == nil && ex.Field != "" {
@@ -195,9 +290,202 @@ func ExclusionConstraint(name string, exprs []ExclusionExpression, opts ...Const
 	return c
 }
 
+// ContainsExpressions reports whether c has expression terms.
+func (c ConstraintDef) ContainsExpressions() bool {
+	return len(c.Expressions) > 0
+}
+
+// GetViolationErrorMessage returns the formatted violation message for c.
+func (c ConstraintDef) GetViolationErrorMessage() string {
+	return formatViolationMessage(c)
+}
+
+// Clone returns a deep copy of c.
+func (c ConstraintDef) Clone() ConstraintDef {
+	cp := c
+	if c.Fields != nil {
+		cp.Fields = append([]string(nil), c.Fields...)
+	}
+	if c.Include != nil {
+		cp.Include = append([]string(nil), c.Include...)
+	}
+	if c.OpClasses != nil {
+		cp.OpClasses = append([]string(nil), c.OpClasses...)
+	}
+	if c.Expressions != nil {
+		cp.Expressions = make([]Expression, len(c.Expressions))
+		for i, e := range c.Expressions {
+			if e != nil {
+				cp.Expressions[i] = e.Clone()
+			}
+		}
+	}
+	if c.Check != nil {
+		cp.Check = c.Check.Clone()
+	}
+	if c.CheckExpr != nil {
+		cp.CheckExpr = c.CheckExpr.Clone()
+	}
+	if c.Condition != nil {
+		cp.Condition = c.Condition.Clone()
+	}
+	if c.NullsDistinct != nil {
+		v := *c.NullsDistinct
+		cp.NullsDistinct = &v
+	}
+	return cp
+}
+
+// Equal reports whether c and other define the same constraint.
+func (c ConstraintDef) Equal(other ConstraintDef) bool {
+	if c.Kind != other.Kind ||
+		c.Name != other.Name ||
+		c.CheckSQL != other.CheckSQL ||
+		c.Deferrable != other.Deferrable ||
+		c.ViolationErrorCode != other.ViolationErrorCode ||
+		c.ViolationErrorMessage != other.ViolationErrorMessage {
+		return false
+	}
+	if (c.NullsDistinct == nil) != (other.NullsDistinct == nil) {
+		return false
+	}
+	if c.NullsDistinct != nil && *c.NullsDistinct != *other.NullsDistinct {
+		return false
+	}
+	return reflect.DeepEqual(c.Fields, other.Fields) &&
+		reflect.DeepEqual(c.Include, other.Include) &&
+		reflect.DeepEqual(c.OpClasses, other.OpClasses) &&
+		reflect.DeepEqual(c.Check, other.Check) &&
+		reflect.DeepEqual(c.CheckExpr, other.CheckExpr) &&
+		reflect.DeepEqual(c.Condition, other.Condition) &&
+		reflect.DeepEqual(c.Expressions, other.Expressions)
+}
+
+// Deconstruct returns Django-compatible (path, args, kwargs) for c.
+func (c ConstraintDef) Deconstruct() (string, []any, map[string]any) {
+	kwargs := map[string]any{"name": c.Name}
+	if c.ViolationErrorMessage != "" {
+		kwargs["violation_error_message"] = c.ViolationErrorMessage
+	}
+	if c.ViolationErrorCode != "" {
+		kwargs["violation_error_code"] = c.ViolationErrorCode
+	}
+	switch c.Kind {
+	case backend.ConstraintCheck:
+		if c.Check != nil {
+			kwargs["condition"] = c.Check
+		} else if c.CheckExpr != nil {
+			kwargs["condition"] = c.CheckExpr
+		} else if c.CheckSQL != "" {
+			kwargs["condition"] = c.CheckSQL
+		}
+		return "django.db.models.CheckConstraint", nil, kwargs
+	case backend.ConstraintUnique:
+		if len(c.Fields) > 0 {
+			kwargs["fields"] = append([]string(nil), c.Fields...)
+		}
+		if c.Condition != nil {
+			kwargs["condition"] = c.Condition
+		}
+		if c.Deferrable != DeferrableNone {
+			kwargs["deferrable"] = c.Deferrable
+		}
+		if len(c.Include) > 0 {
+			kwargs["include"] = append([]string(nil), c.Include...)
+		}
+		if len(c.OpClasses) > 0 {
+			kwargs["opclasses"] = append([]string(nil), c.OpClasses...)
+		}
+		if c.NullsDistinct != nil {
+			kwargs["nulls_distinct"] = *c.NullsDistinct
+		}
+		args := make([]any, 0, len(c.Expressions))
+		for _, e := range c.Expressions {
+			args = append(args, e)
+		}
+		return "django.db.models.UniqueConstraint", args, kwargs
+	default:
+		return "django.db.models.BaseConstraint", nil, kwargs
+	}
+}
+
+// String returns a Django-compatible repr string for c.
+func (c ConstraintDef) String() string {
+	var parts []string
+	switch c.Kind {
+	case backend.ConstraintCheck:
+		if c.Check != nil {
+			parts = append(parts, fmt.Sprintf("condition=%v", c.Check))
+		} else if c.CheckExpr != nil {
+			parts = append(parts, fmt.Sprintf("condition=%v", c.CheckExpr))
+		} else if c.CheckSQL != "" {
+			parts = append(parts, fmt.Sprintf("condition=%q", c.CheckSQL))
+		}
+		parts = append(parts, fmt.Sprintf("name='%s'", c.Name))
+		if c.ViolationErrorCode != "" {
+			parts = append(parts, fmt.Sprintf("violation_error_code='%s'", c.ViolationErrorCode))
+		}
+		if c.ViolationErrorMessage != "" {
+			parts = append(parts, fmt.Sprintf("violation_error_message='%s'", c.ViolationErrorMessage))
+		}
+		return fmt.Sprintf("<CheckConstraint: %s>", strings.Join(parts, " "))
+	case backend.ConstraintUnique:
+		if len(c.Fields) > 0 {
+			quoted := make([]string, len(c.Fields))
+			for i, f := range c.Fields {
+				quoted[i] = fmt.Sprintf("'%s'", f)
+			}
+			parts = append(parts, fmt.Sprintf("fields=(%s)", strings.Join(quoted, ", ")))
+		}
+		if len(c.Expressions) > 0 {
+			parts = append(parts, fmt.Sprintf("expressions=(%d)", len(c.Expressions)))
+		}
+		parts = append(parts, fmt.Sprintf("name='%s'", c.Name))
+		if c.Condition != nil {
+			parts = append(parts, fmt.Sprintf("condition=%v", c.Condition))
+		}
+		if c.Deferrable != DeferrableNone {
+			parts = append(parts, fmt.Sprintf("deferrable=Deferrable.%s", c.Deferrable))
+		}
+		if len(c.Include) > 0 {
+			quoted := make([]string, len(c.Include))
+			for i, f := range c.Include {
+				quoted[i] = fmt.Sprintf("'%s'", f)
+			}
+			parts = append(parts, fmt.Sprintf("include=(%s)", strings.Join(quoted, ", ")))
+		}
+		if len(c.OpClasses) > 0 {
+			quoted := make([]string, len(c.OpClasses))
+			for i, f := range c.OpClasses {
+				quoted[i] = fmt.Sprintf("'%s'", f)
+			}
+			parts = append(parts, fmt.Sprintf("opclasses=[%s]", strings.Join(quoted, ", ")))
+		}
+		if c.NullsDistinct != nil {
+			if *c.NullsDistinct {
+				parts = append(parts, "nulls_distinct=True")
+			} else {
+				parts = append(parts, "nulls_distinct=False")
+			}
+		}
+		if c.ViolationErrorCode != "" {
+			parts = append(parts, fmt.Sprintf("violation_error_code='%s'", c.ViolationErrorCode))
+		}
+		if c.ViolationErrorMessage != "" {
+			parts = append(parts, fmt.Sprintf("violation_error_message='%s'", c.ViolationErrorMessage))
+		}
+		return fmt.Sprintf("<UniqueConstraint: %s>", strings.Join(parts, " "))
+	default:
+		return fmt.Sprintf("<BaseConstraint: name='%s'>", c.Name)
+	}
+}
+
 // ValidateConstraintDef validates structural invariants of c matching Django 5.2's constraint constructors.
 func ValidateConstraintDef(c ConstraintDef) error {
 	if strings.TrimSpace(c.Name) == "" {
+		if c.Kind == backend.ConstraintUnique {
+			return dberr.NewFieldError("A unique constraint must be named.", nil)
+		}
 		return dberr.NewFieldError("A constraint must be named.", nil)
 	}
 	switch c.Kind {
@@ -227,8 +515,11 @@ func ValidateConstraintDef(c ConstraintDef) error {
 			return dberr.NewFieldError("UniqueConstraint.fields and UniqueConstraint.opclasses must have the same number of elements.", nil)
 		}
 	case backend.ConstraintCheck:
-		if c.Check == nil && strings.TrimSpace(c.CheckSQL) == "" {
+		if c.Check == nil && c.CheckExpr == nil && strings.TrimSpace(c.CheckSQL) == "" {
 			return dberr.NewFieldError("CheckConstraint requires Check (*QNode) or CheckSQL.", nil)
+		}
+		if c.CheckExpr != nil && !c.CheckExpr.Conditional() {
+			return dberr.NewFieldError("CheckConstraint.condition must be a Q instance or boolean expression.", nil)
 		}
 	}
 	return nil
@@ -237,9 +528,63 @@ func ValidateConstraintDef(c ConstraintDef) error {
 func formatViolationMessage(c ConstraintDef) string {
 	msg := c.ViolationErrorMessage
 	if msg == "" {
-		msg = fmt.Sprintf("Constraint %q is violated.", c.Name)
+		msg = "Constraint \u201c%(name)s\u201d is violated."
 	}
 	return strings.ReplaceAll(msg, "%(name)s", c.Name)
+}
+
+func splitCamelWords(s string) string {
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	var sb strings.Builder
+	for i, r := range runes {
+		if i > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || (unicode.IsUpper(prev) && nextLower) {
+				sb.WriteByte(' ')
+			}
+		}
+		sb.WriteRune(unicode.ToLower(r))
+	}
+	return sb.String()
+}
+
+func capFirst(s string) string {
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	runes[0] = unicode.ToUpper(runes[0])
+	return string(runes)
+}
+
+// UniqueErrorMessage formats Django's default unique_error_message for model and fieldNames.
+func UniqueErrorMessage(meta *ModelMeta, fieldNames []string) string {
+	if meta == nil || len(fieldNames) == 0 {
+		return ""
+	}
+	modelName := capFirst(splitCamelWords(meta.ObjectName))
+	labels := make([]string, len(fieldNames))
+	for i, fname := range fieldNames {
+		label := strings.ReplaceAll(fname, "_", " ")
+		if f, err := meta.GetField(fname); err == nil && f.Name() != "" {
+			label = strings.ReplaceAll(f.Name(), "_", " ")
+		}
+		labels[i] = capFirst(label)
+	}
+	var joined string
+	switch len(labels) {
+	case 1:
+		joined = labels[0]
+	case 2:
+		joined = labels[0] + " and " + labels[1]
+	default:
+		joined = strings.Join(labels[:len(labels)-1], ", ") + " and " + labels[len(labels)-1]
+	}
+	return fmt.Sprintf("%s with this %s already exists.", modelName, joined)
 }
 
 // ValidateConstraints validates all Constraints defined on instance's ModelMeta.
@@ -268,25 +613,259 @@ func ValidateConstraint(ctx context.Context, db *conn.DB, meta *ModelMeta, insta
 
 	switch c.Kind {
 	case backend.ConstraintUnique:
-		if len(c.Fields) == 0 {
-			return nil
+		return validateUniqueConstraint(ctx, db, meta, instance, c, exclSet)
+	case backend.ConstraintCheck:
+		return validateCheckConstraint(ctx, db, meta, instance, c, exclSet)
+	}
+	return nil
+}
+
+func isFieldExcluded(meta *ModelMeta, f Field, exclSet map[string]struct{}) bool {
+	if len(exclSet) == 0 || f == nil {
+		return false
+	}
+	if _, ok := exclSet[f.Name()]; ok {
+		return true
+	}
+	if _, ok := exclSet[f.Attname()]; ok {
+		return true
+	}
+	if meta != nil && meta.PK != nil && f == meta.PK {
+		if _, ok := exclSet["pk"]; ok {
+			return true
 		}
-		if db == nil {
-			return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	if gf, ok := f.(*GeneratedField); ok {
+		if exprRefsExcluded(meta, gf.Expression, exclSet) {
+			return true
 		}
-		nullsNotDistinct := c.NullsDistinct != nil && !*c.NullsDistinct
-		filters := make(KV, len(c.Fields))
-		for _, fname := range c.Fields {
-			if _, excluded := exclSet[fname]; excluded {
-				return nil
+	}
+	return false
+}
+
+func exprRefsExcluded(meta *ModelMeta, expr Expression, exclSet map[string]struct{}) bool {
+	if expr == nil || len(exclSet) == 0 {
+		return false
+	}
+	switch v := expr.(type) {
+	case *Col:
+		return isFieldExcluded(meta, v.Target, exclSet)
+	case *FExpr:
+		name := strings.SplitN(v.Name, LookupSep, 2)[0]
+		if _, ok := exclSet[name]; ok {
+			return true
+		}
+		if meta != nil {
+			if f, err := meta.GetField(name); err == nil {
+				return isFieldExcluded(meta, f, exclSet)
 			}
+		}
+		return false
+	case *RawSQL:
+		if meta != nil {
+			for _, f := range meta.ConcreteFields {
+				if isFieldExcluded(meta, f, exclSet) {
+					if strings.Contains(v.SQL, `"`+f.Column()+`"`) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	case *When:
+		if v.CondExpr != nil && exprRefsExcluded(meta, v.CondExpr, exclSet) {
+			return true
+		}
+		if qn, ok := v.Condition.(*QNode); ok && qNodeRefsExcluded(meta, qn, exclSet) {
+			return true
+		}
+		return exprRefsExcluded(meta, v.Then, exclSet)
+	}
+	for _, sub := range expr.GetSourceExpressions() {
+		if exprRefsExcluded(meta, sub, exclSet) {
+			return true
+		}
+	}
+	return false
+}
+
+func qNodeRefsExcluded(meta *ModelMeta, qNode *QNode, exclSet map[string]struct{}) bool {
+	if qNode == nil || len(exclSet) == 0 {
+		return false
+	}
+	q := NewQuery(meta)
+	q.AliasCols = false
+	if err := q.AddQ(qNode); err != nil {
+		return false
+	}
+	return exprRefsExcluded(meta, q.Where, exclSet)
+}
+
+func instanceFieldExprMap(db *conn.DB, meta *ModelMeta, instance Model) map[string]Expression {
+	res := make(map[string]Expression, len(meta.ConcreteFields))
+	var b backend.Backend
+	if db != nil {
+		b = db.Backend()
+	}
+	// First pass: non-generated concrete fields.
+	colSubst := make(map[string]rawColSubst)
+	for _, f := range meta.ConcreteFields {
+		if f.IsGenerated() {
+			continue
+		}
+		v, err := instance.GetFieldValue(f.Attname())
+		if err != nil {
+			continue
+		}
+		if f.HasDBDefault() && !f.IsNull() && !f.HasDefault() && instance.State().Adding && isGoZeroValue(v) {
+			rawExpr := NewRawSQL(f.DBDefaultSQL(), nil, f)
+			res[f.Name()] = rawExpr
+			res[f.Attname()] = rawExpr
+			colSubst[f.Column()] = rawColSubst{sql: f.DBDefaultSQL()}
+			continue
+		}
+		prep := v
+		if b != nil {
+			if p, pErr := f.GetDBPrepValue(v, b, false); pErr == nil {
+				prep = p
+			}
+		}
+		valExpr := NewValue(prep, f)
+		res[f.Name()] = valExpr
+		res[f.Attname()] = valExpr
+		ph := "?"
+		if b != nil {
+			ph = b.Operations().Placeholder(1)
+		}
+		colSubst[f.Column()] = rawColSubst{sql: ph, hasParam: true, param: prep}
+	}
+	// Second pass: generated fields.
+	for _, f := range meta.ConcreteFields {
+		if !f.IsGenerated() {
+			continue
+		}
+		gf, ok := f.(*GeneratedField)
+		if !ok || gf.Expression == nil {
+			continue
+		}
+		genExpr := replaceRawAndColRefs(gf.Expression, res, colSubst, b)
+		res[f.Name()] = genExpr
+		res[f.Attname()] = genExpr
+	}
+	return res
+}
+
+type rawColSubst struct {
+	sql      string
+	hasParam bool
+	param    any
+}
+
+func replaceRawAndColRefs(expr Expression, exprMap map[string]Expression, colSubst map[string]rawColSubst, b backend.Backend) Expression {
+	if expr == nil {
+		return nil
+	}
+	switch v := expr.(type) {
+	case *Col:
+		if v.Target != nil {
+			if rep, ok := exprMap[v.Target.Name()]; ok {
+				return rep.Clone()
+			}
+			if rep, ok := exprMap[v.Target.Attname()]; ok {
+				return rep.Clone()
+			}
+		}
+		return v.Clone()
+	case *FExpr:
+		if rep, ok := exprMap[v.Name]; ok {
+			return rep.Clone()
+		}
+		return v.Clone()
+	case *RawSQL:
+		sqlStr, params := substituteRawSQLColumns(v.SQL, v.Params, colSubst, b)
+		return NewRawSQL(sqlStr, params, v.OutputField)
+	}
+	cp := expr.Clone()
+	srcs := cp.GetSourceExpressions()
+	if len(srcs) > 0 {
+		updated := make([]Expression, len(srcs))
+		for i, s := range srcs {
+			updated[i] = replaceRawAndColRefs(s, exprMap, colSubst, b)
+		}
+		cp.SetSourceExpressions(updated)
+	}
+	return cp
+}
+
+func substituteRawSQLColumns(rawSQL string, baseParams []any, colSubst map[string]rawColSubst, _ backend.Backend) (string, []any) {
+	if len(colSubst) == 0 || !strings.Contains(rawSQL, `"`) {
+		return rawSQL, append([]any(nil), baseParams...)
+	}
+	var sb strings.Builder
+	params := append([]any(nil), baseParams...)
+	inSingleQuote := false
+	for i := 0; i < len(rawSQL); i++ {
+		ch := rawSQL[i]
+		if ch == '\'' {
+			inSingleQuote = !inSingleQuote
+			sb.WriteByte(ch)
+			continue
+		}
+		if !inSingleQuote && ch == '"' {
+			end := strings.IndexByte(rawSQL[i+1:], '"')
+			if end >= 0 {
+				ident := rawSQL[i+1 : i+1+end]
+				if sub, ok := colSubst[ident]; ok {
+					sb.WriteString(sub.sql)
+					if sub.hasParam {
+						params = append(params, sub.param)
+					}
+					i = i + 1 + end
+					continue
+				}
+			}
+		}
+		sb.WriteByte(ch)
+	}
+	return sb.String(), params
+}
+
+func validateUniqueConstraint(ctx context.Context, db *conn.DB, meta *ModelMeta, instance Model, c ConstraintDef, exclSet map[string]struct{}) error {
+	if len(c.Fields) == 0 && len(c.Expressions) == 0 {
+		return nil
+	}
+	if db == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	if c.Condition != nil && qNodeRefsExcluded(meta, c.Condition, exclSet) {
+		return nil
+	}
+
+	nullsNotDistinct := c.NullsDistinct != nil && !*c.NullsDistinct
+	qs := NewQuerySet[Model](db, meta)
+
+	if len(c.Fields) > 0 {
+		filters := make(KV, len(c.Fields))
+		var generatedFields []*GeneratedField
+		for _, fname := range c.Fields {
 			f, err := meta.GetField(fname)
 			if err != nil {
 				return err
 			}
+			if isFieldExcluded(meta, f, exclSet) {
+				return nil
+			}
+			if gf, isGen := f.(*GeneratedField); isGen {
+				generatedFields = append(generatedFields, gf)
+				continue
+			}
 			val, err := instance.GetFieldValue(f.Attname())
 			if err != nil {
 				return err
+			}
+			if f.HasDBDefault() && !f.IsNull() && !f.HasDefault() && instance.State().Adding && isGoZeroValue(val) {
+				qs = qs.Filter(Exact(F(f.Name()), NewRawSQL(f.DBDefaultSQL(), nil, f)))
+				continue
 			}
 			isEmptyNull := val == nil
 			if !isEmptyNull {
@@ -309,47 +888,131 @@ func ValidateConstraint(ctx context.Context, db *conn.DB, meta *ModelMeta, insta
 				filters[f.Name()] = val
 			}
 		}
+		if len(filters) > 0 {
+			qs = qs.Filter(filters)
+		}
+		if len(generatedFields) > 0 {
+			exprMap := instanceFieldExprMap(db, meta, instance)
+			for _, gf := range generatedFields {
+				valExpr := exprMap[gf.Name()]
+				if valExpr == nil {
+					continue
+				}
+				if nullsNotDistinct {
+					cond := Q(Exact(F(gf.Name()), valExpr)).Or(Q(IsNull(F(gf.Name()), true), IsNull(valExpr, true)))
+					qs = qs.Filter(cond)
+				} else {
+					qs = qs.Filter(Exact(F(gf.Name()), valExpr))
+				}
+			}
+		}
+	} else {
+		for _, expr := range c.Expressions {
+			if exprRefsExcluded(meta, expr, exclSet) {
+				return nil
+			}
+		}
+		exprMap := instanceFieldExprMap(db, meta, instance)
+		q := NewQuery(meta)
+		for _, expr := range c.Expressions {
+			checkExpr := expr
+			if ob, ok := checkExpr.(*OrderBy); ok {
+				checkExpr = ob.Expr
+			}
+			resolved, err := checkExpr.ResolveExpression(q, false, nil, false, false)
+			if err != nil {
+				return err
+			}
+			rhs := replaceRawAndColRefs(resolved, exprMap, nil, db.Backend())
+			if nullsNotDistinct {
+				cond := Q(Exact(checkExpr, rhs)).Or(Q(IsNull(checkExpr, true), IsNull(rhs, true)))
+				qs = qs.Filter(cond)
+			} else {
+				qs = qs.Filter(Exact(checkExpr, rhs))
+			}
+		}
+	}
 
-		qs := NewQuerySet[Model](db, meta).Filter(filters)
-		if c.Condition != nil {
-			qs = qs.Filter(c.Condition)
-		}
-		if !instance.State().Adding && isModelPKSet(instance, meta) {
-			qs = qs.Exclude(KV{"pk": instance.PK()})
-		}
-		exists, err := qs.Exists(ctx)
+	if !instance.State().Adding && isModelPKSet(instance, meta) {
+		qs = qs.Exclude(KV{"pk": instance.PK()})
+	}
+	if c.Condition != nil {
+		// Check whether instance itself satisfies the partial constraint condition.
+		matchesCond, err := evaluatePredicateOnInstance(ctx, db, meta, instance, c.Condition, nil, false)
 		if err != nil {
-			return err
+			return nil
 		}
-		if exists {
-			return dberr.NewValidationError(formatViolationMessage(c), c.ViolationErrorCode, map[string]any{"name": c.Name})
+		if !matchesCond {
+			return nil
 		}
+		qs = qs.Filter(c.Condition)
+	}
 
-	case backend.ConstraintCheck:
-		if c.Check == nil {
-			return nil
+	exists, err := qs.Exists(ctx)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if len(c.Fields) > 0 && c.Condition == nil && c.ViolationErrorMessage == "" {
+			code := c.ViolationErrorCode
+			if code == "" {
+				code = "unique_together"
+			}
+			return dberr.NewValidationError(UniqueErrorMessage(meta, c.Fields), code, map[string]any{"name": c.Name})
 		}
-		if db == nil {
-			return nil
-		}
-		// Evaluate Check using a SELECT 1 WHERE <check> with field values substituted via CTE/literal check,
-		// or via QNode evaluation on instance fields.
-		ok, err := evaluateQOnInstance(ctx, db, meta, instance, c.Check)
-		if err != nil {
-			return nil
-		}
-		if !ok {
-			return dberr.NewValidationError(formatViolationMessage(c), c.ViolationErrorCode, map[string]any{"name": c.Name})
-		}
+		return dberr.NewValidationError(formatViolationMessage(c), c.ViolationErrorCode, map[string]any{"name": c.Name})
 	}
 	return nil
 }
 
-func evaluateQOnInstance(ctx context.Context, db *conn.DB, meta *ModelMeta, instance Model, qNode *QNode) (bool, error) {
+func validateCheckConstraint(ctx context.Context, db *conn.DB, meta *ModelMeta, instance Model, c ConstraintDef, exclSet map[string]struct{}) error {
+	if c.Check == nil && c.CheckExpr == nil {
+		return nil
+	}
+	if c.CheckExpr != nil {
+		if _, isRaw := c.CheckExpr.(*RawSQL); isRaw {
+			return nil
+		}
+		if exprRefsExcluded(meta, c.CheckExpr, exclSet) {
+			return nil
+		}
+	}
+	if c.Check != nil && qNodeRefsExcluded(meta, c.Check, exclSet) {
+		return nil
+	}
+	if db == nil {
+		return nil
+	}
+	coalesceNull := db.Features() == nil || db.Features().SupportsComparingBooleanExpr()
+	ok, err := evaluatePredicateOnInstance(ctx, db, meta, instance, c.Check, c.CheckExpr, coalesceNull)
+	if err != nil {
+		return nil
+	}
+	if !ok {
+		return dberr.NewValidationError(formatViolationMessage(c), c.ViolationErrorCode, map[string]any{"name": c.Name})
+	}
+	return nil
+}
+
+func evaluatePredicateOnInstance(
+	ctx context.Context,
+	db *conn.DB,
+	meta *ModelMeta,
+	instance Model,
+	qNode *QNode,
+	checkExpr Expression,
+	coalesceNull bool,
+) (bool, error) {
 	q := NewQuery(meta)
 	q.AliasCols = false
-	if err := q.AddQ(qNode); err != nil {
-		return true, err
+	if qNode != nil {
+		if err := q.AddQ(qNode); err != nil {
+			return true, err
+		}
+	} else if checkExpr != nil {
+		if err := q.AddQ(Q(checkExpr)); err != nil {
+			return true, err
+		}
 	}
 	compiler := NewSQLCompiler(q, db.Backend())
 	whereSQL, params, err := compiler.Compile(q.Where)
@@ -363,13 +1026,26 @@ func evaluateQOnInstance(ctx context.Context, db *conn.DB, meta *ModelMeta, inst
 		return true, err
 	}
 
-	// Build a single-row VALUES / SELECT alias expression for all concrete fields on meta.
 	qn := db.Backend().Operations().QuoteName
 	var cols []string
 	var vals []any
+	var genCols []string
 	for _, f := range meta.ConcreteFields {
+		if f.IsGenerated() {
+			if gf, ok := f.(*GeneratedField); ok && gf.Expression != nil {
+				genSQL, genParams, gErr := compiler.Compile(gf.Expression)
+				if gErr == nil && len(genParams) == 0 {
+					genCols = append(genCols, fmt.Sprintf("(%s) AS %s", genSQL, qn(f.Column())))
+				}
+			}
+			continue
+		}
 		v, err := instance.GetFieldValue(f.Attname())
 		if err != nil {
+			continue
+		}
+		if f.HasDBDefault() && !f.IsNull() && !f.HasDefault() && instance.State().Adding && isGoZeroValue(v) {
+			cols = append(cols, fmt.Sprintf("%s AS %s", f.DBDefaultSQL(), qn(f.Column())))
 			continue
 		}
 		prep, err := f.GetDBPrepValue(v, db.Backend(), false)
@@ -382,12 +1058,11 @@ func evaluateQOnInstance(ctx context.Context, db *conn.DB, meta *ModelMeta, inst
 	if len(cols) == 0 {
 		return true, nil
 	}
+
 	var allArgs []any
 	allArgs = append(allArgs, vals...)
-	// Rewrite placeholders in whereSQL if numbered ($1, $2, ...).
 	finalWhere := whereSQL
 	if db.Backend().Operations().Placeholder(1) != "?" && len(vals) > 0 {
-		// Recompile with ParamOffset = len(vals)
 		c2 := NewSQLCompiler(q, db.Backend())
 		c2.ParamCount = len(vals)
 		c2.ParamOffset = len(vals)
@@ -397,7 +1072,16 @@ func evaluateQOnInstance(ctx context.Context, db *conn.DB, meta *ModelMeta, inst
 		}
 	}
 	allArgs = append(allArgs, params...)
-	sqlStr := fmt.Sprintf("SELECT 1 FROM (SELECT %s) %s WHERE %s", strings.Join(cols, ", "), qn(meta.DBTable), finalWhere)
+
+	fromExpr := fmt.Sprintf("(SELECT %s)", strings.Join(cols, ", "))
+	if len(genCols) > 0 {
+		fromExpr = fmt.Sprintf("(SELECT *, %s FROM %s)", strings.Join(genCols, ", "), fromExpr)
+	}
+	whereClause := finalWhere
+	if coalesceNull {
+		whereClause = fmt.Sprintf("COALESCE((%s), 1)", finalWhere)
+	}
+	sqlStr := fmt.Sprintf("SELECT 1 FROM %s %s WHERE %s", fromExpr, qn(meta.DBTable), whereClause)
 	var one int
 	if err := db.QueryRowContext(ctx, sqlStr, allArgs...).Scan(&one); err != nil {
 		return false, nil

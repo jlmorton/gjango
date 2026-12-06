@@ -455,8 +455,8 @@ func (s *SQLiteSchemaEditor) AlterColumn(ctx context.Context, tableName string, 
 	return s.remakeTable(ctx, tableName, remakeOpts{oldCol: &oldCol, newCol: &newCol})
 }
 
-// CreateIndex creates an index on tableName.
-func (s *SQLiteSchemaEditor) CreateIndex(ctx context.Context, tableName string, idx backend.IndexSpec) error {
+// CreateIndexSQL returns the CREATE [UNIQUE] INDEX statement for tableName and idx.
+func (s *SQLiteSchemaEditor) CreateIndexSQL(tableName string, idx backend.IndexSpec) string {
 	var terms []string
 	if len(idx.Expressions) > 0 {
 		terms = append(terms, idx.Expressions...)
@@ -477,7 +477,12 @@ func (s *SQLiteSchemaEditor) CreateIndex(ctx context.Context, tableName string, 
 	if idx.Where != "" {
 		query += " WHERE " + idx.Where
 	}
-	return s.execSQL(ctx, query)
+	return query
+}
+
+// CreateIndex creates an index on tableName.
+func (s *SQLiteSchemaEditor) CreateIndex(ctx context.Context, tableName string, idx backend.IndexSpec) error {
+	return s.execSQL(ctx, s.CreateIndexSQL(tableName, idx))
 }
 
 // DropIndex drops indexName.

@@ -63,6 +63,7 @@ type IndexDef struct {
 	DBTablespace string
 	Unique       bool
 	Type         string
+	Suffix       string
 }
 
 // ConstraintDef represents a Django Meta.constraints entry.
@@ -72,6 +73,7 @@ type ConstraintDef struct {
 	Fields                []string
 	Expressions           []Expression
 	Check                 *QNode
+	CheckExpr             Expression
 	CheckSQL              string
 	Condition             *QNode
 	Include               []string
