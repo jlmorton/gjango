@@ -681,6 +681,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 		return result, nil
 	}
 
+	probe := NewSQLCompiler(c.Query, c.Backend)
 	for _, item := range rawOrdering {
 		switch v := item.(type) {
 		case string:
@@ -713,7 +714,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 					orderExpr = NewRef(fieldPath, ann)
 				}
 				ob := NewOrderBy(orderExpr, desc)
-				sqlStr, params, err := c.Compile(ob)
+				sqlStr, params, err := probe.Compile(ob)
 				if err != nil {
 					return nil, err
 				}
@@ -759,7 +760,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				}
 				if allTrOK {
 					ob := NewOrderBy(curExpr, desc)
-					sqlStr, params, err := c.Compile(ob)
+					sqlStr, params, err := probe.Compile(ob)
 					if err != nil {
 						return nil, err
 					}
@@ -779,7 +780,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if _, ok := q.ExtraSelect[fieldPath]; ok {
 				qn := c.Backend.Operations().QuoteName
 				ob := NewOrderBy(NewRawSQL(qn(fieldPath), nil), desc)
-				sqlStr, params, err := c.Compile(ob)
+				sqlStr, params, err := probe.Compile(ob)
 				if err != nil {
 					return nil, err
 				}
@@ -804,7 +805,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 					appendItem(OrderByItem{SQL: randSQL})
 					continue
 				}
-				sqlStr, params, err := c.Compile(ob)
+				sqlStr, params, err := probe.Compile(ob)
 				if err != nil {
 					return nil, err
 				}
@@ -833,7 +834,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 					}
 				}
 			}
-			sqlStr, params, err := c.Compile(obRes)
+			sqlStr, params, err := probe.Compile(obRes)
 			if err != nil {
 				return nil, err
 			}
@@ -858,7 +859,7 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 				return nil, err
 			}
 			ob := NewOrderBy(res, q.Reversed)
-			sqlStr, params, err := c.Compile(ob)
+			sqlStr, params, err := probe.Compile(ob)
 			if err != nil {
 				return nil, err
 			}
@@ -1217,19 +1218,11 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 		return nil, nil
 	}
 
+	probe := NewSQLCompiler(c.Query, c.Backend)
 	out := make([]SelectItem, 0, len(exprs))
 	seen := make(map[string]struct{}, len(exprs))
 	for _, expr := range exprs {
-		sqlStr, params, err := c.Compile(expr)
-		if err == dberr.ErrEmptyResultSet {
-			if val, ok := emptyResultSetValue(expr); ok {
-				sqlStr, params, err = c.Compile(NewValue(val))
-			} else {
-				sqlStr, params, err = "0", nil, nil
-			}
-		} else if err == dberr.ErrFullResultSet {
-			sqlStr, params, err = c.Compile(NewValue(true))
-		}
+		sqlStr, params, err := probe.compileGroupByExpr(expr)
 		if err != nil {
 			return nil, err
 		}
@@ -1248,6 +1241,20 @@ func (c *SQLCompiler) GetGroupBy(selectItems []SelectItem, orderBy []OrderByItem
 		})
 	}
 	return out, nil
+}
+
+func (c *SQLCompiler) compileGroupByExpr(expr Expression) (string, []any, error) {
+	sqlStr, params, err := c.Compile(expr)
+	if err == dberr.ErrEmptyResultSet {
+		if val, ok := emptyResultSetValue(expr); ok {
+			sqlStr, params, err = c.Compile(NewValue(val))
+		} else {
+			sqlStr, params, err = "0", nil, nil
+		}
+	} else if err == dberr.ErrFullResultSet {
+		sqlStr, params, err = c.Compile(NewValue(true))
+	}
+	return sqlStr, params, err
 }
 
 // GetFromClause builds the FROM and JOIN clauses for active aliases (refcount > 0).
@@ -1377,10 +1384,24 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	if len(groupBy) > 0 {
 		gbSQLs := make([]string, 0, len(groupBy))
 		for _, gb := range groupBy {
-			gbSQLs = append(gbSQLs, gb.SQL)
-			params = append(params, gb.Params...)
+			if gb.Expr != nil {
+				s, p, err := c.compileGroupByExpr(gb.Expr)
+				if err != nil {
+					return "", nil, err
+				}
+				if s == "" {
+					continue
+				}
+				gbSQLs = append(gbSQLs, s)
+				params = append(params, p...)
+			} else {
+				gbSQLs = append(gbSQLs, gb.SQL)
+				params = append(params, gb.Params...)
+			}
 		}
-		result = append(result, "GROUP BY", strings.Join(gbSQLs, ", "))
+		if len(gbSQLs) > 0 {
+			result = append(result, "GROUP BY", strings.Join(gbSQLs, ", "))
+		}
 	}
 
 	// HAVING
@@ -1409,8 +1430,17 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 	if len(orderBy) > 0 {
 		obSQLs := make([]string, 0, len(orderBy))
 		for _, ob := range orderBy {
-			obSQLs = append(obSQLs, ob.SQL)
-			params = append(params, ob.Params...)
+			if ob.Expr != nil {
+				s, p, err := c.Compile(ob.Expr)
+				if err != nil {
+					return "", nil, err
+				}
+				obSQLs = append(obSQLs, s)
+				params = append(params, p...)
+			} else {
+				obSQLs = append(obSQLs, ob.SQL)
+				params = append(params, ob.Params...)
+			}
 		}
 		result = append(result, "ORDER BY", strings.Join(obSQLs, ", "))
 	}
@@ -1778,9 +1808,10 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 	} else if len(ob) > 0 {
 		obSQLs := make([]string, 0, len(ob))
 		for _, o := range ob {
-			s := o.SQL
+			var s string
+			var p []any
 			// Compound queries cannot reference table-qualified columns in trailing ORDER BY on SQLite/standard SQL.
-			if c.Backend == nil || c.Backend.Vendor() == "sqlite" {
+			if (c.Backend == nil || c.Backend.Vendor() == "sqlite") && o.Expr != nil {
 				if obExpr, ok := o.Expr.(*OrderBy); ok {
 					if col, ok := obExpr.Expr.(*Col); ok && col.Target != nil {
 						dir := "ASC"
@@ -1791,8 +1822,20 @@ func (c *SQLCompiler) compileCombinedQuery(withLimits bool) (string, []any, erro
 					}
 				}
 			}
+			if s == "" {
+				if o.Expr != nil {
+					var err error
+					s, p, err = c.Compile(o.Expr)
+					if err != nil {
+						return "", nil, err
+					}
+				} else {
+					s = o.SQL
+					p = o.Params
+				}
+			}
 			obSQLs = append(obSQLs, s)
-			params = append(params, o.Params...)
+			params = append(params, p...)
 		}
 		combined += " ORDER BY " + strings.Join(obSQLs, ", ")
 	}
