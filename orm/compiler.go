@@ -508,12 +508,6 @@ func (c *SQLCompiler) appendSelectRelated(
 						isMulti = true
 						break
 					}
-					if !step.Direct {
-						if _, isO2O := step.JoinField.(*OneToOneField); !isO2O {
-							isMulti = true
-							break
-						}
-					}
 				}
 				if isMulti {
 					continue
