@@ -2666,6 +2666,15 @@ func (d *DatabaseDefault) ResolveExpression(q *Query, allowJoins bool, reuse map
 func (d *DatabaseDefault) AsSQL(_ *SQLCompiler, b backend.Backend) (string, []any, error) {
 	if b != nil && !b.Features().SupportsDefaultKeywordInInsert() && d.Field != nil && d.Field.HasDBDefault() {
 		if resolver, ok := d.Field.(interface {
+			DBDefaultSQLForField(Field, backend.Backend) (string, error)
+		}); ok {
+			sqlStr, err := resolver.DBDefaultSQLForField(d.Field, b)
+			if err != nil {
+				return "", nil, err
+			}
+			return sqlStr, nil, nil
+		}
+		if resolver, ok := d.Field.(interface {
 			DBDefaultSQLForBackend(backend.Backend) (string, error)
 		}); ok {
 			sqlStr, err := resolver.DBDefaultSQLForBackend(b)
