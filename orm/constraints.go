@@ -1274,7 +1274,6 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 	seenModels := make(map[*ModelMeta]struct{}, len(modelsToCheck))
 	errDict := make(map[string][]*dberr.ValidationError)
 
-	var errs []*dberr.ValidationError
 	for _, m := range modelsToCheck {
 		if m == nil || m.Abstract {
 			continue
@@ -1316,7 +1315,7 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 						return err
 					}
 					if exists {
-						errs = append(errs, dberr.NewValidationError(
+						errDict[dberr.NonFieldErrors] = append(errDict[dberr.NonFieldErrors], dberr.NewValidationError(
 							fmt.Sprintf("%s with this %s already exists.", humanizeModelName(m), strings.Join(fieldLabels, " and ")),
 							"unique_together",
 							nil,
@@ -1523,12 +1522,6 @@ func ValidateUnique(ctx context.Context, db *conn.DB, instance Model, exclude ..
 	}
 	if len(errDict) > 0 {
 		return dberr.NewFieldValidationError(errDict)
-	}
-	if len(errs) == 1 {
-		return errs[0]
-	}
-	if len(errs) > 1 {
-		return dberr.NewValidationErrorList(errs...)
 	}
 	return nil
 }
