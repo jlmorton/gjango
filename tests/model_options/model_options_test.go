@@ -111,7 +111,7 @@ func TestDefaultPK(t *testing.T) {
 		fn, err := orm.ResolveDefaultAutoField("model_options.apps.ModelDefaultPKConfig", nil, strPtr("django.db.models.SmallAutoField"), nil)
 		ormtest.AssertNoError(t, err)
 		reg := orm.NewRegistry()
-		reg.Config.DefaultAutoFieldFactory = fn
+		reg.Config = &orm.Config{DefaultAutoFieldFactory: fn}
 		m := &orm.ModelMeta{
 			AppLabel:    "model_options",
 			ModelName:   "m2mmodel",
@@ -131,7 +131,7 @@ func TestDefaultPK(t *testing.T) {
 		fn, err := orm.ResolveDefaultAutoField("model_options.apps.ModelPKConfig", strPtr("django.db.models.SmallAutoField"), strPtr("django.db.models.AutoField"), nil)
 		ormtest.AssertNoError(t, err)
 		reg := orm.NewRegistry()
-		reg.Config.DefaultAutoFieldFactory = fn
+		reg.Config = &orm.Config{DefaultAutoFieldFactory: fn}
 		m := &orm.ModelMeta{
 			AppLabel:    "model_options",
 			ModelName:   "m2mmodel",
