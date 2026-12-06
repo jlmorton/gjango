@@ -292,6 +292,14 @@ func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .TargetType }}) {
 		var zero {{ .IDBaseGoType }}
 		m.{{ .IDFieldGoName }} = zero
 		{{- end }}
+		{{- range .SyncedPKFields }}
+		{{- if .IsNull }}
+		m.{{ .GoName }} = types.None[{{ .BaseGoType }}]()
+		{{- else }}
+		var zero{{ .GoName }} {{ .BaseGoType }}
+		m.{{ .GoName }} = zero{{ .GoName }}
+		{{- end }}
+		{{- end }}
 		m.State().SetCachedField({{ printf "%q" .FieldName }}, nil)
 		m.State().DeleteCachedFKVal({{ printf "%q" .FieldName }})
 		return
@@ -308,6 +316,10 @@ func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .TargetType }}) {
 		{{- else }}
 	m.{{ .IDFieldGoName }} = obj.{{ .TargetFieldGoName }}
 		{{- end }}
+	{{- end }}
+	{{- $idField := .IDFieldGoName }}
+	{{- range .SyncedPKFields }}
+	m.{{ .GoName }} = m.{{ $idField }}
 	{{- end }}
 	m.State().SetCachedField({{ printf "%q" .FieldName }}, obj)
 	m.State().SetCachedFKVal({{ printf "%q" .FieldName }}, m.{{ .IDFieldGoName }})

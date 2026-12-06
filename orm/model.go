@@ -831,6 +831,12 @@ func saveParents(
 				if err := model.SetFieldValue(parent.PK.Attname(), linkVal); err != nil {
 					return false, err
 				}
+			} else if isValueSetForPK(parent.PK, parentPK) && !isValueSetForPK(link, linkVal) && model.State().Adding {
+				// When creating a new MTI instance by clearing pk / parent link (pk=None),
+				// clear the inherited parent PK so saveTable inserts a fresh parent row.
+				if err := model.SetFieldValue(parent.PK.Attname(), nil); err != nil {
+					return false, err
+				}
 			}
 		}
 		if prevUpdated, seen := updatedParents[parent]; !seen {
@@ -838,7 +844,13 @@ func saveParents(
 			if err != nil {
 				return false, err
 			}
-			updated, err := saveTable(ctx, db, model, parent, false, parentInserted || isForceInsertFor(parent, forceInsertTargets), false, parent.SelectOnSave, updateFields)
+			linkUnset := false
+			if link != nil {
+				linkVal, _ := model.GetFieldValue(link.Attname())
+				linkUnset = !isValueSetForPK(link, linkVal)
+			}
+			forceParentInsert := parentInserted || isForceInsertFor(parent, forceInsertTargets) || (model.State().Adding && linkUnset)
+			updated, err := saveTable(ctx, db, model, parent, false, forceParentInsert, false, parent.SelectOnSave, updateFields)
 			if err != nil {
 				return false, err
 			}

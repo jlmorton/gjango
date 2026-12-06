@@ -791,14 +791,17 @@ func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, fai
 		switch v := item.(type) {
 		case Field:
 			if rf, ok := v.(RelatedField); ok {
-				stepPath = rf.GetPathInfo(nil)
+				if v.ModelMeta() != nil && v.ModelMeta() != curOpts.GetConcreteModel() {
+					stepPath = append(stepPath, curOpts.GetConcreteModel().GetPathToParent(v.ModelMeta())...)
+				}
+				stepPath = append(stepPath, rf.GetPathInfo(nil)...)
 				finalField = v
 				targets = rf.ForeignRelatedFields()
 			} else {
 				// Scalar concrete field
-				if v.ModelMeta() != nil && v.ModelMeta() != curOpts {
+				if v.ModelMeta() != nil && v.ModelMeta() != curOpts.GetConcreteModel() {
 					// Inherited field on ancestor model: traverse ancestor path.
-					parentPath := curOpts.GetPathToParent(v.ModelMeta())
+					parentPath := curOpts.GetConcreteModel().GetPathToParent(v.ModelMeta())
 					path = append(path, parentPath...)
 				}
 				finalField = v
