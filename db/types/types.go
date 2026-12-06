@@ -805,6 +805,20 @@ func ParseUUID(s string) (UUID, error) {
 	return uuid.Parse(s)
 }
 
+// ParseUUIDFlexible parses a UUID string accepting hyphens at arbitrary positions as long as 32 hex digits remain.
+func ParseUUIDFlexible(s string) (UUID, error) {
+	if u, err := uuid.Parse(s); err == nil {
+		return u, nil
+	}
+	stripped := strings.ReplaceAll(s, "-", "")
+	if len(stripped) == 32 {
+		if u, err := uuid.Parse(stripped); err == nil {
+			return u, nil
+		}
+	}
+	return UUID{}, fmt.Errorf("“%s” is not a valid UUID.", s)
+}
+
 // UUIDCompact returns the 32-character lowercase hexadecimal form without hyphens
 // used by Django on backends without native UUID columns (SQLite, MySQL).
 func UUIDCompact(u UUID) string {

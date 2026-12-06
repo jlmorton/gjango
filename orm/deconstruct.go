@@ -283,6 +283,31 @@ func (f *GenericIPAddressField) Deconstruct() (string, string, []any, map[string
 	}
 	return name, path, args, kwargs
 }
+func (f *DurationField) Deconstruct() (string, string, []any, map[string]any) {
+	return deconstructBaseField(&f.BaseField, "django.db.models.DurationField", true, nil)
+}
+func (f *UUIDField) Deconstruct() (string, string, []any, map[string]any) {
+	return deconstructBaseField(&f.BaseField, "django.db.models.UUIDField", true, nil)
+}
+func (f *JSONField) Deconstruct() (string, string, []any, map[string]any) {
+	return deconstructBaseField(&f.BaseField, "django.db.models.JSONField", true, nil)
+}
+func (f *GeneratedField) Deconstruct() (string, string, []any, map[string]any) {
+	name, path, args, kwargs := deconstructBaseField(&f.BaseField, "django.db.models.GeneratedField", true, nil)
+	if f.Editable {
+		kwargs["editable"] = true
+	} else {
+		delete(kwargs, "editable")
+	}
+	if f.Expression != nil {
+		kwargs["expression"] = f.Expression
+	}
+	if f.OutputField != nil {
+		kwargs["output_field"] = f.OutputField
+	}
+	kwargs["db_persist"] = f.DBPersist
+	return name, path, args, kwargs
+}
 
 func deconstructRelTarget(target string, targetMeta *ModelMeta, ownerMeta *ModelMeta, swappable bool, cfg deconstructConfig) any {
 	resolved := target

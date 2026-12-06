@@ -563,11 +563,34 @@ func isIntegerInternalType(t string) bool {
 	return false
 }
 
+func (l *BuiltinLookup) isUUIDTextTarget() bool {
+	if l.Lhs == nil {
+		return false
+	}
+	outField, err := l.Lhs.GetOutputField()
+	if err != nil || outField == nil {
+		return false
+	}
+	if outField.InternalType() == "UUIDField" {
+		return true
+	}
+	if fk, ok := asFK(outField); ok {
+		if tf := fk.resolveTargetField(); tf != nil && tf.InternalType() == "UUIDField" {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	stripUUIDHyphens := b != nil && !b.Features().HasNativeUUIDField() && l.isUUIDTextTarget() && !isBinaryComparisonLookup(l.Name)
 	if expr, ok := l.Rhs.(Expression); ok {
 		rhsSQL, params, err := compiler.Compile(expr)
 		if err != nil {
 			return "", nil, err
+		}
+		if stripUUIDHyphens {
+			rhsSQL = fmt.Sprintf("REPLACE(%s, '-', '')", rhsSQL)
 		}
 		if expr.Conditional() && isBinaryComparisonLookup(l.Name) {
 			rhsSQL = "(" + rhsSQL + ")"
@@ -579,6 +602,9 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		return sq.AsSQL(compiler, b)
 	}
 	val := l.Rhs
+	if stripUUIDHyphens && val != nil {
+		val = strings.ReplaceAll(fmt.Sprint(val), "-", "")
+	}
 	switch l.Name {
 	case "exact", "gt", "gte", "lt", "lte":
 		prep, err := l.prepRHSValue(b, val)

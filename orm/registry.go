@@ -437,6 +437,9 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 		if err != nil {
 			return fmt.Errorf("%s.%s: to_field %q: %w", source.Label(), fk.Name(), fk.ToField, err)
 		}
+		if tf.ModelMeta() != nil && tf.ModelMeta() != target {
+			return dberr.NewFieldError(fmt.Sprintf("'%s.%s' refers to field '%s' which is not local to model '%s'.", source.Label(), fk.Name(), fk.ToField, target.Label()), nil)
+		}
 		toField = tf
 	} else {
 		toField = target.PK
@@ -708,6 +711,17 @@ func (r *Registry) CheckModel(m *ModelMeta) []CheckError {
 					Obj: lf,
 				})
 			}
+		}
+	}
+
+	// Check FK fields with unique=True (fields.W342).
+	for _, lf := range m.LocalFields {
+		if fk, ok := lf.(*ForeignKey); ok && fk.IsUnique() {
+			errs = append(errs, CheckError{
+				ID:  "fields.W342",
+				Msg: "Setting unique=True on a ForeignKey has the same effect as using a OneToOneField.",
+				Obj: lf,
+			})
 		}
 	}
 

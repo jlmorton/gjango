@@ -258,12 +258,6 @@ type intField struct {
 
 func (f *intField) InternalType() string { return f.internalType }
 func (f *intField) IsAutoField() bool    { return f.isAuto }
-func (f *intField) IsEditable() bool {
-	if f.isAuto && !f.EditableSet {
-		return false
-	}
-	return f.BaseField.IsEditable()
-}
 func (f *intField) GetPrepValue(val any) (any, error) { return prepInt64(val, f.unsigned) }
 func (f *intField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
 	if prepared {
@@ -310,9 +304,9 @@ func (f *intField) Clone() Field { cp := *f; return &cp }
 // AutoField represents Django's AutoField.
 type AutoField struct{ intField }
 
-// NewAutoField constructs an AutoField (automatically PrimaryKey: true, Blank: true, Editable: false).
+// NewAutoField constructs an AutoField (automatically PrimaryKey: true, Blank: true).
 func NewAutoField(name string, opts ...FieldOption) *AutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank()}, opts...)...)
 	return &AutoField{intField{BaseField: bf, internalType: "AutoField", isAuto: true}}
 }
 func (f *AutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
@@ -323,7 +317,7 @@ type BigAutoField struct{ intField }
 
 // NewBigAutoField constructs a BigAutoField.
 func NewBigAutoField(name string, opts ...FieldOption) *BigAutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank()}, opts...)...)
 	return &BigAutoField{intField{BaseField: bf, internalType: "BigAutoField", isAuto: true}}
 }
 func (f *BigAutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
@@ -334,7 +328,7 @@ type SmallAutoField struct{ intField }
 
 // NewSmallAutoField constructs a SmallAutoField.
 func NewSmallAutoField(name string, opts ...FieldOption) *SmallAutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank(), WithEditable(false)}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank()}, opts...)...)
 	return &SmallAutoField{intField{BaseField: bf, internalType: "SmallAutoField", isAuto: true}}
 }
 func (f *SmallAutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
@@ -640,10 +634,16 @@ type IPAddressField struct{ BaseField }
 func NewIPAddressField(name string, opts ...FieldOption) *IPAddressField {
 	return &IPAddressField{BaseField: newBaseField(name, opts...)}
 }
-func (f *IPAddressField) InternalType() string                               { return "IPAddressField" }
-func (f *IPAddressField) GetPrepValue(val any) (any, error)                  { return val, nil }
+func (f *IPAddressField) InternalType() string { return "IPAddressField" }
+func (f *IPAddressField) GetPrepValue(val any) (any, error) {
+	u, isNil, err := unwrapValue(val)
+	if err != nil || isNil {
+		return nil, err
+	}
+	return fmt.Sprint(u), nil
+}
 func (f *IPAddressField) GetDBPrepValue(val any, _ backend.Backend, _ bool) (any, error) {
-	return val, nil
+	return f.GetPrepValue(val)
 }
 func (f *IPAddressField) GetDBPrepSave(val any, _ backend.Backend) (any, error) { return val, nil }
 func (f *IPAddressField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
@@ -1359,7 +1359,7 @@ func (f *UUIDField) GetPrepValue(val any) (any, error) {
 	}
 	switch v := u.(type) {
 	case types.UUID:
-		if v == (types.UUID{}) {
+		if f.Null && v == (types.UUID{}) {
 			return nil, nil
 		}
 		return v, nil
@@ -1367,16 +1367,36 @@ func (f *UUIDField) GetPrepValue(val any) (any, error) {
 		if v == "" {
 			return nil, nil
 		}
-		return types.ParseUUID(v)
+		if parsed, err := types.ParseUUID(v); err == nil {
+			return parsed, nil
+		}
+		// Match Python uuid.UUID(): accept hyphens placed anywhere as long as 32 hex digits remain.
+		stripped := strings.ReplaceAll(v, "-", "")
+		if len(stripped) == 32 {
+			if parsed, err := types.ParseUUID(stripped); err == nil {
+				return parsed, nil
+			}
+		}
+		return nil, dberr.NewValidationError(fmt.Sprintf("“%s” is not a valid UUID.", v), "invalid", nil)
 	case []byte:
 		if len(v) == 16 {
 			var out types.UUID
 			copy(out[:], v)
 			return out, nil
 		}
-		return types.ParseUUID(string(v))
+		s := string(v)
+		if parsed, err := types.ParseUUID(s); err == nil {
+			return parsed, nil
+		}
+		stripped := strings.ReplaceAll(s, "-", "")
+		if len(stripped) == 32 {
+			if parsed, err := types.ParseUUID(stripped); err == nil {
+				return parsed, nil
+			}
+		}
+		return nil, dberr.NewValidationError(fmt.Sprintf("“%s” is not a valid UUID.", s), "invalid", nil)
 	default:
-		return nil, dberr.NewValidationError(fmt.Sprintf("cannot convert %T to UUID", val), "invalid", nil)
+		return nil, dberr.NewValidationError(fmt.Sprintf("“%v” is not a valid UUID.", val), "invalid", nil)
 	}
 }
 func (f *UUIDField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
@@ -1651,8 +1671,22 @@ func (f *GeneratedField) GetCol(alias string) *Col {
 	}
 	return NewCol(alias, f, f)
 }
-func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
-func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
+func (f *GeneratedField) GetLookup(name string) (LookupConstructor, bool) {
+	if f.OutputField != nil {
+		if ctor, ok := f.OutputField.GetLookup(name); ok {
+			return ctor, true
+		}
+	}
+	return f.defaultLookup(name)
+}
+func (f *GeneratedField) GetTransform(name string) (TransformConstructor, bool) {
+	if f.OutputField != nil {
+		if ctor, ok := f.OutputField.GetTransform(name); ok {
+			return ctor, true
+		}
+	}
+	return f.defaultTransform(name)
+}
 func (f *GeneratedField) Clone() Field                                      { cp := *f; return &cp }
 
 // ArrayField represents Django's PostgreSQL ArrayField.

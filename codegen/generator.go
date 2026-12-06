@@ -2904,6 +2904,7 @@ func _dgoToDecimal(val any) (types.Decimal, error) {
 
 	if hu.convUUID {
 		imps["fmt"] = importSpec{Path: "fmt"}
+		imps[ormModuleBase+"/db/dberr"] = importSpec{Path: ormModuleBase + "/db/dberr"}
 		imps[ormModuleBase+"/db/types"] = importSpec{Path: ormModuleBase + "/db/types"}
 		b.WriteString(`
 func _dgoToUUID(val any) (types.UUID, error) {
@@ -2911,16 +2912,24 @@ func _dgoToUUID(val any) (types.UUID, error) {
 	case types.UUID:
 		return v, nil
 	case string:
-		return types.ParseUUID(v)
+		u, err := types.ParseUUIDFlexible(v)
+		if err != nil {
+			return types.UUID{}, dberr.NewValidationError(err.Error(), "invalid", nil)
+		}
+		return u, nil
 	case []byte:
 		if len(v) == 16 {
 			var out types.UUID
 			copy(out[:], v)
 			return out, nil
 		}
-		return types.ParseUUID(string(v))
+		u, err := types.ParseUUIDFlexible(string(v))
+		if err != nil {
+			return types.UUID{}, dberr.NewValidationError(err.Error(), "invalid", nil)
+		}
+		return u, nil
 	default:
-		return types.UUID{}, fmt.Errorf("cannot convert %T to types.UUID", val)
+		return types.UUID{}, dberr.NewValidationError(fmt.Sprintf("“%v” is not a valid UUID.", val), "invalid", nil)
 	}
 }
 `)

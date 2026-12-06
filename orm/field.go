@@ -2,6 +2,7 @@ package orm
 
 import (
 	"database/sql/driver"
+	"math/big"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -406,13 +407,43 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 	return spec
 }
 
-// DBParameters returns Django-style database column parameters ("type", "check") for f on backend b.
+// DBTypeParameters returns Django-style database type format arguments for f (such as max_length).
+func DBTypeParameters(f Field) map[string]any {
+	out := map[string]any{}
+	if f == nil {
+		return out
+	}
+	if gf, ok := f.(*GeneratedField); ok {
+		if gf.MaxLength > 0 {
+			out["max_length"] = gf.MaxLength
+		} else if gf.OutputField != nil {
+			for k, v := range DBTypeParameters(gf.OutputField) {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	if bf := fieldBase(f); bf != nil {
+		if bf.MaxLength > 0 {
+			out["max_length"] = bf.MaxLength
+		}
+		if bf.MaxDigits > 0 {
+			out["max_digits"] = bf.MaxDigits
+		}
+		if bf.DecimalPlaces > 0 {
+			out["decimal_places"] = bf.DecimalPlaces
+		}
+	}
+	return out
+}
+
+// DBParameters returns Django-style database column parameters ("type", "check", "collation") for f on backend b.
 func DBParameters(f Field, b backend.Backend) map[string]string {
 	if f == nil {
-		return map[string]string{"type": "", "check": ""}
+		return map[string]string{"type": "", "check": "", "collation": ""}
 	}
 	dbType := f.DBType(b)
-	var check string
+	var check, collation string
 	if col := f.Column(); col != "" && b != nil {
 		qCol := b.Operations().QuoteName(col)
 		switch f.InternalType() {
@@ -422,9 +453,17 @@ func DBParameters(f Field, b backend.Backend) map[string]string {
 			}
 		}
 	}
+	if bf := fieldBase(f); bf != nil && bf.DBCollation != "" {
+		collation = bf.DBCollation
+	} else if gf, ok := f.(*GeneratedField); ok && gf.OutputField != nil {
+		if obf := fieldBase(gf.OutputField); obf != nil {
+			collation = obf.DBCollation
+		}
+	}
 	return map[string]string{
-		"type":  dbType,
-		"check": check,
+		"type":      dbType,
+		"check":     check,
+		"collation": collation,
 	}
 }
 
@@ -477,10 +516,32 @@ func UnwrapValue(val any) (any, bool, error) {
 	return unwrapValue(val)
 }
 
-// unwrapValue extracts the underlying Go value from types.Null[T], pointers, or driver.Valuer.
+// Promise represents a lazy value resolved on demand (mirroring django.utils.functional.Promise).
+type Promise interface {
+	Resolve() any
+}
+
+// LazyValue adapts a thunk function into a Promise.
+type LazyValue func() any
+
+// Resolve evaluates the lazy thunk.
+func (fn LazyValue) Resolve() any {
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+// unwrapValue extracts the underlying Go value from types.Null[T], Promise, pointers, or driver.Valuer.
 func unwrapValue(val any) (any, bool, error) {
 	if val == nil {
 		return nil, true, nil
+	}
+	if p, ok := val.(Promise); ok {
+		return unwrapValue(p.Resolve())
+	}
+	if bi, ok := val.(*big.Int); ok {
+		return bi, bi == nil, nil
 	}
 	if _, ok := val.(Expression); ok {
 		return val, false, nil

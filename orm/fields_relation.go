@@ -516,7 +516,26 @@ func (f *ForeignKey) ColumnSpec(reg *Registry, b backend.Backend) (backend.Colum
 }
 
 func (f *ForeignKey) GetCol(alias string) *Col {
-	return NewCol(alias, f, f)
+	outField := Field(f)
+	visited := map[*ForeignKey]struct{}{f: {}}
+	cur := f
+	for cur != nil {
+		tf := cur.resolveTargetField()
+		if tf == nil {
+			break
+		}
+		if nextFK, ok := asFK(tf); ok {
+			if _, seen := visited[nextFK]; seen {
+				return NewCol(alias, f, nil)
+			}
+			visited[nextFK] = struct{}{}
+			cur = nextFK
+			continue
+		}
+		outField = tf
+		break
+	}
+	return NewCol(alias, f, outField)
 }
 func (f *ForeignKey) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookup(name) }
 func (f *ForeignKey) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransform(name) }
@@ -918,6 +937,18 @@ func (f *ManyToManyField) ForeignRelatedFields() []Field {
 }
 
 func (f *ManyToManyField) RelatedFields() [][2]Field { return nil }
+
+// ValueFromObject returns related instances for obj, returning an empty slice without querying if obj has no PK.
+func (f *ManyToManyField) ValueFromObject(ctx context.Context, db *conn.DB, obj Model) ([]Model, error) {
+	if obj == nil || obj.PK() == nil || isGoZeroValue(obj.PK()) {
+		return []Model{}, nil
+	}
+	mgr, err := NewManyRelatedManager(db, obj, f)
+	if err != nil {
+		return nil, err
+	}
+	return mgr.All().Fetch(ctx)
+}
 
 // GetChoices returns form/selection choices for this ManyToManyField, matching
 // Django's Field.get_choices(include_blank=...).
