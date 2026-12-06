@@ -132,6 +132,25 @@ func (r *Registry) Finalize() error {
 	// 1. Resolve proxy concrete models.
 	for _, m := range r.models {
 		if m.Proxy {
+			if len(m.LocalFields) > 0 {
+				return dberr.NewFieldError(fmt.Sprintf("Proxy model %q contains model fields.", m.ObjectName), nil)
+			}
+			concreteBases := make(map[*ModelMeta]struct{})
+			for p := range m.Parents {
+				if p == nil || p.Abstract {
+					continue
+				}
+				c := p.GetConcreteModel()
+				if c == nil && !p.Proxy {
+					c = p
+				}
+				if c != nil {
+					concreteBases[c] = struct{}{}
+				}
+			}
+			if len(concreteBases) > 1 {
+				return dberr.NewFieldError(fmt.Sprintf("Proxy model %q has more than one non-abstract model base class.", m.ObjectName), nil)
+			}
 			cur := m
 			seen := map[*ModelMeta]bool{cur: true}
 			for cur != nil && cur.Proxy {
@@ -149,10 +168,11 @@ func (r *Registry) Finalize() error {
 				seen[next] = true
 				cur = next
 			}
-			if cur != nil && !cur.Proxy {
-				m.ConcreteModel = cur
-				m.DBTable = cur.DBTable
+			if cur == nil || cur.Proxy {
+				return dberr.NewFieldError(fmt.Sprintf("Proxy model %q has no non-abstract model base class.", m.ObjectName), nil)
 			}
+			m.ConcreteModel = cur
+			m.DBTable = cur.DBTable
 		} else if m.ConcreteModel == nil {
 			m.ConcreteModel = m
 		}

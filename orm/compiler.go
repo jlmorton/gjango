@@ -278,8 +278,9 @@ func (c *SQLCompiler) getDefaultCols(meta *ModelMeta, alias string, prefix strin
 
 		// If field belongs to an ancestor model in MTI, join parent table if needed.
 		colAlias := localAlias
-		if f.ModelMeta() != nil && f.ModelMeta() != meta.GetConcreteModel() {
-			path := meta.GetPathToParent(f.ModelMeta())
+		concreteMeta := meta.GetConcreteModel()
+		if f.ModelMeta() != nil && f.ModelMeta() != concreteMeta {
+			path := concreteMeta.GetPathToParent(f.ModelMeta())
 			curAlias := localAlias
 			for _, step := range path {
 				join := &Join{
@@ -350,13 +351,30 @@ func (c *SQLCompiler) appendSelectRelated(
 		if !include {
 			continue
 		}
+		joinParentAlias := parentAlias
+		concreteMeta := meta.GetConcreteModel()
+		if f.ModelMeta() != nil && f.ModelMeta() != concreteMeta {
+			path := concreteMeta.GetPathToParent(f.ModelMeta())
+			for _, step := range path {
+				pJoin := &Join{
+					TableName:   step.ToOpts.DBTable,
+					ParentAlias: joinParentAlias,
+					JoinType:    types.INNER,
+					JoinField:   step.JoinField,
+					JoinFields:  step.JoinField.GetJoiningFields(false),
+					Direct:      true,
+					Nullable:    false,
+				}
+				joinParentAlias = c.Query.Join(pJoin, nil)
+			}
+		}
 		joinType := types.INNER
 		if fk.IsNull() {
 			joinType = types.LOUTER
 		}
 		join := &Join{
 			TableName:   fk.TargetMeta.GetConcreteModel().DBTable,
-			ParentAlias: parentAlias,
+			ParentAlias: joinParentAlias,
 			JoinType:    joinType,
 			JoinField:   fk,
 			JoinFields:  fk.GetJoiningFields(false),

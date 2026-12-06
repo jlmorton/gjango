@@ -542,8 +542,8 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 		return err
 	}
 
-	if !concreteMeta.AutoCreated && concreteMeta.BeforeSave != nil {
-		if err := concreteMeta.BeforeSave(ctx, model, state.Adding); err != nil {
+	if !originMeta.AutoCreated && originMeta.BeforeSave != nil {
+		if err := originMeta.BeforeSave(ctx, model, state.Adding); err != nil {
 			return err
 		}
 	}
@@ -588,8 +588,8 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 	state.Adding = false
 	state.ClearPendingExprs()
 
-	if !concreteMeta.AutoCreated && concreteMeta.AfterSave != nil {
-		if err := concreteMeta.AfterSave(ctx, model, !updated); err != nil {
+	if !originMeta.AutoCreated && originMeta.AfterSave != nil {
+		if err := originMeta.AfterSave(ctx, model, !updated); err != nil {
 			return err
 		}
 	}

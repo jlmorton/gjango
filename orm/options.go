@@ -434,7 +434,7 @@ func (m *ModelMeta) Normalize() {
 		m.ConcreteModel = m
 	}
 
-	if len(m.LocalFields) == 0 && len(m.Fields) > 0 {
+	if !m.Proxy && len(m.LocalFields) == 0 && len(m.Fields) > 0 {
 		for _, f := range m.Fields {
 			if !f.IsManyToMany() {
 				m.LocalFields = append(m.LocalFields, f)
