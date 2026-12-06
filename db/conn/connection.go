@@ -8,6 +8,7 @@ package conn
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"sync"
@@ -574,23 +575,47 @@ func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.
 func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	if err := d.ValidateNoBrokenTransaction(ctx); err != nil {
 		d.recordQuery(ctx, query, args, 0, err)
-		target := d.executorForContext(ctx)
-		if target != nil {
-			errCtx, cancel := context.WithCancel(ctx)
-			cancel()
-			return target.QueryRowContext(errCtx, query, args...)
-		}
-		return nil
+		return errorRow(err)
 	}
 	target := d.executorForContext(ctx)
 	if target == nil {
-		d.recordQuery(ctx, query, args, 0, dberr.NewInterfaceError("database connection is not initialized", nil))
-		return nil
+		err := dberr.NewInterfaceError("database connection is not initialized", nil)
+		d.recordQuery(ctx, query, args, 0, err)
+		return errorRow(err)
 	}
 	start := time.Now()
 	row := target.QueryRowContext(ctx, query, args...)
 	dur := time.Since(start)
 	d.recordQuery(ctx, query, args, dur, nil)
+	return row
+}
+
+type failingConnector struct {
+	err error
+}
+
+func (c failingConnector) Connect(context.Context) (driver.Conn, error) {
+	return nil, c.err
+}
+
+func (c failingConnector) Driver() driver.Driver {
+	return failingDriver(c)
+}
+
+type failingDriver struct {
+	err error
+}
+
+func (d failingDriver) Open(string) (driver.Conn, error) {
+	return nil, d.err
+}
+
+// errorRow constructs a *sql.Row whose Err() and Scan() return err without
+// executing any SQL against the underlying database.
+func errorRow(err error) *sql.Row {
+	tmp := sql.OpenDB(failingConnector{err: err})
+	row := tmp.QueryRowContext(context.Background(), "")
+	_ = tmp.Close()
 	return row
 }
 
