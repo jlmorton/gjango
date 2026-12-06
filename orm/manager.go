@@ -121,6 +121,18 @@ func (m *Manager[T]) ValuesListQuery(fields ...string) *ValuesQuerySet {
 func (m *Manager[T]) Raw(rawSQL string, params ...any) *RawQuerySet[T] {
 	return m.GetQuerySet().Raw(rawSQL, params...)
 }
+func (m *Manager[T]) Union(others ...*QuerySet[T]) *QuerySet[T] {
+	return m.GetQuerySet().Union(others...)
+}
+func (m *Manager[T]) UnionAll(others ...*QuerySet[T]) *QuerySet[T] {
+	return m.GetQuerySet().UnionAll(others...)
+}
+func (m *Manager[T]) Intersection(others ...*QuerySet[T]) *QuerySet[T] {
+	return m.GetQuerySet().Intersection(others...)
+}
+func (m *Manager[T]) Difference(others ...*QuerySet[T]) *QuerySet[T] {
+	return m.GetQuerySet().Difference(others...)
+}
 
 func (m *Manager[T]) Fetch(ctx context.Context) ([]T, error) { return m.GetQuerySet().Fetch(ctx) }
 func (m *Manager[T]) List(ctx context.Context) ([]T, error)  { return m.GetQuerySet().List(ctx) }
