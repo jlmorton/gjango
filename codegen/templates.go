@@ -485,6 +485,28 @@ func (m *{{ $model.StructName }}) {{ .PreviousMethod }}(ctx context.Context, db 
 	return orm.GetNextOrPreviousByField(ctx, db, m, {{ printf "%q" .FieldName }}, false, args...)
 }
 {{ end }}
+{{- if .HasOrderWrt }}
+// GetNextInOrder returns the next {{ .StructName }} ordered by {{ .OrderWithRespectTo }}.
+func (m *{{ .StructName }}) GetNextInOrder(ctx context.Context, db *conn.DB) (*{{ .StructName }}, error) {
+	return orm.GetNextInOrder(ctx, db, m)
+}
+
+// GetPreviousInOrder returns the previous {{ .StructName }} ordered by {{ .OrderWithRespectTo }}.
+func (m *{{ .StructName }}) GetPreviousInOrder(ctx context.Context, db *conn.DB) (*{{ .StructName }}, error) {
+	return orm.GetPreviousInOrder(ctx, db, m)
+}
+{{ end }}
+{{- range .RevOrderWrtHelpers }}
+// {{ .GetMethod }} returns the ordered primary key list for related objects.
+func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn.DB) ([]any, error) {
+	return orm.GetRelatedOrder(ctx, db, m, {{ .OrderedMetaExpr }})
+}
+
+// {{ .SetMethod }} updates the _order values for related objects matching idList.
+func (m *{{ $model.StructName }}) {{ .SetMethod }}(ctx context.Context, db *conn.DB, idList []any) error {
+	return orm.SetRelatedOrder(ctx, db, m, {{ .OrderedMetaExpr }}, idList)
+}
+{{ end }}
 // {{ .FieldsStructType }} provides typed FieldRef handles for querying {{ .StructName }}.
 type {{ .FieldsStructType }} struct {
 {{- range .FieldRefs }}

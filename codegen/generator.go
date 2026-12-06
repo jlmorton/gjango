@@ -143,6 +143,8 @@ type modelData struct {
 	RevFKHelpers         []revManagerHelperData
 	RevM2MHelpers        []revManagerHelperData
 	RevO2OHelpers        []revO2OHelperData
+	RevOrderWrtHelpers   []revOrderWrtHelperData
+	HasOrderWrt          bool
 	DateNavHelpers       []dateNavHelperData
 	FieldRefs            []fieldRefData
 }
@@ -216,6 +218,12 @@ type m2mHelperData struct {
 type revManagerHelperData struct {
 	AccessorName string
 	MethodName   string
+}
+
+type revOrderWrtHelperData struct {
+	GetMethod       string
+	SetMethod       string
+	OrderedMetaExpr string
 }
 
 type revO2OHelperData struct {
@@ -728,6 +736,11 @@ func buildModelData(
 		DefaultRelatedName: m.DefaultRelatedName,
 		SelectOnSave:       m.SelectOnSave,
 		IsCompositePK:      len(m.CompositePKFields) > 1,
+		HasOrderWrt:        m.OrderWithRespectTo != "" && !m.Abstract && !m.Proxy && !m.AutoCreated,
+	}
+	if md.HasOrderWrt {
+		rm.UsedMemberNames["GetNextInOrder"] = true
+		rm.UsedMemberNames["GetPreviousInOrder"] = true
 	}
 
 	// Track used names on FieldsStruct separately (no BaseModel/Model method collisions).
@@ -1185,12 +1198,21 @@ func buildReverseRelHelpers(
 			continue
 		}
 		rel := f.Relation
-		if strings.HasSuffix(rel.RelatedName, "+") {
-			continue
-		}
 		targetKey := strings.ToLower(rel.TargetApp + "." + rel.TargetModel)
 		targetRM, ok := allByLabel[targetKey]
 		if !ok {
+			continue
+		}
+		if m.OrderWithRespectTo != "" && f.Name == m.OrderWithRespectTo && (opts.SinglePackage || srcRM.PkgName == targetRM.PkgName) {
+			getMethod := allocUniqueMemberName(targetRM.UsedMemberNames, "Get"+toPascalCase(m.ModelName)+"Order")
+			setMethod := allocUniqueMemberName(targetRM.UsedMemberNames, "Set"+toPascalCase(m.ModelName)+"Order")
+			targetRM.Data.RevOrderWrtHelpers = append(targetRM.Data.RevOrderWrtHelpers, revOrderWrtHelperData{
+				GetMethod:       getMethod,
+				SetMethod:       setMethod,
+				OrderedMetaExpr: srcRM.MetaVar,
+			})
+		}
+		if strings.HasSuffix(rel.RelatedName, "+") {
 			continue
 		}
 		if rel.Kind == "m2m" && srcRM == targetRM && rel.Symmetrical {

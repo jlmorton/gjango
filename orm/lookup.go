@@ -505,7 +505,20 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 		return rhsSQL, params, nil
 	}
 	if q, ok := l.Rhs.(*Query); ok {
-		sq := NewSubquery(q)
+		sq, err := prepareSubqueryForLookup(l.Name, q, compiler.Query)
+		if err != nil {
+			return "", nil, err
+		}
+		return sq.AsSQL(compiler, b)
+	}
+	if qsProvider, ok := l.Rhs.(interface{ RawQuery() *Query }); ok {
+		if errProvider, hasErr := l.Rhs.(interface{ Err() error }); hasErr && errProvider.Err() != nil {
+			return "", nil, errProvider.Err()
+		}
+		sq, err := prepareSubqueryForLookup(l.Name, qsProvider.RawQuery(), compiler.Query)
+		if err != nil {
+			return "", nil, err
+		}
 		return sq.AsSQL(compiler, b)
 	}
 	val := l.Rhs

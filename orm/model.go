@@ -999,6 +999,24 @@ func saveTable(
 	}
 
 	if !updated {
+		if !raw && meta.OrderWithRespectTo != "" {
+			orderFilter, err := orderWithRespectToFilter(model, meta)
+			if err != nil {
+				return false, err
+			}
+			aggRes, err := NewBaseManager[Model](db, meta).Filter(orderFilter).Aggregate(ctx, map[string]Expression{
+				"_order__max": Coalesce(
+					NewExpressionWrapper(Max("_order").Add(1), NewIntegerField("")),
+					NewValue(int64(0)),
+				),
+			})
+			if err != nil {
+				return false, err
+			}
+			if err := model.SetFieldValue("_order", aggRes["_order__max"]); err != nil {
+				return false, err
+			}
+		}
 		var insertFields []Field
 		for _, f := range meta.LocalConcreteFields {
 			if f.IsGenerated() {
@@ -1504,6 +1522,120 @@ func GetNextOrPreviousByField[T Model](ctx context.Context, db *conn.DB, instanc
 		return zero, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s matching query does not exist.", meta.ObjectName), nil)
 	}
 	return items[0], nil
+}
+
+func orderWithRespectToFilter(instance Model, meta *ModelMeta) (KV, error) {
+	if meta == nil || meta.OrderWithRespectTo == "" {
+		return nil, dberr.NewFieldError("model does not define order_with_respect_to.", nil)
+	}
+	orderField, err := meta.GetField(meta.OrderWithRespectTo)
+	if err != nil {
+		return nil, err
+	}
+	fkVal, err := instance.GetFieldValue(orderField.Attname())
+	if err != nil {
+		return nil, err
+	}
+	unwrapped, isNull, err := UnwrapValue(fkVal)
+	if err != nil {
+		return nil, err
+	}
+	if isNull || unwrapped == nil {
+		return KV{orderField.Attname() + "__isnull": true}, nil
+	}
+	return KV{orderField.Attname(): unwrapped}, nil
+}
+
+// GetNextInOrder returns the next sibling ordered by Meta.OrderWithRespectTo.
+func GetNextInOrder[T Model](ctx context.Context, db *conn.DB, instance T) (T, error) {
+	return getNextOrPreviousInOrder(ctx, db, instance, true)
+}
+
+// GetPreviousInOrder returns the previous sibling ordered by Meta.OrderWithRespectTo.
+func GetPreviousInOrder[T Model](ctx context.Context, db *conn.DB, instance T) (T, error) {
+	return getNextOrPreviousInOrder(ctx, db, instance, false)
+}
+
+func getNextOrPreviousInOrder[T Model](ctx context.Context, db *conn.DB, instance T, isNext bool) (T, error) {
+	var zero T
+	meta := instance.ModelMeta()
+	if meta == nil {
+		return zero, dberr.NewFieldError("model has nil ModelMeta", nil)
+	}
+	if meta.OrderWithRespectTo == "" {
+		return zero, dberr.NewFieldError(fmt.Sprintf("%s does not define order_with_respect_to.", meta.ObjectName), nil)
+	}
+	if !isModelPKSet(instance, meta) {
+		return zero, dberr.NewFieldError("get_next_in_order/get_previous_in_order cannot be used on unsaved objects.", nil)
+	}
+	orderFilter, err := orderWithRespectToFilter(instance, meta)
+	if err != nil {
+		return zero, err
+	}
+	op := "gt"
+	order := "_order"
+	if !isNext {
+		op = "lt"
+		order = "-_order"
+	}
+	subQ := NewManager[T](db, meta).Filter(KV{"pk": instance.PK()}).ValuesQuery("_order")
+	items, err := NewManager[T](db, meta).
+		Filter(orderFilter).
+		Filter(KV{"_order__" + op: subQ}).
+		OrderBy(order).
+		Limit(1).
+		Fetch(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if len(items) == 0 {
+		return zero, dberr.NewDoesNotExistError(meta.ObjectName, fmt.Sprintf("%s matching query does not exist.", meta.ObjectName), nil)
+	}
+	return items[0], nil
+}
+
+// GetRelatedOrder implements Django's get_<ordered_model>_order on the target model of order_with_respect_to.
+func GetRelatedOrder(ctx context.Context, db *conn.DB, parent Model, orderedMeta *ModelMeta) ([]any, error) {
+	if orderedMeta == nil || orderedMeta.OrderWithRespectTo == "" {
+		return nil, dberr.NewFieldError("ordered model does not define order_with_respect_to.", nil)
+	}
+	orderField, err := orderedMeta.GetField(orderedMeta.OrderWithRespectTo)
+	if err != nil {
+		return nil, err
+	}
+	pkName := "pk"
+	if orderedMeta.PK != nil {
+		pkName = orderedMeta.PK.Name()
+	}
+	return NewManager[Model](db, orderedMeta).Filter(KV{orderField.Name(): parent}).ValuesListFlat(ctx, pkName)
+}
+
+// SetRelatedOrder implements Django's set_<ordered_model>_order on the target model of order_with_respect_to.
+func SetRelatedOrder(ctx context.Context, db *conn.DB, parent Model, orderedMeta *ModelMeta, idList []any) error {
+	if orderedMeta == nil || orderedMeta.OrderWithRespectTo == "" {
+		return dberr.NewFieldError("ordered model does not define order_with_respect_to.", nil)
+	}
+	orderField, err := orderedMeta.GetField(orderedMeta.OrderWithRespectTo)
+	if err != nil {
+		return err
+	}
+	if len(idList) == 0 {
+		return nil
+	}
+	objs := make([]Model, len(idList))
+	for i, pk := range idList {
+		inst := newModelForMeta(orderedMeta)
+		inst.State().Adding = false
+		if err := inst.SetPK(pk); err != nil {
+			return err
+		}
+		if err := inst.SetFieldValue("_order", int64(i)); err != nil {
+			return err
+		}
+		objs[i] = inst
+	}
+	_, err = NewManager[Model](db, orderedMeta).Filter(KV{orderField.Name(): parent}).BulkUpdate(ctx, objs, []string{"_order"})
+	return err
 }
 
 // GetCachedAncestorField walks cached MTI parent links on m to find a cached
