@@ -35,7 +35,7 @@ func dbTypeForVendor(internalType string, maxLength, maxDigits, decimalPlaces in
 			return "bytea"
 		case "BooleanField":
 			return "boolean"
-		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "ImageField", "FilePathField":
 			if maxLength > 0 {
 				return fmt.Sprintf("varchar(%d)", maxLength)
 			}
@@ -79,7 +79,7 @@ func dbTypeForVendor(internalType string, maxLength, maxDigits, decimalPlaces in
 			return "longblob"
 		case "BooleanField":
 			return "bool"
-		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+		case "CharField", "SlugField", "EmailField", "URLField", "FileField", "ImageField", "FilePathField":
 			if maxLength > 0 {
 				return fmt.Sprintf("varchar(%d)", maxLength)
 			}
@@ -136,7 +136,7 @@ func dbTypeForVendor(internalType string, maxLength, maxDigits, decimalPlaces in
 		return "BLOB"
 	case "BooleanField":
 		return "bool"
-	case "CharField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+	case "CharField", "SlugField", "EmailField", "URLField", "FileField", "ImageField", "FilePathField":
 		if maxLength > 0 {
 			return fmt.Sprintf("varchar(%d)", maxLength)
 		}

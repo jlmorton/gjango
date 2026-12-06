@@ -565,6 +565,8 @@ func (f FieldState) ToORMField() (orm.Field, error) {
 		return orm.NewURLField(f.Name, opts...), nil
 	case "FileField":
 		return orm.NewFileField(f.Name, opts...), nil
+	case "ImageField":
+		return orm.NewImageField(f.Name, opts...), nil
 	case "FilePathField":
 		return orm.NewFilePathField(f.Name, opts...), nil
 	case "FloatField":

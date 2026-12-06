@@ -130,7 +130,7 @@ func (s *SQLiteSchemaEditor) columnTypeAndCheck(col backend.ColumnSpec) (sqlType
 		return "BLOB", "", false, nil
 	case "BooleanField":
 		return "bool", "", false, nil
-	case "CharField", "SlugField", "FileField", "FilePathField", "EmailField", "URLField":
+	case "CharField", "SlugField", "FileField", "ImageField", "FilePathField", "EmailField", "URLField":
 		if col.MaxLength > 0 {
 			return fmt.Sprintf("varchar(%d)", col.MaxLength), "", false, nil
 		}

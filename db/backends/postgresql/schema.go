@@ -151,7 +151,7 @@ func (s *PostgresSchemaEditor) columnTypeAndCheck(col backend.ColumnSpec) (sqlTy
 		return "bytea", "", false, nil
 	case "BooleanField":
 		return "boolean", "", false, nil
-	case "CharField", "SlugField", "FileField", "FilePathField", "EmailField", "URLField":
+	case "CharField", "SlugField", "FileField", "ImageField", "FilePathField", "EmailField", "URLField":
 		if col.MaxLength > 0 {
 			return fmt.Sprintf("varchar(%d)", col.MaxLength), "", false, nil
 		}
