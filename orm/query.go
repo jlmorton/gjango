@@ -1169,14 +1169,35 @@ func resolveFieldTransform(lhs Expression, field Field, name string) (TransformC
 	return transformRegistryLookup(name)
 }
 
-func applyBilateralTransforms(ctors []TransformConstructor, rhs any, lookupName string) any {
-	if len(ctors) == 0 || rhs == nil || isRHSQueryOrExpr(rhs) {
+func collectBilateralTransforms(lhs Expression) []*Transform {
+	var list []*Transform
+	cur := lhs
+	for cur != nil {
+		tr, ok := cur.(*Transform)
+		if !ok {
+			break
+		}
+		if tr.Bilateral {
+			list = append(list, tr)
+		}
+		cur = tr.Lhs
+	}
+	// Reverse so innermost bilateral transform is applied first.
+	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
+		list[i], list[j] = list[j], list[i]
+	}
+	return list
+}
+
+func applyBilateralTransforms(bilateral []*Transform, rhs any, lookupName string) any {
+	if len(bilateral) == 0 || rhs == nil || isRHSQueryOrExpr(rhs) {
 		return rhs
 	}
-	wrap := func(v any) Expression {
-		expr := asExpression(v)
-		for _, c := range ctors {
-			expr = c(expr)
+	wrap := func(expr Expression) Expression {
+		for _, tr := range bilateral {
+			cp := tr.Clone().(*Transform)
+			cp.SetSourceExpressions([]Expression{expr})
+			expr = cp
 		}
 		return expr
 	}
@@ -1187,18 +1208,15 @@ func applyBilateralTransforms(ctors []TransformConstructor, rhs any, lookupName 
 				if it == nil {
 					out[i] = nil
 				} else if expr, isExpr := it.(Expression); isExpr {
-					for _, c := range ctors {
-						expr = c(expr)
-					}
-					out[i] = expr
+					out[i] = wrap(expr)
 				} else {
-					out[i] = wrap(it)
+					out[i] = wrap(asExpression(it))
 				}
 			}
 			return out
 		}
 	}
-	return wrap(rhs)
+	return wrap(asExpression(rhs))
 }
 
 func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, error) {
@@ -1206,17 +1224,12 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 		lookups = []string{"exact"}
 	}
 	curLHS := lhs
-	var bilateralCtors []TransformConstructor
 	for i, trName := range lookups[:len(lookups)-1] {
 		trCtor, ok := resolveFieldTransform(curLHS, nil, trName)
 		if !ok {
 			return nil, unsupportedLookupError(curLHS, nil, lookups[i:], trName, false)
 		}
-		tr := trCtor(curLHS)
-		if tr.Bilateral {
-			bilateralCtors = append(bilateralCtors, trCtor)
-		}
-		curLHS = tr
+		curLHS = trCtor(curLHS)
 	}
 	lookupName := lookups[len(lookups)-1]
 	var outField Field
@@ -1230,7 +1243,7 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 		} else if okSub {
 			rhs = sqRhs
 		}
-		rhs = applyBilateralTransforms(bilateralCtors, rhs, lookupName)
+		rhs = applyBilateralTransforms(collectBilateralTransforms(curLHS), rhs, lookupName)
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
 			if lookupName == "exact" || lookupName == "iexact" {
@@ -1250,15 +1263,11 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 	}
 	// If the trailing token is itself a transform, treat it as transform + exact.
 	if trCtor, ok := resolveFieldTransform(curLHS, nil, lookupName); ok {
-		tr := trCtor(curLHS)
-		if tr.Bilateral {
-			bilateralCtors = append(bilateralCtors, trCtor)
-		}
-		curLHS = tr
+		curLHS = trCtor(curLHS)
 		if rhs == nil {
 			return newIsNullLookup(curLHS, true), nil
 		}
-		rhs = applyBilateralTransforms(bilateralCtors, rhs, "exact")
+		rhs = applyBilateralTransforms(collectBilateralTransforms(curLHS), rhs, "exact")
 		ctor, _ := resolveFieldLookup(curLHS, nil, "exact")
 		return ctor(curLHS, rhs), nil
 	}
