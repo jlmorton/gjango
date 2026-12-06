@@ -769,17 +769,18 @@ type ColumnSpec struct {
 
 // IndexSpec is a database-neutral index definition for SchemaEditor DDL.
 type IndexSpec struct {
-	Name        string
-	Table       string
-	Columns     []string
-	Orders      []string // "ASC" or "DESC" per column
-	Unique      bool
-	Where       string   // Partial index predicate (without leading WHERE)
-	Expressions []string // Optional expression index terms
-	Include     []string // Covering index INCLUDE columns
-	Type        string   // e.g. "btree", "hash", "gin"
-	OpClasses   []string
-	Tablespace  string
+	Name          string
+	Table         string
+	Columns       []string
+	Orders        []string // "ASC" or "DESC" per column
+	Unique        bool
+	NullsDistinct *bool
+	Where         string   // Partial index predicate (without leading WHERE)
+	Expressions   []string // Optional expression index terms
+	Include       []string // Covering index INCLUDE columns
+	Type          string   // e.g. "btree", "hash", "gin"
+	OpClasses     []string
+	Tablespace    string
 }
 
 // ConstraintSpec is a database-neutral table constraint definition for SchemaEditor DDL.
