@@ -177,22 +177,45 @@ func IndexSpecFromDef(b backend.Backend, meta *ModelMeta, idx IndexDef) (backend
 		OpClasses:  append([]string(nil), idx.OpClasses...),
 		Tablespace: idx.DBTablespace,
 	}
-	for _, fieldSpec := range idx.Fields {
-		desc := false
-		name := fieldSpec
-		if strings.HasPrefix(name, "-") {
-			desc = true
-			name = name[1:]
+	exprs := append([]Expression(nil), idx.Expressions...)
+	if len(idx.Fields) > 0 {
+		hasTransform := false
+		for _, fieldSpec := range idx.Fields {
+			name := strings.TrimPrefix(fieldSpec, "-")
+			if _, err := meta.GetField(name); err != nil && strings.Contains(name, "__") {
+				hasTransform = true
+				break
+			}
 		}
-		colName := name
-		if f, err := meta.GetField(name); err == nil {
-			colName = f.Column()
-		}
-		is.Columns = append(is.Columns, colName)
-		if desc {
-			is.Orders = append(is.Orders, "DESC")
+		if hasTransform {
+			for _, fieldSpec := range idx.Fields {
+				desc := strings.HasPrefix(fieldSpec, "-")
+				name := strings.TrimPrefix(fieldSpec, "-")
+				if desc {
+					exprs = append(exprs, F(name).Desc())
+				} else {
+					exprs = append(exprs, F(name))
+				}
+			}
 		} else {
-			is.Orders = append(is.Orders, "ASC")
+			for _, fieldSpec := range idx.Fields {
+				desc := false
+				name := fieldSpec
+				if strings.HasPrefix(name, "-") {
+					desc = true
+					name = name[1:]
+				}
+				colName := name
+				if f, err := meta.GetField(name); err == nil {
+					colName = f.Column()
+				}
+				is.Columns = append(is.Columns, colName)
+				if desc {
+					is.Orders = append(is.Orders, "DESC")
+				} else {
+					is.Orders = append(is.Orders, "ASC")
+				}
+			}
 		}
 	}
 	for _, inc := range idx.Include {
@@ -209,8 +232,8 @@ func IndexSpecFromDef(b backend.Backend, meta *ModelMeta, idx IndexDef) (backend
 		}
 		is.Where = compiled
 	}
-	for _, expr := range idx.Expressions {
-		compiled, err := compileDDLExpr(b, meta, expr)
+	for _, expr := range exprs {
+		compiled, err := compileIndexExpr(b, meta, expr)
 		if err != nil {
 			return is, err
 		}
@@ -246,6 +269,105 @@ func compileDDLExpr(b backend.Backend, meta *ModelMeta, expr Expression) (string
 		return "", err
 	}
 	return substituteDDLParams(b, sqlStr, params)
+}
+
+func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (string, error) {
+	if expr == nil {
+		return "", nil
+	}
+	collateAsExpr := b != nil && b.Features() != nil && b.Features().CollateAsIndexExpression()
+	var orderWrapper *OrderBy
+	var collateWrapper *Func
+	cur := expr
+	for cur != nil {
+		if ob, ok := cur.(*OrderBy); ok && orderWrapper == nil {
+			orderWrapper = ob
+			cur = ob.Expr
+			continue
+		}
+		if !collateAsExpr {
+			if fn, ok := cur.(*Func); ok && fn.Function == "COLLATE" && collateWrapper == nil && len(fn.Expressions) > 0 {
+				collateWrapper = fn
+				cur = fn.Expressions[0]
+				continue
+			}
+		}
+		break
+	}
+	q := NewQuery(meta)
+	q.AliasCols = false
+	res, err := cur.ResolveExpression(q, false, nil, false, false)
+	if err != nil {
+		return "", err
+	}
+	compiler := NewSQLCompiler(q, b)
+	rootSQL, params, err := compiler.Compile(res)
+	if err != nil {
+		return "", err
+	}
+	rootSQL, err = substituteDDLParams(b, rootSQL, params)
+	if err != nil {
+		return "", err
+	}
+	if _, isCol := res.(*Col); !isCol && !hasMatchingOuterParens(rootSQL) {
+		rootSQL = "(" + rootSQL + ")"
+	}
+	if collateWrapper != nil {
+		if collateWrapper.Err != nil {
+			return "", collateWrapper.Err
+		}
+		cp := *collateWrapper
+		cp.Expressions = []Expression{NewRawSQL(rootSQL, nil)}
+		s, p, cErr := compiler.Compile(&cp)
+		if cErr != nil {
+			return "", cErr
+		}
+		rootSQL, cErr = substituteDDLParams(b, s, p)
+		if cErr != nil {
+			return "", cErr
+		}
+	}
+	if orderWrapper != nil {
+		cp := *orderWrapper
+		cp.Expr = NewRawSQL(rootSQL, nil)
+		s, p, oErr := compiler.Compile(&cp)
+		if oErr != nil {
+			return "", oErr
+		}
+		rootSQL, oErr = substituteDDLParams(b, s, p)
+		if oErr != nil {
+			return "", oErr
+		}
+	}
+	return rootSQL, nil
+}
+
+func hasMatchingOuterParens(s string) bool {
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+		return false
+	}
+	depth := 0
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\'' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		switch ch {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && i < len(s)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
 }
 
 func compileDDLWhere(b backend.Backend, meta *ModelMeta, qNode *QNode) (string, error) {

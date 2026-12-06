@@ -564,7 +564,7 @@ func (e *DjangoSchemaEditor) AddIndex(ctx context.Context, meta *orm.ModelMeta, 
 		if f := e.features(); f != nil && !f.SupportsExpressionIndexes() {
 			return nil
 		}
-		if err := validateIndexExpressions(idx.Expressions); err != nil {
+		if err := validateIndexExpressions(e.Backend, idx.Expressions); err != nil {
 			return err
 		}
 	}
@@ -580,31 +580,55 @@ func (e *DjangoSchemaEditor) AddIndex(ctx context.Context, meta *orm.ModelMeta, 
 	return e.execCreateIndex(ctx, meta.DBTable, spec)
 }
 
-func validateIndexExpressions(exprs []orm.Expression) error {
+func validateIndexExpressions(b backend.Backend, exprs []orm.Expression) error {
+	collateAsExpr := b != nil && b.Features() != nil && b.Features().CollateAsIndexExpression()
 	for _, ex := range exprs {
-		if ob, ok := ex.(*orm.OrderBy); ok {
-			if containsOrderByExpr(ob.Expr) {
-				return dberr.NewFieldError("Multiple references to OrderBy can't be used in an indexed expression.", nil)
+		cur := ex
+		seenOrderBy := false
+		seenCollate := false
+		for cur != nil {
+			if ob, ok := cur.(*orm.OrderBy); ok {
+				if seenOrderBy {
+					return dberr.NewFieldError("Multiple references to OrderBy, Collate can't be used in an indexed expression.", nil)
+				}
+				seenOrderBy = true
+				cur = ob.Expr
+				continue
 			}
-		} else if containsOrderByExpr(ex) {
-			return dberr.NewFieldError("OrderBy must be topmost expressions in an indexed expression.", nil)
+			if !collateAsExpr {
+				if fn, ok := cur.(*orm.Func); ok && fn.Function == "COLLATE" && len(fn.Expressions) > 0 {
+					if seenCollate {
+						return dberr.NewFieldError("Multiple references to OrderBy, Collate can't be used in an indexed expression.", nil)
+					}
+					seenCollate = true
+					cur = fn.Expressions[0]
+					continue
+				}
+			}
+			break
+		}
+		if containsWrapperExpr(cur, collateAsExpr) {
+			return dberr.NewFieldError("OrderBy, Collate must be topmost expressions in an indexed expression.", nil)
 		}
 	}
 	return nil
 }
 
-func containsOrderByExpr(ex orm.Expression) bool {
+func containsWrapperExpr(ex orm.Expression, collateAsExpr bool) bool {
 	switch v := ex.(type) {
 	case *orm.OrderBy:
 		return true
 	case *orm.Func:
+		if !collateAsExpr && v.Function == "COLLATE" {
+			return true
+		}
 		for _, sub := range v.Expressions {
-			if containsOrderByExpr(sub) {
+			if containsWrapperExpr(sub, collateAsExpr) {
 				return true
 			}
 		}
 	case *orm.CombinedExpression:
-		return containsOrderByExpr(v.LHS) || containsOrderByExpr(v.RHS)
+		return containsWrapperExpr(v.LHS, collateAsExpr) || containsWrapperExpr(v.RHS, collateAsExpr)
 	}
 	return false
 }
@@ -2077,7 +2101,11 @@ func (e *DjangoSchemaEditor) effectiveDefault(field orm.Field) (any, bool) {
 		return nil, false
 	}
 	if field.HasDefault() {
-		return field.GetDefault(), true
+		def := field.GetDefault()
+		if prep, err := field.GetDBPrepSave(def, e.Backend); err == nil {
+			def = prep
+		}
+		return def, true
 	}
 	nowFn := e.nowFunc
 	if nowFn == nil {
