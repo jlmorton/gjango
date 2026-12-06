@@ -372,11 +372,11 @@ func (m *{{ $model.StructName }}) {{ .GetMethod }}(ctx context.Context, db *conn
 	idVal := m.{{ .IDFieldGoName }}
 	{{- if or (eq .IDBaseGoType "int64") (eq .IDBaseGoType "int") (eq .IDBaseGoType "int32") }}
 	if m.State().Adding && idVal == 0 {
-		return nil, dberr.NewDoesNotExistError({{ printf "%q" $model.ObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .FieldName }}), nil)
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" $model.ObjectName }}, {{ printf "%q" (printf "%s has no %s." $model.ObjectName .FieldName) }}, nil)
 	}
 	{{- else if eq .IDBaseGoType "string" }}
 	if m.State().Adding && idVal == "" {
-		return nil, dberr.NewDoesNotExistError({{ printf "%q" $model.ObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .FieldName }}), nil)
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" $model.ObjectName }}, {{ printf "%q" (printf "%s has no %s." $model.ObjectName .FieldName) }}, nil)
 	}
 	{{- end }}
 	{{- end }}
@@ -466,7 +466,7 @@ func (m *{{ $model.StructName }}) {{ .SetMethod }}(obj *{{ .SourceType }}) {
 func (m *{{ $model.StructName }}) {{ .MethodName }}(ctx context.Context, db *conn.DB) (*{{ .SourceType }}, error) {
 	if cached, ok := m.State().GetCachedField({{ printf "%q" .AccessorName }}); ok {
 		if cached == nil {
-			return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+			return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, {{ printf "%q" (printf "%s has no %s." $model.ObjectName .AccessorName) }}, nil)
 		}
 		if typed, ok := cached.(*{{ .SourceType }}); ok {
 			return typed, nil
@@ -474,19 +474,19 @@ func (m *{{ $model.StructName }}) {{ .MethodName }}(ctx context.Context, db *con
 	}
 	{{- if .TargetIsNull }}
 	if !m.{{ .TargetFieldGoName }}.Valid {
-		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, {{ printf "%q" (printf "%s has no %s." $model.ObjectName .AccessorName) }}, nil)
 	}
 	{{- else if .TargetIsAutoField }}
 	if m.{{ .TargetFieldGoName }} == 0 {
-		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, {{ printf "%q" (printf "%s has no %s." $model.ObjectName .AccessorName) }}, nil)
 	}
 	{{- else if eq .TargetBaseGoType "string" }}
 	if m.State().Adding && m.{{ .TargetFieldGoName }} == "" {
-		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, {{ printf "%q" (printf "%s has no %s." $model.ObjectName .AccessorName) }}, nil)
 	}
 	{{- else if eq .TargetBaseGoType "types.UUID" }}
 	if m.State().Adding && m.{{ .TargetFieldGoName }} == (types.UUID{}) {
-		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), nil)
+		return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, {{ printf "%q" (printf "%s has no %s." $model.ObjectName .AccessorName) }}, nil)
 	}
 	{{- end }}
 	if db == nil {
@@ -496,7 +496,7 @@ func (m *{{ $model.StructName }}) {{ .MethodName }}(ctx context.Context, db *con
 	if err != nil {
 		if errors.Is(err, dberr.ErrObjectDoesNotExist) {
 			m.State().SetCachedField({{ printf "%q" .AccessorName }}, nil)
-			return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, fmt.Sprintf("%s has no %s.", {{ printf "%q" $model.ObjectName }}, {{ printf "%q" .AccessorName }}), err)
+			return nil, dberr.NewDoesNotExistError({{ printf "%q" .SourceObjectName }}, {{ printf "%q" (printf "%s has no %s." $model.ObjectName .AccessorName) }}, err)
 		}
 		return nil, err
 	}

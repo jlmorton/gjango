@@ -1324,7 +1324,6 @@ func buildReverseRelHelpers(
 			}
 			imps := appImports[targetRM.App.Label]
 			imps["errors"] = importSpec{Path: "errors"}
-			imps["fmt"] = importSpec{Path: "fmt"}
 			srcType := modelTypeRef(targetRM, srcRM, opts, imps)
 			srcMeta := modelMetaRef(targetRM, srcRM, opts, imps)
 			basePascal := toPascalCase(accessor)
