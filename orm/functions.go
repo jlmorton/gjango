@@ -37,10 +37,24 @@ func Upper(expr any) *Func {
 	return f
 }
 
-// Length returns a SQL LENGTH(expr) function expression.
+// Length returns a SQL LENGTH(expr) function expression (CHAR_LENGTH on MySQL).
 func Length(expr any) *Func {
 	f := NewFunc("LENGTH", expr)
 	f.OutputField = NewIntegerField("")
+	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+		if len(fn.Expressions) != 1 {
+			return "", nil, dberr.NewFieldError("Length requires 1 expression", nil)
+		}
+		s, p, err := compiler.Compile(fn.Expressions[0])
+		if err != nil {
+			return "", nil, err
+		}
+		funcName := "LENGTH"
+		if b != nil && b.Vendor() == "mysql" {
+			funcName = "CHAR_LENGTH"
+		}
+		return fmt.Sprintf("%s(%s)", funcName, s), p, nil
+	}
 	return f
 }
 
@@ -53,16 +67,23 @@ func Abs(expr any) *Func {
 
 // Coalesce returns a SQL COALESCE(expr1, expr2, ...) function expression.
 func Coalesce(exprs ...any) *Func {
-	return NewFunc("COALESCE", exprs...)
+	f := NewFunc("COALESCE", exprs...)
+	if len(exprs) < 2 {
+		f.Err = dberr.NewFieldError("Coalesce must take at least two expressions", nil)
+	}
+	return f
 }
 
-// Concat returns a string concatenation expression (COALESCE(x, '') || ... on SQLite, CONCAT(...) elsewhere).
+// Concat returns a string concatenation expression (COALESCE(x, '') || ... on SQLite/PG, CONCAT_WS('', ...) on MySQL).
 func Concat(exprs ...any) *Func {
 	f := &Func{
 		Function:    "CONCAT",
 		Expressions: argsToExprs(exprs...),
 	}
 	f.OutputField = NewTextField("")
+	if len(exprs) < 2 {
+		f.Err = dberr.NewFieldError("Concat requires at least 2 expressions", nil)
+	}
 	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 		if len(fn.Expressions) < 2 {
 			return "", nil, dberr.NewFieldError("Concat requires at least 2 expressions", nil)
@@ -84,6 +105,9 @@ func Concat(exprs ...any) *Func {
 		if b != nil && (b.Vendor() == "sqlite" || b.Vendor() == "postgresql") {
 			return "(" + strings.Join(parts, " || ") + ")", params, nil
 		}
+		if b != nil && b.Vendor() == "mysql" {
+			return fmt.Sprintf("CONCAT_WS('', %s)", strings.Join(parts, ", ")), params, nil
+		}
 		return fmt.Sprintf("CONCAT(%s)", strings.Join(parts, ", ")), params, nil
 	}
 	return f
@@ -97,6 +121,26 @@ func Substr(expr any, pos any, length ...any) *Func {
 	}
 	f := NewFunc("SUBSTR", args...)
 	f.OutputField = NewTextField("")
+	if posInt, ok := pos.(int); ok && posInt < 1 {
+		f.Err = dberr.NewFieldError("'pos' must be greater than 0", nil)
+	}
+	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+		argSQLs := make([]string, 0, len(fn.Expressions))
+		var params []any
+		for _, e := range fn.Expressions {
+			s, p, err := compiler.Compile(e)
+			if err != nil {
+				return "", nil, err
+			}
+			argSQLs = append(argSQLs, s)
+			params = append(params, p...)
+		}
+		funcName := "SUBSTR"
+		if b != nil && b.Vendor() == "mysql" {
+			funcName = "SUBSTRING"
+		}
+		return fmt.Sprintf("%s(%s)", funcName, strings.Join(argSQLs, ", ")), params, nil
+	}
 	return f
 }
 
