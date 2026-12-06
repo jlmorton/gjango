@@ -289,6 +289,9 @@ func (r *Registry) resolveTargetLocked(sourceApp string, self *ModelMeta, target
 }
 
 func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O bool) error {
+	if fk.OnDelete == "" {
+		return dberr.NewFieldError("on_delete must be callable.", nil)
+	}
 	var target *ModelMeta
 	if fk.TargetMeta != nil && fk.TargetMeta.registry == r {
 		target = fk.TargetMeta
