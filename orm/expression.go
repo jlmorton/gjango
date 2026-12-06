@@ -1010,7 +1010,7 @@ func (e *Exists) ResolveExpression(outer *Query, allowJoins bool, reuse map[stri
 	sub.Query.ClearOrdering(true, true)
 	if len(sub.Query.Select) == 0 && len(sub.Query.Annotations) == 0 {
 		sub.Query.ClearSelectClause()
-		sub.Query.AddSelect(NewValue(1))
+		sub.Query.AddSelect(NewRawSQL("1", nil, NewIntegerField("")))
 	}
 	return &Exists{Subquery: *sub, Negated: e.Negated}, nil
 }

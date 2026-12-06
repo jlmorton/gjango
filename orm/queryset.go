@@ -1273,7 +1273,7 @@ func executeAggregate(ctx context.Context, db *conn.DB, base *Query, aggs map[st
 				}
 				if onlyCountStar {
 					inner.ClearSelectClause()
-					inner.AddSelect(NewValue(1))
+					inner.AddSelect(NewRawSQL("1", nil, NewIntegerField("")))
 				}
 			}
 		}

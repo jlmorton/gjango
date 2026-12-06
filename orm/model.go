@@ -709,7 +709,7 @@ func addPKFilterToQuery(q *Query, model Model, meta *ModelMeta) error {
 func queryExists(ctx context.Context, db *conn.DB, base *Query) (bool, error) {
 	q := base.Clone()
 	q.ClearSelectClause()
-	q.AddSelect(NewValue(1))
+	q.AddSelect(NewRawSQL("1", nil, NewIntegerField("")))
 	one := int64(1)
 	q.SetLimits(nil, &one)
 	compiler := NewSQLCompiler(q, db.Backend())
