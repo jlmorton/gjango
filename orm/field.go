@@ -1,0 +1,370 @@
+package orm
+
+import (
+	"database/sql/driver"
+	"reflect"
+
+	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/types"
+)
+
+// LookupSep is Django's lookup path separator ("__").
+const LookupSep = "__"
+
+// Field is the runtime representation of a Django 5.2 model field.
+type Field interface {
+	Name() string
+	Attname() string
+	Column() string
+	InternalType() string
+	ModelMeta() *ModelMeta
+	SetModelMeta(meta *ModelMeta)
+
+	IsPrimaryKey() bool
+	IsAutoField() bool
+	IsNull() bool
+	IsBlank() bool
+	IsUnique() bool
+	IsDBIndex() bool
+	IsEditable() bool
+	IsConcrete() bool
+	IsGenerated() bool
+	IsRelation() bool
+	IsManyToMany() bool
+	IsAutoCreated() bool
+
+	HasDefault() bool
+	GetDefault() any
+	HasDBDefault() bool
+	DBDefaultSQL() string
+
+	GetPrepValue(val any) (any, error)
+	GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error)
+	GetDBPrepSave(val any, b backend.Backend) (any, error)
+	FromDBValue(val any, expr Expression, b backend.Backend) (any, error)
+	PreSave(model Model, add bool) (any, error)
+	GetPKValueOnSave(model Model) any
+
+	DBType(b backend.Backend) string
+	ColumnSpec(reg *Registry, b backend.Backend) (backend.ColumnSpec, error)
+
+	GetCol(alias string) *Col
+	GetLookup(name string) (LookupConstructor, bool)
+	GetTransform(name string) (TransformConstructor, bool)
+	Clone() Field
+}
+
+// FieldOption mutates a BaseField during field construction.
+type FieldOption func(*BaseField)
+
+// BaseField provides shared state and Django 5.2 default implementations for all Field types.
+type BaseField struct {
+	FieldName     string
+	FieldAttname  string
+	DBColumn      string
+	PrimaryKey    bool
+	AutoCreated   bool
+	Null          bool
+	Blank         bool
+	Unique        bool
+	DBIndex       bool
+	Editable      bool
+	EditableSet   bool
+	HasDefaultVal bool
+	Default       any
+	DefaultFunc   func() any
+	HasDBDefaultVal bool
+	DBDefault     string
+	DBCollation   string
+	DBComment     string
+	Choices       []Choice
+	MaxLength     int
+	MaxDigits     int
+	DecimalPlaces int
+	AutoNow       bool
+	AutoNowAdd    bool
+	Meta          *ModelMeta
+}
+
+func newBaseField(name string, opts ...FieldOption) BaseField {
+	bf := BaseField{
+		FieldName:    name,
+		FieldAttname: name,
+		DBColumn:     name,
+		Editable:     true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&bf)
+		}
+	}
+	if bf.FieldAttname == "" {
+		bf.FieldAttname = bf.FieldName
+	}
+	if bf.DBColumn == "" {
+		bf.DBColumn = bf.FieldAttname
+	}
+	return bf
+}
+
+func WithAttname(attname string) FieldOption {
+	return func(f *BaseField) { f.FieldAttname = attname }
+}
+
+func WithColumn(col string) FieldOption {
+	return func(f *BaseField) { f.DBColumn = col }
+}
+
+func WithPrimaryKey() FieldOption {
+	return func(f *BaseField) { f.PrimaryKey = true }
+}
+
+func WithAutoCreated() FieldOption {
+	return func(f *BaseField) { f.AutoCreated = true }
+}
+
+func WithNull() FieldOption {
+	return func(f *BaseField) { f.Null = true }
+}
+
+func WithBlank() FieldOption {
+	return func(f *BaseField) { f.Blank = true }
+}
+
+func WithUnique() FieldOption {
+	return func(f *BaseField) { f.Unique = true }
+}
+
+func WithDBIndex() FieldOption {
+	return func(f *BaseField) { f.DBIndex = true }
+}
+
+func WithEditable(editable bool) FieldOption {
+	return func(f *BaseField) {
+		f.Editable = editable
+		f.EditableSet = true
+	}
+}
+
+func WithDefault(val any) FieldOption {
+	return func(f *BaseField) {
+		if fn, ok := val.(func() any); ok {
+			f.DefaultFunc = fn
+			f.HasDefaultVal = true
+			return
+		}
+		f.Default = val
+		f.HasDefaultVal = true
+	}
+}
+
+func WithDefaultFunc(fn func() any) FieldOption {
+	return func(f *BaseField) {
+		f.DefaultFunc = fn
+		f.HasDefaultVal = fn != nil
+	}
+}
+
+func WithDBDefault(sqlExpr string) FieldOption {
+	return func(f *BaseField) {
+		f.DBDefault = sqlExpr
+		f.HasDBDefaultVal = true
+	}
+}
+
+func WithCollation(collation string) FieldOption {
+	return func(f *BaseField) { f.DBCollation = collation }
+}
+
+func WithComment(comment string) FieldOption {
+	return func(f *BaseField) { f.DBComment = comment }
+}
+
+func WithMaxLength(n int) FieldOption {
+	return func(f *BaseField) { f.MaxLength = n }
+}
+
+func WithMaxDigits(n int) FieldOption {
+	return func(f *BaseField) { f.MaxDigits = n }
+}
+
+func WithDecimalPlaces(n int) FieldOption {
+	return func(f *BaseField) { f.DecimalPlaces = n }
+}
+
+func WithAutoNow() FieldOption {
+	return func(f *BaseField) {
+		f.AutoNow = true
+		f.Editable = false
+		f.Blank = true
+	}
+}
+
+func WithAutoNowAdd() FieldOption {
+	return func(f *BaseField) {
+		f.AutoNowAdd = true
+		f.Editable = false
+		f.Blank = true
+	}
+}
+
+func WithChoices(choices ...Choice) FieldOption {
+	return func(f *BaseField) { f.Choices = append(f.Choices, choices...) }
+}
+
+func (f *BaseField) Name() string          { return f.FieldName }
+func (f *BaseField) Attname() string       { return f.FieldAttname }
+func (f *BaseField) Column() string        { return f.DBColumn }
+func (f *BaseField) ModelMeta() *ModelMeta { return f.Meta }
+func (f *BaseField) SetModelMeta(m *ModelMeta) {
+	f.Meta = m
+}
+
+func (f *BaseField) IsPrimaryKey() bool  { return f.PrimaryKey }
+func (f *BaseField) IsAutoField() bool   { return false }
+func (f *BaseField) IsNull() bool        { return f.Null }
+func (f *BaseField) IsBlank() bool       { return f.Blank }
+func (f *BaseField) IsUnique() bool      { return f.Unique }
+func (f *BaseField) IsDBIndex() bool     { return f.DBIndex }
+func (f *BaseField) IsEditable() bool    { return f.Editable || !f.EditableSet && !f.AutoNow && !f.AutoNowAdd }
+func (f *BaseField) IsConcrete() bool    { return true }
+func (f *BaseField) IsGenerated() bool   { return false }
+func (f *BaseField) IsRelation() bool    { return false }
+func (f *BaseField) IsManyToMany() bool  { return false }
+func (f *BaseField) IsAutoCreated() bool { return f.AutoCreated }
+
+func (f *BaseField) HasDefault() bool {
+	if f.HasDefaultVal || f.DefaultFunc != nil {
+		return true
+	}
+	if f.Meta != nil {
+		if _, ok := GetRegisteredDefault(f.Meta.Label(), f.FieldName); ok {
+			return true
+		}
+		if _, ok := GetRegisteredDefault(f.Meta.LabelLower(), f.FieldName); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *BaseField) GetDefault() any {
+	if f.DefaultFunc != nil {
+		return f.DefaultFunc()
+	}
+	if f.Meta != nil {
+		if fn, ok := GetRegisteredDefault(f.Meta.Label(), f.FieldName); ok {
+			return fn()
+		}
+		if fn, ok := GetRegisteredDefault(f.Meta.LabelLower(), f.FieldName); ok {
+			return fn()
+		}
+	}
+	return f.Default
+}
+
+func (f *BaseField) HasDBDefault() bool   { return f.HasDBDefaultVal }
+func (f *BaseField) DBDefaultSQL() string { return f.DBDefault }
+
+func (f *BaseField) GetPKValueOnSave(model Model) any {
+	if f.HasDefault() {
+		return f.GetDefault()
+	}
+	return nil
+}
+
+func (f *BaseField) PreSaveValue(model Model, add bool) (any, error) {
+	return model.GetFieldValue(f.Attname())
+}
+
+func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.ColumnSpec {
+	spec := backend.ColumnSpec{
+		Name:          f.DBColumn,
+		Type:          self.InternalType(),
+		MaxLength:     f.MaxLength,
+		MaxDigits:     f.MaxDigits,
+		DecimalPlaces: f.DecimalPlaces,
+		Nullable:      f.Null,
+		PrimaryKey:    f.PrimaryKey,
+		AutoIncrement: self.IsAutoField(),
+		Unique:        f.Unique && !f.PrimaryKey,
+		Collation:     f.DBCollation,
+		Comment:       f.DBComment,
+	}
+	if f.HasDBDefaultVal {
+		spec.DBDefaultSQL = f.DBDefault
+	} else if f.HasDefault() {
+		defVal := f.GetDefault()
+		if b != nil {
+			if prep, err := self.GetDBPrepSave(defVal, b); err == nil {
+				defVal = prep
+			}
+		}
+		spec.HasDefault = true
+		spec.Default = defVal
+	}
+	return spec
+}
+
+func (f *BaseField) defaultLookup(name string) (LookupConstructor, bool) {
+	return lookupRegistryLookup(name)
+}
+
+func (f *BaseField) defaultTransform(name string) (TransformConstructor, bool) {
+	return transformRegistryLookup(name)
+}
+
+// unwrapValue extracts the underlying Go value from types.Null[T], pointers, or driver.Valuer.
+func unwrapValue(val any) (any, bool, error) {
+	if val == nil {
+		return nil, true, nil
+	}
+	if _, ok := val.(Expression); ok {
+		return val, false, nil
+	}
+	rv := reflect.ValueOf(val)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil, true, nil
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() == reflect.Struct {
+		validField := rv.FieldByName("Valid")
+		vField := rv.FieldByName("V")
+		if validField.IsValid() && validField.Kind() == reflect.Bool && vField.IsValid() {
+			if !validField.Bool() {
+				return nil, true, nil
+			}
+			return vField.Interface(), false, nil
+		}
+	}
+	if valuer, ok := rv.Interface().(driver.Valuer); ok {
+		// Preserve rich types (types.Date, types.Time, types.Duration, types.Decimal, types.UUID)
+		// rather than collapsing them to driver primitives before field prep.
+		switch rv.Interface().(type) {
+		case []byte:
+		default:
+			if isRichORMType(rv.Interface()) {
+				return rv.Interface(), false, nil
+			}
+			dv, err := valuer.Value()
+			if err != nil {
+				return nil, false, err
+			}
+			if dv == nil {
+				return nil, true, nil
+			}
+			return dv, false, nil
+		}
+	}
+	return rv.Interface(), false, nil
+}
+
+func isRichORMType(v any) bool {
+	switch v.(type) {
+	case types.Date, types.Time, types.Duration, types.Decimal, types.UUID:
+		return true
+	}
+	return false
+}
