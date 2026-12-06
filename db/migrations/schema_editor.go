@@ -322,6 +322,13 @@ func (e *DjangoSchemaEditor) CreateModel(ctx context.Context, meta *orm.ModelMet
 	if err != nil {
 		return err
 	}
+	for i, f := range meta.LocalConcreteFields {
+		if i < len(spec.Columns) {
+			if resolved, rErr := e.resolveEffectiveColumnSpec(meta, f); rErr == nil {
+				spec.Columns[i] = resolved
+			}
+		}
+	}
 	// Django's CREATE TABLE never emits Python/Go defaults (only DBDefaultSQL).
 	for i := range spec.Columns {
 		if spec.Columns[i].DBDefaultSQL == "" {
@@ -428,12 +435,44 @@ func (e *DjangoSchemaEditor) CreateModel(ctx context.Context, meta *orm.ModelMet
 	// Create auto-created M2M through tables.
 	for _, m2m := range meta.ManyToMany {
 		if m2m.Through != nil && m2m.Through.AutoCreated {
-			if err := e.CreateModel(ctx, m2m.Through); err != nil {
+			if err := e.createM2MThroughModel(ctx, m2m); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (e *DjangoSchemaEditor) createM2MThroughModel(ctx context.Context, m2m *orm.ManyToManyField) error {
+	if m2m == nil || m2m.Through == nil {
+		return nil
+	}
+	if m2m.DBConstraint {
+		return e.CreateModel(ctx, m2m.Through)
+	}
+	// Clone through model with DBConstraint=false on its FK columns.
+	through := m2m.Through
+	fields := make([]orm.Field, len(through.LocalFields))
+	for i, lf := range through.LocalFields {
+		cp := lf.Clone()
+		if fk, ok := cp.(*orm.ForeignKey); ok {
+			fk.DBConstraint = false
+		}
+		fields[i] = cp
+	}
+	cloned := &orm.ModelMeta{
+		AppLabel:       through.AppLabel,
+		ModelName:      through.ModelName,
+		ObjectName:     through.ObjectName,
+		DBTable:        through.DBTable,
+		Managed:        through.Managed,
+		ManagedSet:     through.ManagedSet,
+		AutoCreated:    through.AutoCreated,
+		LocalFields:    fields,
+		UniqueTogether: through.UniqueTogether,
+	}
+	cloned.Normalize()
+	return e.CreateModel(ctx, cloned)
 }
 
 // DeleteModel drops auto-created M2M tables, removes deferred SQL referencing meta's table,
@@ -715,7 +754,7 @@ func (e *DjangoSchemaEditor) AddField(ctx context.Context, meta *orm.ModelMeta, 
 	}
 	if m2m, ok := field.(*orm.ManyToManyField); ok {
 		if m2m.Through != nil && m2m.Through.AutoCreated {
-			return e.CreateModel(ctx, m2m.Through)
+			return e.createM2MThroughModel(ctx, m2m)
 		}
 		return nil
 	}
@@ -723,7 +762,7 @@ func (e *DjangoSchemaEditor) AddField(ctx context.Context, meta *orm.ModelMeta, 
 		return nil
 	}
 
-	colSpec, err := field.ColumnSpec(e.Registry, e.Backend)
+	colSpec, err := e.resolveEffectiveColumnSpec(meta, field)
 	if err != nil {
 		return err
 	}
@@ -762,11 +801,9 @@ func (e *DjangoSchemaEditor) AddField(ctx context.Context, meta *orm.ModelMeta, 
 
 	// PostgreSQL path.
 	dropDefault := false
-	if colSpec.DBDefaultSQL == "" {
-		if !colSpec.Nullable || (hasEffDefault && !colSpec.Nullable) {
-			if !hasEffDefault {
-				return dberr.NewFieldError(fmt.Sprintf("cannot add non-nullable field %s without default", field.Name()), nil)
-			}
+	isAutoCol := colSpec.AutoIncrement || isAutoFieldType(colSpec.Type)
+	if colSpec.DBDefaultSQL == "" && colSpec.GeneratedSQL == "" && !isAutoCol {
+		if !colSpec.Nullable && hasEffDefault {
 			colSpec.HasDefault = true
 			colSpec.Default = effDefault
 			dropDefault = true
@@ -774,6 +811,9 @@ func (e *DjangoSchemaEditor) AddField(ctx context.Context, meta *orm.ModelMeta, 
 			colSpec.HasDefault = false
 			colSpec.Default = nil
 		}
+	} else if colSpec.GeneratedSQL != "" || isAutoCol {
+		colSpec.HasDefault = false
+		colSpec.Default = nil
 	}
 
 	defSQL, err := e.postgresColumnDefSQL(colSpec, true, true)
@@ -874,7 +914,7 @@ func (e *DjangoSchemaEditor) RemoveField(ctx context.Context, meta *orm.ModelMet
 
 	// PostgreSQL: drop _like index if present, drop column-level check/unique/FK constraints if needed, then DROP COLUMN CASCADE.
 	if e.vendor() == "postgresql" && (field.IsDBIndex() || field.IsUnique()) {
-		colSpec, err := field.ColumnSpec(e.Registry, e.Backend)
+		colSpec, err := e.resolveEffectiveColumnSpec(meta, field)
 		if err == nil && isPostgresLikeType(colSpec) {
 			likeName := e.CreateIndexName(meta.DBTable, []string{colName}, "_like")
 			_ = e.execDropIndex(ctx, meta.DBTable, likeName)
@@ -898,11 +938,11 @@ func (e *DjangoSchemaEditor) AlterField(ctx context.Context, meta *orm.ModelMeta
 		return nil
 	}
 
-	oldSpec, err := oldField.ColumnSpec(e.Registry, e.Backend)
+	oldSpec, err := e.resolveEffectiveColumnSpec(meta, oldField)
 	if err != nil {
 		return err
 	}
-	newSpec, err := newField.ColumnSpec(e.Registry, e.Backend)
+	newSpec, err := e.resolveEffectiveColumnSpec(meta, newField)
 	if err != nil {
 		return err
 	}
@@ -1222,7 +1262,7 @@ func (e *DjangoSchemaEditor) alterFieldPostgres(ctx context.Context, meta *orm.M
 			if newSpec.Collation != "" {
 				clause += " COLLATE " + e.QuoteName(newSpec.Collation)
 			}
-			if oldTypeSQL != newTypeSQL {
+			if oldTypeSQL != newTypeSQL && postgresBaseDataType(oldField, oldSpec) != postgresBaseDataType(newField, newSpec) {
 				clause += fmt.Sprintf(" USING %s::%s", qCol, newTypeSQL)
 			}
 			if err := e.Execute(ctx, clause); err != nil {
@@ -1444,7 +1484,16 @@ func (e *DjangoSchemaEditor) sqliteRemakeTable(ctx context.Context, meta *orm.Mo
 	}
 
 	if opts.createField != nil {
-		body = append(body, opts.createField)
+		alreadyPresent := false
+		for _, bf := range body {
+			if bf.Name() == opts.createField.Name() || bf.Column() == opts.createField.Column() {
+				alreadyPresent = true
+				break
+			}
+		}
+		if !alreadyPresent {
+			body = append(body, opts.createField)
+		}
 		if !opts.createField.IsGenerated() && !opts.createField.IsManyToMany() && opts.createField.IsConcrete() {
 			if opts.createField.HasDBDefault() {
 				if spec, err := opts.createField.ColumnSpec(e.Registry, e.Backend); err == nil && spec.DBDefaultSQL != "" {
@@ -1536,25 +1585,19 @@ func (e *DjangoSchemaEditor) sqliteRemakeTable(ctx context.Context, meta *orm.Mo
 	}
 
 	tmpMeta := &orm.ModelMeta{
-		AppLabel:            meta.AppLabel,
-		ModelName:           meta.ModelName,
-		ObjectName:          meta.ObjectName,
-		DBTable:             tmpTable,
-		Managed:             true,
-		ManagedSet:          true,
-		LocalFields:         body,
-		LocalConcreteFields: body,
-		UniqueTogether:      newUT,
-		Indexes:             newIdxs,
-		Constraints:         meta.Constraints,
-		CompositePKFields:   meta.CompositePKFields,
+		AppLabel:          meta.AppLabel,
+		ModelName:         meta.ModelName,
+		ObjectName:        meta.ObjectName,
+		DBTable:           tmpTable,
+		Managed:           true,
+		ManagedSet:        true,
+		LocalFields:       body,
+		UniqueTogether:    newUT,
+		Indexes:           newIdxs,
+		Constraints:       meta.Constraints,
+		CompositePKFields: meta.CompositePKFields,
 	}
-	for _, f := range body {
-		if f.IsPrimaryKey() {
-			tmpMeta.PK = f
-			break
-		}
-	}
+	tmpMeta.Normalize()
 
 	// Build TableSpec using tmpMeta for columns/constraints, then create table ONLY (indexes created after rename).
 	spec, err := orm.TableSpecFromModel(e.Registry, e.Backend, tmpMeta)
@@ -1612,9 +1655,21 @@ func (e *DjangoSchemaEditor) sqliteRemakeTable(ctx context.Context, meta *orm.Mo
 	}
 
 	// Recreate indexes using the restored meta.DBTable name.
-	restoredMeta := *tmpMeta
-	restoredMeta.DBTable = meta.DBTable
-	restoredSpec, err := orm.TableSpecFromModel(e.Registry, e.Backend, &restoredMeta)
+	restoredMeta := &orm.ModelMeta{
+		AppLabel:          meta.AppLabel,
+		ModelName:         meta.ModelName,
+		ObjectName:        meta.ObjectName,
+		DBTable:           meta.DBTable,
+		Managed:           true,
+		ManagedSet:        true,
+		LocalFields:       body,
+		UniqueTogether:    newUT,
+		Indexes:           newIdxs,
+		Constraints:       meta.Constraints,
+		CompositePKFields: meta.CompositePKFields,
+	}
+	restoredMeta.Normalize()
+	restoredSpec, err := orm.TableSpecFromModel(e.Registry, e.Backend, restoredMeta)
 	if err != nil {
 		return err
 	}
@@ -1835,7 +1890,7 @@ func (e *DjangoSchemaEditor) fieldIndexesForCreate(ctx context.Context, meta *or
 	if !f.IsConcrete() {
 		return nil
 	}
-	colSpec, err := f.ColumnSpec(e.Registry, e.Backend)
+	colSpec, err := e.resolveEffectiveColumnSpec(meta, f)
 	if err != nil {
 		return nil
 	}
@@ -1932,7 +1987,36 @@ func (e *DjangoSchemaEditor) effectiveDefault(field orm.Field) (any, bool) {
 	if !field.IsNull() && isTextualInternalType(field.InternalType()) {
 		return "", true
 	}
+	if !field.IsNull() && field.InternalType() == "BinaryField" {
+		return []byte{}, true
+	}
 	return nil, false
+}
+
+func isAutoFieldType(t string) bool {
+	return t == "AutoField" || t == "BigAutoField" || t == "SmallAutoField"
+}
+
+func postgresBaseDataType(f orm.Field, spec backend.ColumnSpec) string {
+	if af, ok := f.(*orm.ArrayField); ok && af.BaseFieldElem != nil {
+		elemSpec, _ := af.BaseFieldElem.ColumnSpec(nil, nil)
+		return "array:" + postgresBaseDataType(af.BaseFieldElem, elemSpec)
+	}
+	if spec.DBType != "" {
+		return spec.DBType
+	}
+	switch spec.Type {
+	case "CharField", "SlugField", "FileField", "ImageField", "FilePathField", "EmailField", "URLField":
+		return "varchar"
+	case "AutoField", "IntegerField", "PositiveIntegerField", "OneToOneField", "ForeignKey":
+		return "integer"
+	case "BigAutoField", "BigIntegerField", "PositiveBigIntegerField":
+		return "bigint"
+	case "SmallAutoField", "SmallIntegerField", "PositiveSmallIntegerField":
+		return "smallint"
+	default:
+		return spec.Type
+	}
 }
 
 func isTextualInternalType(internalType string) bool {
@@ -2391,4 +2475,119 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func (e *DjangoSchemaEditor) resolveEffectiveColumnSpec(meta *orm.ModelMeta, f orm.Field) (backend.ColumnSpec, error) {
+	spec, err := f.ColumnSpec(e.Registry, e.Backend)
+	if err != nil {
+		return spec, err
+	}
+	if spec.Collation == "" {
+		switch rf := f.(type) {
+		case *orm.ForeignKey:
+			if tf := resolveTargetFieldFromRel(e.Registry, meta, rf.TargetMeta, rf.TargetModel, rf.ToField); tf != nil {
+				if tfSpec, tErr := tf.ColumnSpec(e.Registry, e.Backend); tErr == nil {
+					if tfSpec.Collation != "" {
+						spec.Collation = tfSpec.Collation
+					}
+					if isPostgresLikeType(tfSpec) {
+						spec.Type = tfSpec.Type
+					}
+				}
+			}
+		case *orm.OneToOneField:
+			if tf := resolveTargetFieldFromRel(e.Registry, meta, rf.TargetMeta, rf.TargetModel, rf.ToField); tf != nil {
+				if tfSpec, tErr := tf.ColumnSpec(e.Registry, e.Backend); tErr == nil {
+					if tfSpec.Collation != "" {
+						spec.Collation = tfSpec.Collation
+					}
+					if isPostgresLikeType(tfSpec) {
+						spec.Type = tfSpec.Type
+					}
+				}
+			}
+		case *orm.ArrayField:
+			if c := arrayBaseCollation(rf.BaseFieldElem); c != "" {
+				spec.Collation = c
+			}
+		}
+	}
+	if gf, ok := f.(*orm.GeneratedField); ok && gf.RawSQL == "" && gf.Expression != nil && meta != nil {
+		if compiled, cErr := e.compileGeneratedExpr(meta, gf.Expression); cErr == nil && compiled != "" {
+			spec.GeneratedSQL = compiled
+		}
+	}
+	return spec, nil
+}
+
+func resolveTargetFieldFromRel(reg *orm.Registry, srcMeta *orm.ModelMeta, targetMeta *orm.ModelMeta, targetModel, toField string) orm.Field {
+	tm := targetMeta
+	if tm == nil && reg != nil && targetModel != "" {
+		app := ""
+		if srcMeta != nil {
+			app = srcMeta.AppLabel
+		}
+		if resolved, err := orm.ResolveModelLabel(reg, app, targetModel); err == nil {
+			tm = resolved
+		}
+	}
+	if tm == nil {
+		return nil
+	}
+	if toField != "" {
+		if f, err := tm.GetField(toField); err == nil {
+			return f
+		}
+	}
+	return tm.PK
+}
+
+func arrayBaseCollation(f orm.Field) string {
+	for f != nil {
+		if spec, err := f.ColumnSpec(nil, nil); err == nil && spec.Collation != "" {
+			return spec.Collation
+		}
+		af, ok := f.(*orm.ArrayField)
+		if !ok {
+			break
+		}
+		f = af.BaseFieldElem
+	}
+	return ""
+}
+
+func (e *DjangoSchemaEditor) compileGeneratedExpr(meta *orm.ModelMeta, expr orm.Expression) (string, error) {
+	q := orm.NewQuery(meta)
+	q.AliasCols = false
+	res, err := expr.ResolveExpression(q, false, nil, false, false)
+	if err != nil {
+		return "", err
+	}
+	compiler := orm.NewSQLCompiler(q, e.Backend)
+	sqlStr, params, err := compiler.Compile(res)
+	if err != nil {
+		return "", err
+	}
+	if len(params) == 0 {
+		return sqlStr, nil
+	}
+	var sb strings.Builder
+	paramIdx := 0
+	for i := 0; i < len(sqlStr); i++ {
+		if e.Backend != nil && e.Backend.Operations() != nil {
+			ph := e.Backend.Operations().Placeholder(paramIdx + 1)
+			if ph != "" && strings.HasPrefix(sqlStr[i:], ph) && paramIdx < len(params) {
+				qVal, qErr := e.QuoteValue(params[paramIdx])
+				if qErr != nil {
+					return "", qErr
+				}
+				sb.WriteString(qVal)
+				paramIdx++
+				i += len(ph) - 1
+				continue
+			}
+		}
+		sb.WriteByte(sqlStr[i])
+	}
+	return sb.String(), nil
 }
