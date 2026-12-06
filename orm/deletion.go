@@ -163,6 +163,7 @@ type Collector struct {
 	RestrictedObjects map[*ModelMeta]map[*ForeignKey]map[string]Model
 	FastDeletes       []*Query
 	Dependencies      map[*ModelMeta]map[*ModelMeta]struct{}
+	softDeps          map[*ModelMeta]map[*ModelMeta]struct{}
 
 	PreDeleteHook  DeleteHook
 	PostDeleteHook DeleteHook
@@ -189,6 +190,7 @@ func NewCollector(db *conn.DB, opts ...DeleteOption) *Collector {
 		seenPKs:           make(map[*ModelMeta]map[string]struct{}),
 		RestrictedObjects: make(map[*ModelMeta]map[*ForeignKey]map[string]Model),
 		Dependencies:      make(map[*ModelMeta]map[*ModelMeta]struct{}),
+		softDeps:          make(map[*ModelMeta]map[*ModelMeta]struct{}),
 		keepParents:       cfg.keepParents,
 	}
 }
@@ -461,10 +463,29 @@ func (c *Collector) add(objs []Model, source *ModelMeta, nullable bool, reverseD
 			newObjs = append(newObjs, obj)
 		}
 	}
-	if source != nil && !nullable {
-		c.addDependency(source, meta, reverseDependency)
+	if source != nil {
+		if !nullable {
+			c.addDependency(source, meta, reverseDependency)
+		} else {
+			c.addSoftDependency(source, meta, reverseDependency)
+		}
 	}
 	return newObjs
+}
+
+func (c *Collector) addSoftDependency(model, dependency *ModelMeta, reverseDependency bool) {
+	if reverseDependency {
+		model, dependency = dependency, model
+	}
+	cm := model.GetConcreteModel()
+	cd := dependency.GetConcreteModel()
+	if cm == cd {
+		return
+	}
+	if c.softDeps[cm] == nil {
+		c.softDeps[cm] = make(map[*ModelMeta]struct{})
+	}
+	c.softDeps[cm][cd] = struct{}{}
 }
 
 func (c *Collector) addDependency(model, dependency *ModelMeta, reverseDependency bool) {
@@ -935,29 +956,48 @@ func (c *Collector) Sort() {
 
 	for len(sorted) < len(models) {
 		found := false
-		for _, m := range models {
-			already := false
-			for _, sm := range sorted {
-				if sm == m {
-					already = true
-					break
+		for _, checkSoft := range []bool{true, false} {
+			for _, m := range models {
+				already := false
+				for _, sm := range sorted {
+					if sm == m {
+						already = true
+						break
+					}
+				}
+				if already {
+					continue
+				}
+				deps := c.Dependencies[m.GetConcreteModel()]
+				blocked := false
+				for dep := range deps {
+					if dep == m.GetConcreteModel() {
+						continue
+					}
+					if !concreteDone[dep] {
+						blocked = true
+						break
+					}
+				}
+				if !blocked && checkSoft {
+					for sdep := range c.softDeps[m.GetConcreteModel()] {
+						if sdep == m.GetConcreteModel() {
+							continue
+						}
+						if !concreteDone[sdep] {
+							blocked = true
+							break
+						}
+					}
+				}
+				if !blocked {
+					sorted = append(sorted, m)
+					concreteDone[m.GetConcreteModel()] = true
+					found = true
 				}
 			}
-			if already {
-				continue
-			}
-			deps := c.Dependencies[m.GetConcreteModel()]
-			blocked := false
-			for dep := range deps {
-				if !concreteDone[dep] {
-					blocked = true
-					break
-				}
-			}
-			if !blocked {
-				sorted = append(sorted, m)
-				concreteDone[m.GetConcreteModel()] = true
-				found = true
+			if found {
+				break
 			}
 		}
 		if !found {

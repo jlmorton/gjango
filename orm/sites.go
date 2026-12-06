@@ -114,6 +114,7 @@ func (m *Site) SetFieldValue(attname string, val any) error {
 type CheckMessage struct {
 	ID      string
 	Message string
+	Hint    string
 	Obj     any
 }
 

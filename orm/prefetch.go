@@ -72,6 +72,51 @@ func GenericPrefetch(lookup string, querysets []AnyQuerySet) *PrefetchSpec {
 	}
 }
 
+// NewGenericPrefetch constructs a *PrefetchSpec from variadic queryset arguments,
+// validating missing/values/raw/duplicate querysets (matching Django's GenericPrefetch).
+func NewGenericPrefetch(lookup string, querysets ...any) *PrefetchSpec {
+	if len(querysets) == 0 {
+		return &PrefetchSpec{
+			PrefetchThrough: lookup,
+			PrefetchTo:      lookup,
+			Err:             dberr.NewFieldError("GenericPrefetch.__init__() missing 1 required positional argument: 'querysets'", nil),
+		}
+	}
+	var rawList []any
+	if len(querysets) == 1 {
+		rv := reflect.ValueOf(querysets[0])
+		if rv.Kind() == reflect.Slice {
+			for i := 0; i < rv.Len(); i++ {
+				rawList = append(rawList, rv.Index(i).Interface())
+			}
+		} else {
+			rawList = querysets
+		}
+	} else {
+		rawList = querysets
+	}
+	typed := make([]AnyQuerySet, 0, len(rawList))
+	for _, item := range rawList {
+		switch v := item.(type) {
+		case *ValuesQuerySet, rawQuerySetMarker:
+			return &PrefetchSpec{
+				PrefetchThrough: lookup,
+				PrefetchTo:      lookup,
+				Err:             dberr.NewFieldError("Prefetch querysets cannot use raw(), values(), and values_list().", nil),
+			}
+		case AnyQuerySet:
+			typed = append(typed, v)
+		default:
+			return &PrefetchSpec{
+				PrefetchThrough: lookup,
+				PrefetchTo:      lookup,
+				Err:             dberr.NewFieldError(fmt.Sprintf("GenericPrefetch() queryset must be a QuerySet, got %T", item), nil),
+			}
+		}
+	}
+	return GenericPrefetch(lookup, typed)
+}
+
 // PrefetchedAs reads typed prefetched models from m.State().Prefetched(name) (or FieldsCache).
 func PrefetchedAs[T Model](m Model, name string) ([]T, bool) {
 	if m == nil {

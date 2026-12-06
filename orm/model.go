@@ -1524,7 +1524,23 @@ func RefreshFromDBBase(ctx context.Context, db *conn.DB, model Model, opts ...Re
 			}
 			if _, seen := fieldsSet[fname]; !seen {
 				fieldsSet[fname] = struct{}{}
-				fieldsList = append(fieldsList, fname)
+				var matchedGFK *GenericForeignKey
+				for _, gfk := range meta.GenericForeignKeys {
+					if gfk != nil && gfk.Name == fname {
+						matchedGFK = gfk
+						break
+					}
+				}
+				if matchedGFK != nil {
+					if matchedGFK.ContentTypeFieldName != "" {
+						fieldsList = append(fieldsList, matchedGFK.ContentTypeFieldName)
+					}
+					if matchedGFK.ObjectIDFieldName != "" {
+						fieldsList = append(fieldsList, matchedGFK.ObjectIDFieldName)
+					}
+				} else {
+					fieldsList = append(fieldsList, fname)
+				}
 			}
 		}
 		if len(fieldsList) == 0 {
@@ -1609,6 +1625,21 @@ func RefreshFromDBBase(ctx context.Context, db *conn.DB, model Model, opts ...Re
 			state.DeleteCachedField(an)
 		} else if _, ok := fieldsSet[qn]; ok {
 			state.DeleteCachedField(an)
+		}
+	}
+	for _, gfk := range meta.GenericForeignKeys {
+		if gfk == nil {
+			continue
+		}
+		if !cfg.hasFields {
+			state.DeleteCachedField(gfk.Name)
+		} else {
+			_, hitName := fieldsSet[gfk.Name]
+			_, hitCT := fieldsSet[gfk.ContentTypeFieldName]
+			_, hitObj := fieldsSet[gfk.ObjectIDFieldName]
+			if hitName || hitCT || hitObj {
+				state.DeleteCachedField(gfk.Name)
+			}
 		}
 	}
 	state.Adding = false
@@ -1737,6 +1768,34 @@ func orderWithRespectToFilter(instance Model, meta *ModelMeta) (KV, error) {
 	}
 	orderField, err := meta.GetField(meta.OrderWithRespectTo)
 	if err != nil {
+		for _, gfk := range meta.GenericForeignKeys {
+			if gfk != nil && gfk.Name == meta.OrderWithRespectTo {
+				ctField, ctErr := meta.GetField(gfk.ContentTypeFieldName)
+				if ctErr != nil {
+					return nil, ctErr
+				}
+				objField, objErr := meta.GetField(gfk.ObjectIDFieldName)
+				if objErr != nil {
+					return nil, objErr
+				}
+				ctVal, _ := instance.GetFieldValue(ctField.Attname())
+				objVal, _ := instance.GetFieldValue(objField.Attname())
+				ctU, ctNull, _ := UnwrapValue(ctVal)
+				objU, objNull, _ := UnwrapValue(objVal)
+				kv := KV{}
+				if ctNull || ctU == nil {
+					kv[ctField.Attname()+"__isnull"] = true
+				} else {
+					kv[ctField.Attname()] = ctU
+				}
+				if objNull || objU == nil {
+					kv[objField.Attname()+"__isnull"] = true
+				} else {
+					kv[objField.Attname()] = objU
+				}
+				return kv, nil
+			}
+		}
 		return nil, err
 	}
 	fkVal, err := instance.GetFieldValue(orderField.Attname())
