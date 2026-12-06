@@ -28,6 +28,7 @@ type ModelState struct {
 	DB                     string
 	DeferredFields         map[string]struct{}
 	FieldsCache            map[string]any
+	CachedFKVals           map[string]any
 	PrefetchedObjectsCache map[string]any
 	PendingExprs           map[string]Expression
 	Annotations            map[string]any
@@ -146,6 +147,30 @@ func (s *ModelState) GetCachedField(fieldName string) (any, bool) {
 func (s *ModelState) DeleteCachedField(fieldName string) {
 	if s.FieldsCache != nil {
 		delete(s.FieldsCache, fieldName)
+	}
+}
+
+// SetCachedFKVal records the FK attname value corresponding to a cached related model.
+func (s *ModelState) SetCachedFKVal(fieldName string, val any) {
+	if s.CachedFKVals == nil {
+		s.CachedFKVals = make(map[string]any)
+	}
+	s.CachedFKVals[fieldName] = val
+}
+
+// GetCachedFKVal returns the recorded FK attname value when the related model was cached.
+func (s *ModelState) GetCachedFKVal(fieldName string) (any, bool) {
+	if s.CachedFKVals == nil {
+		return nil, false
+	}
+	v, ok := s.CachedFKVals[fieldName]
+	return v, ok
+}
+
+// DeleteCachedFKVal removes a recorded FK attname value for fieldName.
+func (s *ModelState) DeleteCachedFKVal(fieldName string) {
+	if s.CachedFKVals != nil {
+		delete(s.CachedFKVals, fieldName)
 	}
 }
 
@@ -391,6 +416,9 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 
 	originMeta := model.ModelMeta()
 	concreteMeta := originMeta.GetConcreteModel()
+	if err := prepareRelatedFieldsForSave(model, concreteMeta, updateFieldsSet); err != nil {
+		return err
+	}
 	state := model.State()
 	using := cfg.using
 	if using == "" {
@@ -449,6 +477,129 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 		}
 	}
 	return nil
+}
+
+func prepareRelatedFieldsForSave(model Model, meta *ModelMeta, updateFields map[string]struct{}) error {
+	state := model.State()
+	for _, f := range meta.LocalConcreteFields {
+		if updateFields != nil {
+			_, byName := updateFields[f.Name()]
+			_, byAtt := updateFields[f.Attname()]
+			if !byName && !byAtt {
+				continue
+			}
+		}
+		fk, isFK := asFK(f)
+		if !isFK {
+			continue
+		}
+		cached, ok := state.GetCachedField(f.Name())
+		if !ok || cached == nil {
+			continue
+		}
+		relModel, isModel := cached.(Model)
+		if !isModel || isNilModel(relModel) {
+			continue
+		}
+		relMeta := relModel.ModelMeta()
+		if !isModelPKSetForRelation(relModel, relMeta) {
+			if fk.RemoteRel != nil && !fk.RemoteRel.IsMultiple() {
+				if acc := fk.RemoteRel.AccessorName(); acc != "" {
+					relModel.State().DeleteCachedField(acc)
+				}
+			}
+			return dberr.NewFieldError(fmt.Sprintf("save() prohibited to prevent data loss due to unsaved related object '%s'.", f.Name()), nil)
+		}
+
+		tf := fk.resolveTargetField()
+		var targetVal any
+		if tf != nil {
+			if v, err := relModel.GetFieldValue(tf.Attname()); err == nil {
+				targetVal = v
+			} else {
+				targetVal = relModel.PK()
+			}
+		} else {
+			targetVal = relModel.PK()
+		}
+
+		curVal, err := model.GetFieldValue(f.Attname())
+		if err != nil {
+			continue
+		}
+		if cachedFKVal, hasCachedFKVal := state.GetCachedFKVal(f.Name()); hasCachedFKVal {
+			if normalizePKForCompare(curVal) != normalizePKForCompare(cachedFKVal) {
+				state.DeleteCachedField(f.Name())
+				state.DeleteCachedFKVal(f.Name())
+				continue
+			}
+		}
+		if isFKFieldValueEmpty(tf, curVal) && !isFKFieldValueEmpty(tf, targetVal) {
+			if err := model.SetFieldValue(f.Attname(), targetVal); err != nil {
+				return err
+			}
+			state.SetCachedFKVal(f.Name(), targetVal)
+			curVal = targetVal
+		}
+		if normalizePKForCompare(targetVal) != normalizePKForCompare(curVal) {
+			state.DeleteCachedField(f.Name())
+			state.DeleteCachedFKVal(f.Name())
+		}
+	}
+	return nil
+}
+
+func isNilModel(m Model) bool {
+	if m == nil {
+		return true
+	}
+	rv := reflect.ValueOf(m)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
+}
+
+func isModelPKSetForRelation(m Model, meta *ModelMeta) bool {
+	if m == nil || meta == nil || !isModelPKSet(m, meta) {
+		return false
+	}
+	if m.State().Adding {
+		for _, pf := range meta.PKFields() {
+			val, err := m.GetFieldValue(pf.Attname())
+			if err != nil {
+				return false
+			}
+			if u, isNil, err := unwrapValue(val); err == nil {
+				if isNil {
+					return false
+				}
+				val = u
+			}
+			if s, ok := val.(string); ok && s == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isFKFieldValueEmpty(tf Field, val any) bool {
+	if val == nil {
+		return true
+	}
+	if u, isNil, err := unwrapValue(val); err == nil {
+		if isNil {
+			return true
+		}
+		val = u
+	}
+	if tf != nil && tf.IsAutoField() {
+		if x, ok := normalizePKForCompare(val).(int64); ok && x == 0 {
+			return true
+		}
+	}
+	if s, ok := val.(string); ok && s == "" {
+		return true
+	}
+	return false
 }
 
 func saveParents(

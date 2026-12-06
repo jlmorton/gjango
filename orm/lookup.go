@@ -375,12 +375,35 @@ func (l *InLookup) Clone() Expression {
 }
 
 func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-	if q, ok := l.Rhs.(*Query); ok {
+	rhs := l.Rhs
+	switch v := rhs.(type) {
+	case AnyQuerySet:
+		rhs = v.RawQuery()
+	case *ValuesQuerySet:
+		if v != nil {
+			rhs = v.RawQuery()
+		}
+	}
+	if q, ok := rhs.(*Query); ok {
 		lhsSQL, params, err := l.processLHS(compiler, b)
 		if err != nil {
 			return "", nil, err
 		}
-		sub := NewSubquery(q)
+		subQ := q.Clone()
+		if len(subQ.Select) == 0 && len(subQ.ValuesSelect) == 0 && subQ.DefaultCols && subQ.GetMeta() != nil && subQ.GetMeta().PK != nil {
+			targetCol := "pk"
+			if col, isCol := l.Lhs.(*Col); isCol && col.Target != nil {
+				if fk, isFK := asFK(col.Target); isFK && fk.ToField != "" && fk.TargetMeta == subQ.GetMeta() {
+					targetCol = fk.ToField
+				}
+			}
+			subQ.ClearSelectClause()
+			subQ.DefaultCols = false
+			if err := subQ.AddFields([]string{targetCol}, false); err != nil {
+				return "", nil, err
+			}
+		}
+		sub := NewSubquery(subQ)
 		subSQL, subParams, err := sub.AsSQL(compiler, b)
 		if err != nil {
 			return "", nil, err
@@ -388,7 +411,7 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		params = append(params, subParams...)
 		return fmt.Sprintf("%s IN %s", lhsSQL, subSQL), params, nil
 	}
-	if sq, ok := l.Rhs.(*Subquery); ok {
+	if sq, ok := rhs.(*Subquery); ok {
 		lhsSQL, params, err := l.processLHS(compiler, b)
 		if err != nil {
 			return "", nil, err

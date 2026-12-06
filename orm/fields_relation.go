@@ -352,7 +352,18 @@ func (f *ForeignKey) FromDBValue(val any, expr Expression, b backend.Backend) (a
 }
 
 func (f *ForeignKey) PreSave(model Model, add bool) (any, error) {
-	return f.PreSaveValue(model, add)
+	val, err := f.PreSaveValue(model, add)
+	if err != nil {
+		return nil, err
+	}
+	if u, isNil, uerr := unwrapValue(val); uerr == nil && !isNil {
+		if tf := f.resolveTargetField(); tf != nil && tf.IsAutoField() && !f.HasDefault() && !f.HasDBDefault() {
+			if n, ok := normalizePKForCompare(u).(int64); ok && n == 0 {
+				return nil, nil
+			}
+		}
+	}
+	return val, nil
 }
 
 func (f *ForeignKey) DBType(b backend.Backend) string {

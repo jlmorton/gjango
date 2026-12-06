@@ -1498,11 +1498,20 @@ func (qs *QuerySet[T]) Create(ctx context.Context, attrs KV) (T, error) {
 
 func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
 	for _, rel := range meta.RelatedObjects {
-		if rel.IsOneToOne() && rel.AccessorName() != "" {
-			if _, exists := attrs[rel.AccessorName()]; exists {
-				return dberr.NewFieldError(fmt.Sprintf("The following fields do not exist in this model: %s", rel.AccessorName()), nil)
-			}
+		acc := rel.AccessorName()
+		if acc == "" {
+			continue
 		}
+		if _, exists := attrs[acc]; !exists {
+			continue
+		}
+		if rel.IsOneToOne() {
+			return dberr.NewFieldError(fmt.Sprintf("The following fields do not exist in this model: %s", acc), nil)
+		}
+		if rel.IsManyToMany() {
+			return dberr.NewFieldError(fmt.Sprintf("Direct assignment to the reverse side of a many-to-many set is prohibited. Use %s.Set() instead.", acc), nil)
+		}
+		return dberr.NewFieldError(fmt.Sprintf("Direct assignment to the reverse side of a related set is prohibited. Use %s.Set() instead.", acc), nil)
 	}
 	keys := make([]string, 0, len(attrs))
 	for k := range attrs {
@@ -1554,9 +1563,16 @@ func applyModelAttrs(inst Model, meta *ModelMeta, attrs KV) error {
 func assignFieldOrRelatedModel(inst Model, f Field, val any) error {
 	if fk, ok := asFK(f); ok {
 		if relModel, isModel := val.(Model); isModel {
-			if relModel == nil {
+			if isNilModel(relModel) {
 				inst.State().SetCachedField(fk.Name(), nil)
+				inst.State().DeleteCachedFKVal(fk.Name())
 				return inst.SetFieldValue(fk.Attname(), nil)
+			}
+			if fk.TargetMeta != nil {
+				rmMeta := relModel.ModelMeta()
+				if rmMeta == nil || rmMeta.GetConcreteModel() != fk.TargetMeta.GetConcreteModel() {
+					return dberr.NewFieldError(fmt.Sprintf("Cannot assign %v: \"%s.%s\" must be a %q instance.", relModel, inst.ModelMeta().ObjectName, fk.Name(), fk.TargetMeta.ObjectName), nil)
+				}
 			}
 			inst.State().SetCachedField(fk.Name(), relModel)
 			tf := fk.resolveTargetField()
@@ -1571,9 +1587,23 @@ func assignFieldOrRelatedModel(inst Model, f Field, val any) error {
 			} else {
 				fkID = relModel.PK()
 			}
-			return inst.SetFieldValue(fk.Attname(), fkID)
+			if err := inst.SetFieldValue(fk.Attname(), fkID); err != nil {
+				return err
+			}
+			if actualID, gErr := inst.GetFieldValue(fk.Attname()); gErr == nil {
+				inst.State().SetCachedFKVal(fk.Name(), actualID)
+			} else {
+				inst.State().SetCachedFKVal(fk.Name(), fkID)
+			}
+			if fk.RemoteRel != nil && !fk.RemoteRel.IsMultiple() && !fk.RemoteRel.IsHidden() {
+				if acc := fk.RemoteRel.AccessorName(); acc != "" {
+					relModel.State().SetCachedField(acc, inst)
+				}
+			}
+			return nil
 		}
 		inst.State().DeleteCachedField(fk.Name())
+		inst.State().DeleteCachedFKVal(fk.Name())
 		return inst.SetFieldValue(fk.Attname(), val)
 	}
 	return inst.SetFieldValue(f.Attname(), val)
@@ -1588,6 +1618,16 @@ func (qs *QuerySet[T]) extractModelParams(params KV, defaults KV) (KV, error) {
 	}
 	for k, v := range defaults {
 		out[k] = v
+	}
+	if qs.meta != nil {
+		for _, rel := range qs.meta.RelatedObjects {
+			acc := rel.AccessorName()
+			if rel.IsOneToOne() && acc != "" {
+				if _, exists := out[acc]; exists {
+					return nil, dberr.NewFieldError(fmt.Sprintf("The following fields do not exist in this model: %s", acc), nil)
+				}
+			}
+		}
 	}
 	var invalid []string
 	for k := range out {
@@ -2610,6 +2650,8 @@ func (v *ValuesQuerySet) clone() *ValuesQuerySet {
 		fields: append([]string(nil), v.fields...),
 	}
 }
+
+func (v *ValuesQuerySet) RawQuery() *Query { return v.base.query }
 
 func (v *ValuesQuerySet) All() *ValuesQuerySet { return v.clone() }
 func (v *ValuesQuerySet) None() *ValuesQuerySet {

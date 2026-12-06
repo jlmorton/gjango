@@ -264,7 +264,7 @@ func prefetchForwardFK(
 	var relModels []Model
 	var additionalLookups []*PrefetchSpec
 	if len(fkVals) > 0 {
-		qs := buildPrefetchBaseQS(db, targetMeta, customQS)
+		qs := buildPrefetchBaseQS(db, targetMeta, customQS, true)
 		additionalLookups = clonePrefetchSpecs(qs.PrefetchLookups())
 		qs.prefetchLookups = nil
 		var err error
@@ -352,7 +352,7 @@ func prefetchReverseO2O(
 	var relModels []Model
 	var additionalLookups []*PrefetchSpec
 	if len(srcVals) > 0 {
-		qs := buildPrefetchBaseQS(db, rel.RelatedModel(), customQS)
+		qs := buildPrefetchBaseQS(db, rel.RelatedModel(), customQS, true)
 		additionalLookups = clonePrefetchSpecs(qs.PrefetchLookups())
 		qs.prefetchLookups = nil
 		var err error
@@ -439,7 +439,7 @@ func prefetchReverseM2O(
 	var relModels []Model
 	var additionalLookups []*PrefetchSpec
 	if len(srcVals) > 0 {
-		qs := buildPrefetchBaseQS(db, rel.RelatedModel(), customQS)
+		qs := buildPrefetchBaseQS(db, rel.RelatedModel(), customQS, false)
 		additionalLookups = clonePrefetchSpecs(qs.PrefetchLookups())
 		qs.prefetchLookups = nil
 		var err error
@@ -557,7 +557,7 @@ func prefetchM2M(
 		return alreadyCached, nil, nil
 	}
 
-	qs := buildPrefetchBaseQS(db, targetMeta, customQS)
+	qs := buildPrefetchBaseQS(db, targetMeta, customQS, false)
 	additionalLookups := clonePrefetchSpecs(qs.PrefetchLookups())
 	qs.prefetchLookups = nil
 
@@ -614,7 +614,7 @@ func prefetchM2M(
 	return append(alreadyCached, relModels...), additionalLookups, nil
 }
 
-func buildPrefetchBaseQS(db *conn.DB, meta *ModelMeta, customQS AnyQuerySet) *QuerySet[Model] {
+func buildPrefetchBaseQS(db *conn.DB, meta *ModelMeta, customQS AnyQuerySet, useBaseManager bool) *QuerySet[Model] {
 	if customQS != nil {
 		cloned := customQS.CloneAny().UsingAny(db)
 		return &QuerySet[Model]{
@@ -625,7 +625,181 @@ func buildPrefetchBaseQS(db *conn.DB, meta *ModelMeta, customQS AnyQuerySet) *Qu
 			prefetchLookups: clonePrefetchSpecs(cloned.PrefetchLookups()),
 		}
 	}
-	return NewQuerySet[Model](db, meta)
+	if useBaseManager {
+		return NewBaseManager[Model](db, meta).GetQuerySet()
+	}
+	return NewManager[Model](db, meta).GetQuerySet()
+}
+
+// PrefetchResult holds the prefetched QuerySet and key extractors returned by GetPrefetchQuerysets.
+type PrefetchResult struct {
+	QuerySet     *QuerySet[Model]
+	RelObjAttr   func(Model) any
+	InstanceAttr func(Model) any
+	Single       bool
+	CacheName    string
+	IsDescriptor bool
+}
+
+func validatePrefetchQuerysetsArg(querysets []AnyQuerySet) (AnyQuerySet, error) {
+	if len(querysets) == 0 {
+		return nil, nil
+	}
+	if len(querysets) != 1 {
+		return nil, dberr.NewFieldError("querysets argument of get_prefetch_querysets() should have a length of 1.", nil)
+	}
+	return querysets[0], nil
+}
+
+// GetPrefetchQuerysets returns the prefetch QuerySet and key functions for a forward ForeignKey/OneToOneField.
+func (f *ForeignKey) GetPrefetchQuerysets(db *conn.DB, instances []Model, querysets ...AnyQuerySet) (PrefetchResult, error) {
+	customQS, err := validatePrefetchQuerysetsArg(querysets)
+	if err != nil {
+		return PrefetchResult{}, err
+	}
+	tf := f.resolveTargetField()
+	if f.TargetMeta == nil || tf == nil {
+		return PrefetchResult{}, dberr.NewFieldError(fmt.Sprintf("ForeignKey %q has unresolved target", f.Name()), nil)
+	}
+	qs := buildPrefetchBaseQS(db, f.TargetMeta, customQS, true)
+	vals := make([]any, 0, len(instances))
+	for _, inst := range instances {
+		if v, gErr := inst.GetFieldValue(f.Attname()); gErr == nil && v != nil {
+			if n, isWrapper := isNullWrapperEmpty(v); !isWrapper || !n {
+				vals = append(vals, v)
+			}
+		}
+	}
+	if len(vals) == 0 {
+		qs = qs.None()
+	} else {
+		qs = qs.Filter(KV{tf.Name() + LookupSep + "in": vals})
+	}
+	return PrefetchResult{
+		QuerySet:     qs,
+		RelObjAttr:   func(m Model) any { v, _ := m.GetFieldValue(tf.Attname()); return normalizePKForCompare(v) },
+		InstanceAttr: func(m Model) any { v, _ := m.GetFieldValue(f.Attname()); return normalizePKForCompare(v) },
+		Single:       true,
+		CacheName:    f.Name(),
+	}, nil
+}
+
+// GetPrefetchQueryset is a deprecated alias for GetPrefetchQuerysets matching Django 5.2.
+func (f *ForeignKey) GetPrefetchQueryset(db *conn.DB, instances []Model, queryset ...AnyQuerySet) (PrefetchResult, error) {
+	return f.GetPrefetchQuerysets(db, instances, queryset...)
+}
+
+// GetPrefetchQuerysets returns the prefetch QuerySet and key functions for a reverse OneToOneRel.
+func (r *OneToOneRel) GetPrefetchQuerysets(db *conn.DB, instances []Model, querysets ...AnyQuerySet) (PrefetchResult, error) {
+	customQS, err := validatePrefetchQuerysetsArg(querysets)
+	if err != nil {
+		return PrefetchResult{}, err
+	}
+	fk, ok := asFK(r.FieldRel)
+	if !ok {
+		return PrefetchResult{}, dberr.NewFieldError("OneToOneRel field is not a ForeignKey", nil)
+	}
+	tf := fk.resolveTargetField()
+	if tf == nil {
+		tf = r.ModelMeta.PK
+	}
+	qs := buildPrefetchBaseQS(db, r.RelatedModel(), customQS, true)
+	vals := make([]any, 0, len(instances))
+	for _, inst := range instances {
+		if v, gErr := inst.GetFieldValue(tf.Attname()); gErr == nil && v != nil {
+			vals = append(vals, v)
+		}
+	}
+	if len(vals) == 0 {
+		qs = qs.None()
+	} else {
+		qs = qs.Filter(KV{fk.Name() + LookupSep + "in": vals})
+	}
+	return PrefetchResult{
+		QuerySet:     qs,
+		RelObjAttr:   func(m Model) any { v, _ := m.GetFieldValue(fk.Attname()); return normalizePKForCompare(v) },
+		InstanceAttr: func(m Model) any { v, _ := m.GetFieldValue(tf.Attname()); return normalizePKForCompare(v) },
+		Single:       true,
+		CacheName:    r.AccessorName(),
+	}, nil
+}
+
+// GetPrefetchQueryset is a deprecated alias for GetPrefetchQuerysets matching Django 5.2.
+func (r *OneToOneRel) GetPrefetchQueryset(db *conn.DB, instances []Model, queryset ...AnyQuerySet) (PrefetchResult, error) {
+	return r.GetPrefetchQuerysets(db, instances, queryset...)
+}
+
+// GetPrefetchQuerysets returns the prefetch QuerySet and key functions for a reverse RelatedManager.
+func (m *RelatedManager) GetPrefetchQuerysets(instances []Model, querysets ...AnyQuerySet) (PrefetchResult, error) {
+	customQS, err := validatePrefetchQuerysetsArg(querysets)
+	if err != nil {
+		return PrefetchResult{}, err
+	}
+	tf := m.fk.resolveTargetField()
+	if tf == nil {
+		tf = m.rel.ModelMeta.PK
+	}
+	qs := buildPrefetchBaseQS(m.db, m.rel.RelatedModel(), customQS, false)
+	vals := make([]any, 0, len(instances))
+	for _, inst := range instances {
+		if v, gErr := inst.GetFieldValue(tf.Attname()); gErr == nil && v != nil {
+			vals = append(vals, v)
+		}
+	}
+	if len(vals) == 0 {
+		qs = qs.None()
+	} else {
+		qs = qs.Filter(KV{m.fk.Name() + LookupSep + "in": vals})
+	}
+	return PrefetchResult{
+		QuerySet:     qs,
+		RelObjAttr:   func(obj Model) any { v, _ := obj.GetFieldValue(m.fk.Attname()); return normalizePKForCompare(v) },
+		InstanceAttr: func(obj Model) any { v, _ := obj.GetFieldValue(tf.Attname()); return normalizePKForCompare(v) },
+		Single:       false,
+		CacheName:    m.cacheName,
+		IsDescriptor: false,
+	}, nil
+}
+
+// GetPrefetchQueryset is a deprecated alias for GetPrefetchQuerysets matching Django 5.2.
+func (m *RelatedManager) GetPrefetchQueryset(instances []Model, queryset ...AnyQuerySet) (PrefetchResult, error) {
+	return m.GetPrefetchQuerysets(instances, queryset...)
+}
+
+// GetPrefetchQuerysets returns the prefetch QuerySet and key functions for a ManyRelatedManager.
+func (m *ManyRelatedManager) GetPrefetchQuerysets(instances []Model, querysets ...AnyQuerySet) (PrefetchResult, error) {
+	customQS, err := validatePrefetchQuerysetsArg(querysets)
+	if err != nil {
+		return PrefetchResult{}, err
+	}
+	tf := m.sourceField.resolveTargetField()
+	if tf == nil {
+		tf = m.instance.ModelMeta().PK
+	}
+	qs := buildPrefetchBaseQS(m.db, m.targetModel, customQS, false)
+	vals := make([]any, 0, len(instances))
+	for _, inst := range instances {
+		if v, gErr := inst.GetFieldValue(tf.Attname()); gErr == nil && v != nil {
+			vals = append(vals, v)
+		}
+	}
+	if len(vals) == 0 {
+		qs = qs.None()
+	} else {
+		qs = qs.Filter(KV{m.queryFieldName + LookupSep + tf.Name() + LookupSep + "in": vals})
+	}
+	return PrefetchResult{
+		QuerySet:     qs,
+		InstanceAttr: func(obj Model) any { v, _ := obj.GetFieldValue(tf.Attname()); return normalizePKForCompare(v) },
+		Single:       false,
+		CacheName:    m.prefetchCacheName,
+		IsDescriptor: false,
+	}, nil
+}
+
+// GetPrefetchQueryset is a deprecated alias for GetPrefetchQuerysets matching Django 5.2.
+func (m *ManyRelatedManager) GetPrefetchQueryset(instances []Model, queryset ...AnyQuerySet) (PrefetchResult, error) {
+	return m.GetPrefetchQuerysets(instances, queryset...)
 }
 
 func clonePrefetchSpecs(in []*PrefetchSpec) []*PrefetchSpec {
