@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -42,6 +43,14 @@ func newContentTypeMeta() *ModelMeta {
 			m := &ContentType{}
 			m.State().Adding = true
 			return m
+		},
+		GetByNaturalKeyFunc: func(ctx context.Context, db *conn.DB, args ...any) (Model, error) {
+			if len(args) != 2 {
+				return nil, fmt.Errorf("expected 2 args for ContentType natural key, got %d", len(args))
+			}
+			appLabel := fmt.Sprint(args[0])
+			modelName := fmt.Sprint(args[1])
+			return NewQuerySet[*ContentType](db, meta).Get(ctx, KV{"app_label": appLabel, "model": modelName})
 		},
 	}
 	meta.Normalize()
@@ -264,6 +273,26 @@ func GetOrCreateContentTypeForModel(ctx context.Context, db *conn.DB, meta *Mode
 		cacheContentType(ctx, db, ct)
 	}
 	return ct, err
+}
+
+// UpdateContentTypes creates ContentType rows for all non-abstract, non-proxy,
+// non-swapped models in reg (skipping models whose ResolvedSwapped(settings) != "").
+func UpdateContentTypes(ctx context.Context, db *conn.DB, reg *Registry, settings map[string]string) error {
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	for _, m := range reg.AllModels() {
+		if m.Abstract || m.Proxy || m.AutoCreated {
+			continue
+		}
+		if m.ResolvedSwapped(settings) != "" {
+			continue
+		}
+		if _, err := GetOrCreateContentTypeForModel(ctx, db, m); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *ContentType) ModelMeta() *ModelMeta {
@@ -631,6 +660,11 @@ func gfkPKMatches(targetMeta *ModelMeta, fkVal any, targetPK any) bool {
 	return normalizePKForCompare(fkVal) == normalizePKForCompare(targetPK)
 }
 
+type gfkMissingCache struct {
+	ctID  int64
+	fkVal any
+}
+
 // GetGenericForeignKeyObject retrieves the target Model referenced by gfk on inst,
 // validating the cached entry against current content_type_id and object_id values.
 func GetGenericForeignKeyObject(ctx context.Context, db *conn.DB, inst Model, gfk *GenericForeignKey) (Model, error) {
@@ -660,7 +694,11 @@ func GetGenericForeignKeyObject(ctx context.Context, db *conn.DB, inst Model, gf
 	fkUnwrapped, fkNil, _ := unwrapValue(fkRaw)
 
 	if cached, isCached := inst.State().GetCachedField(gfk.Name); isCached {
-		if cached == nil {
+		if miss, isMiss := cached.(gfkMissingCache); isMiss {
+			if miss.ctID == ctID && !fkNil && fkUnwrapped != nil && fmt.Sprint(miss.fkVal) == fmt.Sprint(fkUnwrapped) {
+				return nil, nil
+			}
+		} else if cached == nil {
 			if ctNil || ctID == 0 {
 				return nil, nil
 			}
@@ -723,7 +761,7 @@ func GetGenericForeignKeyObject(ctx context.Context, db *conn.DB, inst Model, gf
 	relObj, err := NewBaseManager[Model](db, targetMeta).GetQuerySetForInstance(inst).Get(ctx, KV{"pk": pkArg})
 	if err != nil {
 		if errors.Is(err, dberr.ErrObjectDoesNotExist) {
-			inst.State().SetCachedField(gfk.Name, nil)
+			inst.State().SetCachedField(gfk.Name, gfkMissingCache{ctID: ctID, fkVal: fkUnwrapped})
 			return nil, nil
 		}
 		return nil, err
@@ -1016,4 +1054,488 @@ func (f *genericRelJoinField) ExtraJoinCondition(q *Query, tableAlias, parentAli
 	}
 	exactCtor, _ := lookupRegistryLookup("exact")
 	return NewWhereNode(exactCtor(f.ctField.GetCol(parentAlias), ct.ID)), nil
+}
+
+// NaturalKey returns (app_label, model) for ContentType.
+func (m *ContentType) NaturalKey() ([]any, error) {
+	return []any{m.AppLabel, m.Model}, nil
+}
+
+// ModelClass resolves the registered *ModelMeta for this ContentType, or nil if stale/missing.
+func (m *ContentType) ModelClass(reg *Registry) *ModelMeta {
+	if m == nil {
+		return nil
+	}
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	if reg == nil {
+		return nil
+	}
+	meta, ok := reg.GetModel(m.AppLabel, m.Model)
+	if !ok {
+		return nil
+	}
+	return meta
+}
+
+// Name returns the model's verbose name or raw model name if missing.
+func (m *ContentType) Name(reg *Registry) string {
+	if m == nil {
+		return ""
+	}
+	if meta := m.ModelClass(reg); meta != nil {
+		return meta.VerboseNameRaw()
+	}
+	return m.Model
+}
+
+func appVerboseName(appLabel string) string {
+	if appLabel == "auth" {
+		return "Authentication and Authorization"
+	}
+	parts := strings.Split(appLabel, "_")
+	for i, p := range parts {
+		if p != "" {
+			parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		}
+	}
+	return strings.Join(parts, "_")
+}
+
+// AppLabeledName returns "<AppVerboseName> | <model_name>" when the model is registered,
+// or m.Model when missing (matching Django's ContentType.app_labeled_name).
+func (m *ContentType) AppLabeledName(reg *Registry) string {
+	if m == nil {
+		return ""
+	}
+	if meta := m.ModelClass(reg); meta != nil {
+		return fmt.Sprintf("%s | %s", appVerboseName(m.AppLabel), meta.VerboseNameRaw())
+	}
+	return m.Model
+}
+
+// String returns AppLabeledName(reg) (matching Django's ContentType.__str__).
+func (m *ContentType) String(reg *Registry) string {
+	return m.AppLabeledName(reg)
+}
+
+type ctMgrCacheKey struct {
+	appLabel string
+	model    string
+}
+
+// ContentTypeManager provides Django ContentTypeManager caching and lookups.
+type ContentTypeManager struct {
+	db      *conn.DB
+	reg     *Registry
+	mu      sync.RWMutex
+	byKey   map[ctMgrCacheKey]*ContentType
+	byID    map[int64]*ContentType
+	dbAlias string
+}
+
+// NewContentTypeManager constructs an isolated ContentTypeManager with its own cache.
+func NewContentTypeManager(db *conn.DB, reg *Registry) *ContentTypeManager {
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	alias := "default"
+	if db != nil && db.Alias() != "" {
+		alias = db.Alias()
+	}
+	return &ContentTypeManager{
+		db:      db,
+		reg:     reg,
+		byKey:   make(map[ctMgrCacheKey]*ContentType),
+		byID:    make(map[int64]*ContentType),
+		dbAlias: alias,
+	}
+}
+
+// ClearCache clears the cached ContentType entries on this manager.
+func (m *ContentTypeManager) ClearCache() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.byKey = make(map[ctMgrCacheKey]*ContentType)
+	m.byID = make(map[int64]*ContentType)
+}
+
+func (m *ContentTypeManager) addToCache(ct *ContentType) {
+	if ct == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.byKey[ctMgrCacheKey{appLabel: ct.AppLabel, model: ct.Model}] = ct
+	if ct.ID != 0 {
+		m.byID[ct.ID] = ct
+	}
+}
+
+func (m *ContentTypeManager) resolveTargetMeta(meta *ModelMeta, forConcreteModel bool) *ModelMeta {
+	if meta == nil {
+		return nil
+	}
+	if forConcreteModel {
+		return meta.GetConcreteModel()
+	}
+	return meta
+}
+
+// GetForID fetches a ContentType by primary key, using the manager cache.
+func (m *ContentTypeManager) GetForID(ctx context.Context, id int64) (*ContentType, error) {
+	m.mu.RLock()
+	if ct, ok := m.byID[id]; ok {
+		m.mu.RUnlock()
+		return ct, nil
+	}
+	m.mu.RUnlock()
+	ct, err := ContentTypeObjects(m.db).Get(ctx, KV{"id": id})
+	if err != nil {
+		return nil, err
+	}
+	m.addToCache(ct)
+	return ct, nil
+}
+
+// GetByNaturalKey fetches a ContentType by (app_label, model), using the manager cache.
+func (m *ContentTypeManager) GetByNaturalKey(ctx context.Context, appLabel, model string) (*ContentType, error) {
+	key := ctMgrCacheKey{appLabel: appLabel, model: model}
+	m.mu.RLock()
+	if ct, ok := m.byKey[key]; ok {
+		m.mu.RUnlock()
+		return ct, nil
+	}
+	m.mu.RUnlock()
+	ct, err := ContentTypeObjects(m.db).Get(ctx, KV{"app_label": appLabel, "model": model})
+	if err != nil {
+		return nil, err
+	}
+	m.addToCache(ct)
+	return ct, nil
+}
+
+// GetForModel returns the ContentType for meta (or its concrete model), creating it if absent.
+func (m *ContentTypeManager) GetForModel(ctx context.Context, meta *ModelMeta, forConcreteModel bool) (*ContentType, error) {
+	if meta == nil {
+		return nil, dberr.NewFieldError("ContentTypeManager.GetForModel: meta must not be nil", nil)
+	}
+	target := m.resolveTargetMeta(meta, forConcreteModel)
+	key := ctMgrCacheKey{appLabel: target.AppLabel, model: target.ModelName}
+	m.mu.RLock()
+	if ct, ok := m.byKey[key]; ok {
+		m.mu.RUnlock()
+		return ct, nil
+	}
+	m.mu.RUnlock()
+
+	ct, created, err := ContentTypeObjects(m.db).GetOrCreate(ctx, KV{"app_label": target.AppLabel, "model": target.ModelName}, nil)
+	_ = created
+	if err != nil {
+		return nil, err
+	}
+	m.addToCache(ct)
+	return ct, nil
+}
+
+// GetForModels returns ContentTypes for all metas, performing a single batch query for uncached ones
+// and creating any missing entries.
+func (m *ContentTypeManager) GetForModels(ctx context.Context, metas []*ModelMeta, forConcreteModels bool) (map[*ModelMeta]*ContentType, error) {
+	results := make(map[*ModelMeta]*ContentType, len(metas))
+	neededKeys := make(map[ctMgrCacheKey][]*ModelMeta)
+	for _, meta := range metas {
+		if meta == nil {
+			continue
+		}
+		target := m.resolveTargetMeta(meta, forConcreteModels)
+		key := ctMgrCacheKey{appLabel: target.AppLabel, model: target.ModelName}
+		m.mu.RLock()
+		ct, cached := m.byKey[key]
+		m.mu.RUnlock()
+		if cached {
+			results[meta] = ct
+		} else {
+			neededKeys[key] = append(neededKeys[key], meta)
+		}
+	}
+	if len(neededKeys) == 0 {
+		return results, nil
+	}
+
+	var cond *QNode
+	for key := range neededKeys {
+		pair := Q(KV{"app_label": key.appLabel, "model": key.model})
+		if cond == nil {
+			cond = pair
+		} else {
+			cond = cond.Or(pair)
+		}
+	}
+	existing, err := ContentTypeObjects(m.db).Filter(cond).Fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, ct := range existing {
+		m.addToCache(ct)
+		key := ctMgrCacheKey{appLabel: ct.AppLabel, model: ct.Model}
+		if waitMetas, ok := neededKeys[key]; ok {
+			for _, origMeta := range waitMetas {
+				results[origMeta] = ct
+			}
+			delete(neededKeys, key)
+		}
+	}
+	for key, waitMetas := range neededKeys {
+		ct, err := ContentTypeObjects(m.db).Create(ctx, KV{"app_label": key.appLabel, "model": key.model})
+		if err != nil {
+			return nil, err
+		}
+		m.addToCache(ct)
+		for _, origMeta := range waitMetas {
+			results[origMeta] = ct
+		}
+	}
+	return results, nil
+}
+
+// String returns "<app_label>.<ObjectName>.<gfk_name>".
+func (gfk *GenericForeignKey) String(owner *ModelMeta) string {
+	if gfk == nil {
+		return ""
+	}
+	if owner == nil {
+		return gfk.Name
+	}
+	return fmt.Sprintf("%s.%s.%s", owner.AppLabel, owner.ObjectName, gfk.Name)
+}
+
+// GetContentType resolves the ContentType for an instance or id/model, returning an error if no arguments are given.
+func (gfk *GenericForeignKey) GetContentType(ctx context.Context, db *conn.DB, reg *Registry, obj Model, id int64, model *ModelMeta) (*ContentType, error) {
+	if obj != nil {
+		meta := obj.ModelMeta()
+		if gfk != nil && gfk.ForConcreteModel && meta != nil {
+			meta = meta.GetConcreteModel()
+		}
+		return NewContentTypeManager(db, reg).GetForModel(ctx, meta, gfk == nil || gfk.ForConcreteModel)
+	}
+	if model != nil {
+		return NewContentTypeManager(db, reg).GetForModel(ctx, model, gfk == nil || gfk.ForConcreteModel)
+	}
+	if id != 0 {
+		return NewContentTypeManager(db, reg).GetForID(ctx, id)
+	}
+	return nil, dberr.NewFieldError("Impossible arguments to GFK.get_content_type!", nil)
+}
+
+// Check performs Django system checks for a GenericForeignKey on owner.
+func (gfk *GenericForeignKey) Check(owner *ModelMeta) []CheckMessage {
+	if gfk == nil || owner == nil {
+		return nil
+	}
+	var errs []CheckMessage
+	if strings.HasSuffix(gfk.Name, "_") {
+		errs = append(errs, CheckMessage{
+			ID:      "fields.E001",
+			Message: "Field names must not end with an underscore.",
+			Obj:     gfk,
+		})
+	}
+	ctField, err := owner.GetField(gfk.ContentTypeFieldName)
+	if err != nil || ctField == nil {
+		errs = append(errs, CheckMessage{
+			ID:      "contenttypes.E002",
+			Message: fmt.Sprintf("The GenericForeignKey content type references the nonexistent field '%s.%s'.", owner.ObjectName, gfk.ContentTypeFieldName),
+			Obj:     gfk,
+		})
+	} else if fk, isFK := asFK(ctField); !isFK {
+		errs = append(errs, CheckMessage{
+			ID:      "contenttypes.E003",
+			Message: fmt.Sprintf("'%s.%s' is not a ForeignKey.", owner.ObjectName, gfk.ContentTypeFieldName),
+			Hint:    "GenericForeignKeys must use a ForeignKey to 'contenttypes.ContentType' as the 'content_type' field.",
+			Obj:     gfk,
+		})
+	} else {
+		isCT := false
+		if fk.TargetMeta != nil && fk.TargetMeta.LabelLower() == "contenttypes.contenttype" {
+			isCT = true
+		} else if strings.EqualFold(fk.TargetModel, "contenttypes.ContentType") || strings.EqualFold(fk.TargetModel, "ContentType") {
+			isCT = true
+		}
+		if !isCT {
+			errs = append(errs, CheckMessage{
+				ID:      "contenttypes.E004",
+				Message: fmt.Sprintf("'%s.%s' is not a ForeignKey to 'contenttypes.ContentType'.", owner.ObjectName, gfk.ContentTypeFieldName),
+				Hint:    "GenericForeignKeys must use a ForeignKey to 'contenttypes.ContentType' as the 'content_type' field.",
+				Obj:     gfk,
+			})
+		}
+	}
+	if objField, oErr := owner.GetField(gfk.ObjectIDFieldName); oErr != nil || objField == nil {
+		errs = append(errs, CheckMessage{
+			ID:      "contenttypes.E001",
+			Message: fmt.Sprintf("The GenericForeignKey object ID references the nonexistent field '%s'.", gfk.ObjectIDFieldName),
+			Obj:     gfk,
+		})
+	}
+	return errs
+}
+
+// Check performs Django system checks for a GenericRelation on owner.
+func (gr *GenericRelation) Check(owner *ModelMeta, reg *Registry) []CheckMessage {
+	if gr == nil {
+		return nil
+	}
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	var errs []CheckMessage
+	if strings.HasSuffix(gr.Name, "_") {
+		errs = append(errs, CheckMessage{
+			ID:      "fields.E001",
+			Message: "Field names must not end with an underscore.",
+			Obj:     gr,
+		})
+	}
+	target := gr.TargetMeta
+	if target == nil && reg != nil && gr.TargetModel != "" {
+		if gr.TargetModel == "self" {
+			target = owner
+		} else if strings.Contains(gr.TargetModel, ".") {
+			target, _ = reg.GetModelByLabel(gr.TargetModel)
+		} else if owner != nil {
+			target, _ = reg.GetModel(owner.AppLabel, strings.ToLower(gr.TargetModel))
+		}
+	}
+	if target == nil || target.Abstract {
+		errs = append(errs, CheckMessage{
+			ID:      "fields.E300",
+			Message: fmt.Sprintf("Field defines a relation with model '%s', which is either not installed, or is abstract.", gr.TargetModel),
+			Obj:     gr,
+		})
+		return errs
+	}
+	if target.Swapped != "" {
+		errs = append(errs, CheckMessage{
+			ID:      "fields.E301",
+			Message: fmt.Sprintf("Field defines a relation with model '%s', which has been swapped out.", target.Label()),
+			Hint:    fmt.Sprintf("Update the relation to point at 'settings.%s'.", target.Swappable),
+			Obj:     gr,
+		})
+		return errs
+	}
+	hasMatchingGFK := false
+	for _, gfk := range target.GenericForeignKeys {
+		if gfk != nil && gfk.ContentTypeFieldName == gr.ContentTypeFieldName && gfk.ObjectIDFieldName == gr.ObjectIDFieldName {
+			hasMatchingGFK = true
+			break
+		}
+	}
+	if !hasMatchingGFK {
+		errs = append(errs, CheckMessage{
+			ID:      "contenttypes.E004",
+			Message: fmt.Sprintf("The GenericRelation defines a relation with the model '%s', but that model does not have a GenericForeignKey.", target.Label()),
+			Obj:     gr,
+		})
+	}
+	return errs
+}
+
+// ValueToString serializes the related object PKs for inst as a JSON array string
+// (matching Django's GenericRelation.value_to_string).
+func (gr *GenericRelation) ValueToString(ctx context.Context, db *conn.DB, inst Model) (string, error) {
+	if gr == nil || inst == nil || inst.ModelMeta() == nil {
+		return "[]", nil
+	}
+	mgr, err := NewGenericRelatedManager(db, inst, gr)
+	if err != nil {
+		return "", err
+	}
+	objs, err := mgr.All().Fetch(ctx)
+	if err != nil {
+		return "", err
+	}
+	pks := make([]any, 0, len(objs))
+	for _, obj := range objs {
+		pks = append(pks, obj.PK())
+	}
+	b, err := json.Marshal(pks)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// CheckContentTypeModelNameLengths checks that all registered model names are <= 100 characters
+// (matching django.contrib.contenttypes.checks.check_model_name_lengths).
+func CheckContentTypeModelNameLengths(metas []*ModelMeta) []CheckMessage {
+	var errs []CheckMessage
+	for _, m := range metas {
+		if m != nil && len(m.ModelName) > 100 {
+			errs = append(errs, CheckMessage{
+				ID:      "contenttypes.E005",
+				Message: fmt.Sprintf("Model names must be at most 100 characters (got %d).", len(m.ModelName)),
+				Obj:     m,
+			})
+		}
+	}
+	return errs
+}
+
+// RemoveStaleContentTypes deletes ContentType records whose models are no longer registered in reg.
+// If includeStaleApps is false, only apps listed in installedApps are pruned.
+func RemoveStaleContentTypes(ctx context.Context, db *conn.DB, reg *Registry, includeStaleApps bool, installedApps map[string]bool) (int64, error) {
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	allCTs, err := ContentTypeObjects(db).All().Fetch(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var toDelete []Model
+	for _, ct := range allCTs {
+		if !includeStaleApps && len(installedApps) > 0 && !installedApps[ct.AppLabel] {
+			continue
+		}
+		if reg != nil {
+			if _, ok := reg.GetModel(ct.AppLabel, ct.Model); ok {
+				continue
+			}
+		}
+		toDelete = append(toDelete, ct)
+	}
+	if len(toDelete) == 0 {
+		return 0, nil
+	}
+	deleted, _, err := DeleteWithOptions(ctx, db, toDelete)
+	return deleted, err
+}
+
+// RenameContentType renames an existing ContentType (appLabel, oldModel) -> (appLabel, newModel),
+// ignoring missing or conflicting targets cleanly (matching Django's RenameContentType).
+func RenameContentType(ctx context.Context, db *conn.DB, appLabel, oldModel, newModel string) error {
+	ct, err := ContentTypeObjects(db).Filter(KV{"app_label": appLabel, "model": oldModel}).First(ctx)
+	if err != nil {
+		return err
+	}
+	if ct == nil {
+		return nil
+	}
+	conflict, err := ContentTypeObjects(db).Filter(KV{"app_label": appLabel, "model": newModel}).Exists(ctx)
+	if err != nil {
+		return err
+	}
+	if conflict {
+		return nil
+	}
+	_, err = ContentTypeObjects(db).Filter(KV{"id": ct.ID}).Update(ctx, KV{"model": newModel})
+	return err
+}
+
+// GetPrefetchQuerySets validates querysets length for GenericRelation prefetching.
+func (m *GenericRelatedObjectManager) GetPrefetchQuerySets(ctx context.Context, instances []Model, querysets ...AnyQuerySet) ([]Model, error) {
+	if len(querysets) != 1 {
+		return nil, dberr.NewFieldError("querysets argument of get_prefetch_querysets() should have a length of 1.", nil)
+	}
+	return querysets[0].toModelQS().Fetch(ctx)
 }

@@ -17,8 +17,10 @@ import (
 
 // Config holds ORM-wide runtime configuration such as timezone behavior.
 type Config struct {
-	UseTZ    bool
-	TimeZone *time.Location
+	UseTZ                   bool
+	TimeZone                *time.Location
+	ConnTimeZone            *time.Location
+	DefaultAutoFieldFactory func(name string) Field
 }
 
 // DefaultConfig returns the default ORM configuration (UseTZ: false, UTC).
@@ -37,12 +39,47 @@ func (c *Config) Location() *time.Location {
 	return c.TimeZone
 }
 
+// ConnLocation returns the configured connection time.Location, defaulting to time.UTC.
+func (c *Config) ConnLocation() *time.Location {
+	if c == nil || c.ConnTimeZone == nil {
+		return time.UTC
+	}
+	return c.ConnTimeZone
+}
+
 // TZName returns the IANA timezone name if UseTZ is enabled, or "" otherwise.
 func (c *Config) TZName() string {
 	if c == nil || !c.UseTZ {
 		return ""
 	}
 	return c.Location().String()
+}
+
+// ActiveConfig returns DefaultRegistry.Config or DefaultConfig() if nil.
+func ActiveConfig() *Config {
+	if DefaultRegistry != nil && DefaultRegistry.Config != nil {
+		return DefaultRegistry.Config
+	}
+	return DefaultConfig()
+}
+
+// OverrideTimezoneSettings temporarily sets UseTZ, TimeZone, and ConnTimeZone on DefaultRegistry.Config
+// and returns a restore function.
+func OverrideTimezoneSettings(useTZ bool, tz *time.Location, connTZ *time.Location) func() {
+	if DefaultRegistry.Config == nil {
+		DefaultRegistry.Config = DefaultConfig()
+	}
+	prev := *DefaultRegistry.Config
+	DefaultRegistry.Config.UseTZ = useTZ
+	if tz != nil {
+		DefaultRegistry.Config.TimeZone = tz
+	} else {
+		DefaultRegistry.Config.TimeZone = time.UTC
+	}
+	DefaultRegistry.Config.ConnTimeZone = connTZ
+	return func() {
+		*DefaultRegistry.Config = prev
+	}
 }
 
 // Choice represents a field choice option.
@@ -103,11 +140,13 @@ type ModelMeta struct {
 	LocalFields        []Field
 	LocalConcreteFields []Field
 	ManyToMany         []*ManyToManyField
+	LocalManyToMany    []*ManyToManyField
 	RelatedObjects          []ReverseRelation
 	ReverseManyToMany       []*ManyToManyRel
 	GenericRelations        []*GenericRelation
 	GenericForeignKeys      []*GenericForeignKey
 	ReverseGenericRelations []*GenericRel
+	allReverseGenericRels   []*GenericRel
 	Ordering           []string
 	OrderingExprs      []any // Optional expression ordering items (overrides Ordering when non-empty)
 	GetLatestBy        []string
@@ -122,8 +161,13 @@ type ModelMeta struct {
 	Indexes            []IndexDef
 	DBTableComment     string
 	DBTablespace       string
+	VerboseName        string
+	Swappable          string
+	Swapped            string
 
-	New             func() Model
+	New                    func() Model
+	CleanFunc              func(model Model) error
+	AbsoluteURLFunc        func(model Model) string
 	BeforeSave             func(ctx context.Context, model Model, adding bool) error
 	AfterSave              func(ctx context.Context, model Model, created bool) error
 	CustomSave             func(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption) error
@@ -133,16 +177,20 @@ type ModelMeta struct {
 	PropertySetters        map[string]func(model Model, val any) error
 	DefaultManagerFilter   func(*QuerySet[Model]) *QuerySet[Model]
 	BaseManagerUsesDefault bool
+	GetByNaturalKeyFunc    func(ctx context.Context, db *conn.DB, args ...any) (Model, error)
+	NaturalKeyDependencies []string
 
 	ConcreteModel *ModelMeta
 	ProxyForModel *ModelMeta
 	AutoField     Field
 
-	registry            *Registry
-	forwardFieldMap     map[string]Field
-	allFieldMap         map[string]any
-	finalized           bool
-	localFieldsResolved bool
+	registry              *Registry
+	forwardFieldMap       map[string]Field
+	allFieldMap           map[string]any
+	finalized             bool
+	localFieldsResolved   bool
+	relationTree          []ReverseRelation
+	relationTreePopulated bool
 }
 
 // Label returns "<app_label>.<ObjectName>".
@@ -153,6 +201,44 @@ func (m *ModelMeta) Label() string {
 // LabelLower returns "<app_label>.<model_name>".
 func (m *ModelMeta) LabelLower() string {
 	return m.AppLabel + "." + m.ModelName
+}
+
+// ResolvedSwapped returns the target model label if m is swappable and swapped in settings,
+// or "" if not swapped (matching Django's Options.swapped, case-insensitively).
+func (m *ModelMeta) ResolvedSwapped(settings map[string]string) string {
+	if m == nil {
+		return ""
+	}
+	if m.Swappable != "" && settings != nil {
+		if val, ok := settings[m.Swappable]; ok && val != "" {
+			if strings.EqualFold(val, m.LabelLower()) {
+				return ""
+			}
+			return val
+		}
+	}
+	if m.Swapped != "" && !strings.EqualFold(m.Swapped, m.LabelLower()) {
+		return m.Swapped
+	}
+	return ""
+}
+
+// GetAbsoluteURL invokes an override from overrides[model.ModelMeta().LabelLower()] if present,
+// otherwise falling back to ModelMeta.AbsoluteURLFunc.
+func GetAbsoluteURL(model Model, overrides map[string]func(Model) string) (string, bool) {
+	if model == nil || model.ModelMeta() == nil {
+		return "", false
+	}
+	meta := model.ModelMeta()
+	if overrides != nil {
+		if fn, ok := overrides[meta.LabelLower()]; ok && fn != nil {
+			return fn(model), true
+		}
+	}
+	if meta.AbsoluteURLFunc != nil {
+		return meta.AbsoluteURLFunc(model), true
+	}
+	return "", false
 }
 
 // IsCompositePK reports whether the model has a composite primary key.
@@ -203,6 +289,23 @@ func (m *ModelMeta) GetField(name string) (Field, error) {
 func (m *ModelMeta) GetAnyField(name string) (any, error) {
 	if f, err := m.GetField(name); err == nil {
 		return f, nil
+	}
+	if gr := m.GetGenericRelation(name); gr != nil {
+		return gr, nil
+	}
+	if gfk := m.GetGenericForeignKey(name); gfk != nil {
+		return gfk, nil
+	}
+	if m.registry != nil && !m.registry.ModelsReady() {
+		return nil, dberr.NewFieldDoesNotExistError(
+			m.ObjectName,
+			name,
+			fmt.Sprintf(
+				"%s has no field named '%s'. The app cache isn't ready yet, so if this is an auto-created related field, it won't be available yet.",
+				m.ObjectName, name,
+			),
+			nil,
+		)
 	}
 	if m.allFieldMap != nil {
 		if item, ok := m.allFieldMap[name]; ok {
@@ -340,14 +443,29 @@ func (m *ModelMeta) DBReturningFields() []Field {
 	return out
 }
 
-// GetParentList returns all ancestor models ordered from closest to furthest.
+// GetParentList returns all ancestor models ordered in C3 MRO order (closest to furthest).
 func (m *ModelMeta) GetParentList() []*ModelMeta {
+	if m == nil {
+		return nil
+	}
+	mro := c3MRO(m)
+	if len(mro) <= 1 {
+		return nil
+	}
+	return mro[1:]
+}
+
+// AllParents returns all ancestor models in C3 MRO order, matching Django's Options.all_parents.
+func (m *ModelMeta) AllParents() []*ModelMeta {
+	return m.GetParentList()
+}
+
+func (m *ModelMeta) getDepthFirstParents() []*ModelMeta {
 	var out []*ModelMeta
 	seen := make(map[*ModelMeta]struct{})
 	var walk func(cur *ModelMeta)
 	walk = func(cur *ModelMeta) {
-		parents := cur.orderedParents()
-		for _, p := range parents {
+		for _, p := range cur.orderedParents() {
 			if _, ok := seen[p]; !ok {
 				seen[p] = struct{}{}
 				out = append(out, p)
@@ -358,6 +476,282 @@ func (m *ModelMeta) GetParentList() []*ModelMeta {
 	walk(m)
 	return out
 }
+
+func c3MRO(m *ModelMeta) []*ModelMeta {
+	if m == nil {
+		return nil
+	}
+	parents := m.orderedParents()
+	if len(parents) == 0 {
+		return []*ModelMeta{m}
+	}
+	seqs := make([][]*ModelMeta, 0, len(parents)+1)
+	for _, p := range parents {
+		if p != nil {
+			seqs = append(seqs, c3MRO(p))
+		}
+	}
+	seqs = append(seqs, append([]*ModelMeta(nil), parents...))
+	merged := c3Merge(seqs)
+	return append([]*ModelMeta{m}, merged...)
+}
+
+func c3Merge(seqs [][]*ModelMeta) []*ModelMeta {
+	var res []*ModelMeta
+	for {
+		// Remove empty sequences.
+		var nonEmpty [][]*ModelMeta
+		for _, s := range seqs {
+			if len(s) > 0 {
+				nonEmpty = append(nonEmpty, s)
+			}
+		}
+		if len(nonEmpty) == 0 {
+			return res
+		}
+		seqs = nonEmpty
+		var cand *ModelMeta
+		for _, s := range seqs {
+			head := s[0]
+			inTail := false
+			for _, other := range seqs {
+				for _, item := range other[1:] {
+					if item == head {
+						inTail = true
+						break
+					}
+				}
+				if inTail {
+					break
+				}
+			}
+			if !inTail {
+				cand = head
+				break
+			}
+		}
+		if cand == nil {
+			// Fallback: take first head to avoid infinite loop on non-C3 hierarchies.
+			cand = seqs[0][0]
+		}
+		res = append(res, cand)
+		for i, s := range seqs {
+			if len(s) > 0 && s[0] == cand {
+				seqs[i] = s[1:]
+			}
+		}
+	}
+}
+
+// VerboseNameRaw returns the verbose name string for m (defaults to lowercased ObjectName).
+func (m *ModelMeta) VerboseNameRaw() string {
+	if m == nil {
+		return ""
+	}
+	if m.VerboseName != "" {
+		return m.VerboseName
+	}
+	return strings.ToLower(m.ObjectName)
+}
+
+// NewInstance instantiates m, returning an error if m is Abstract.
+func (m *ModelMeta) NewInstance() (Model, error) {
+	if m == nil {
+		return nil, dberr.NewFieldError("ModelMeta must not be nil", nil)
+	}
+	if m.Abstract {
+		return nil, dberr.NewFieldError("Abstract models cannot be instantiated.", nil)
+	}
+	if m.New == nil {
+		return NewDynamicModel(m), nil
+	}
+	return m.New(), nil
+}
+
+// PrivateFields returns GenericRelation and GenericForeignKey descriptors on m.
+func (m *ModelMeta) PrivateFields() []any {
+	if m == nil {
+		return nil
+	}
+	out := make([]any, 0, len(m.GenericRelations)+len(m.GenericForeignKeys))
+	for _, gr := range m.GenericRelations {
+		out = append(out, gr)
+	}
+	for _, gfk := range m.GenericForeignKeys {
+		out = append(out, gfk)
+	}
+	return out
+}
+
+// PropertyNames returns all property names registered on m (always including "pk").
+func (m *ModelMeta) PropertyNames() []string {
+	seen := map[string]struct{}{"pk": {}}
+	out := []string{"pk"}
+	if m != nil && m.PropertyGetters != nil {
+		for k := range m.PropertyGetters {
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				out = append(out, k)
+			}
+		}
+	}
+	return out
+}
+
+// GetRelatedObjects returns reverse relations on m (and optionally its concrete ancestors),
+// optionally including hidden relations.
+func (m *ModelMeta) GetRelatedObjects(includeParents, includeHidden bool) []ReverseRelation {
+	if m == nil {
+		return nil
+	}
+	var out []ReverseRelation
+	seen := make(map[any]struct{})
+	base := m
+	if m.Proxy && m.ConcreteModel != nil {
+		base = m.ConcreteModel
+	}
+	addFrom := func(target *ModelMeta) {
+		if target == nil {
+			return
+		}
+		for _, rel := range target.RelatedObjects {
+			if !includeHidden && rel.IsHidden() {
+				continue
+			}
+			if !includeParents && rel.Model() != nil && rel.Model().GetConcreteModel() != base.GetConcreteModel() {
+				continue
+			}
+			if fk, ok := asFK(rel.Field()); ok && fk.ParentLink && base.IsSubclass(rel.RelatedModel()) {
+				continue
+			}
+			if _, ok := seen[rel]; !ok {
+				seen[rel] = struct{}{}
+				out = append(out, rel)
+			}
+		}
+		if includeHidden {
+			for _, rgr := range target.allReverseGenericRels {
+				if rgr == nil {
+					continue
+				}
+				ad := &genericRelReverseAdapter{rel: rgr}
+				if !includeParents && ad.Model() != nil && ad.Model().GetConcreteModel() != base.GetConcreteModel() {
+					continue
+				}
+				if _, ok := seen[rgr]; !ok {
+					seen[rgr] = struct{}{}
+					out = append(out, ad)
+				}
+			}
+		}
+	}
+	addFrom(base)
+	if includeParents {
+		for _, p := range base.GetParentList() {
+			if p != nil && !p.Abstract {
+				addFrom(p)
+			}
+		}
+	}
+	return out
+}
+
+// GetFields returns a fresh slice of all fields/relations on m, matching Django's Options.get_fields().
+func (m *ModelMeta) GetFields(includeParents, includeHidden bool) []any {
+	if m == nil {
+		return nil
+	}
+	var out []any
+	for _, rel := range m.GetRelatedObjects(includeParents, includeHidden) {
+		out = append(out, rel)
+	}
+	if includeParents {
+		for _, f := range m.Fields {
+			out = append(out, f)
+		}
+	} else {
+		for _, f := range m.LocalFields {
+			out = append(out, f)
+		}
+		for _, f := range m.ManyToMany {
+			if f.ModelMeta() == nil || f.ModelMeta() == m {
+				out = append(out, f)
+			}
+		}
+	}
+	for _, pf := range m.PrivateFields() {
+		out = append(out, pf)
+	}
+	return out
+}
+
+// RelationTree lazily populates and returns the cached reverse relation tree for non-abstract models.
+func (m *ModelMeta) RelationTree() []ReverseRelation {
+	if m == nil || m.Abstract {
+		return nil
+	}
+	if !m.relationTreePopulated {
+		if m.registry != nil {
+			m.registry.populateRelationTrees()
+		} else {
+			m.relationTree = m.GetRelatedObjects(true, true)
+			m.relationTreePopulated = true
+		}
+	}
+	out := make([]ReverseRelation, len(m.relationTree))
+	copy(out, m.relationTree)
+	return out
+}
+
+// HasRelationTreeCache reports whether RelationTree has been populated since the last ClearCache.
+func (m *ModelMeta) HasRelationTreeCache() bool {
+	return m != nil && m.relationTreePopulated
+}
+
+type genericRelReverseAdapter struct {
+	rel *GenericRel
+}
+
+func (r *genericRelReverseAdapter) Name() string {
+	if r.rel != nil && r.rel.GenericRelation != nil && r.rel.GenericRelation.RelatedQueryName != "" {
+		return r.rel.GenericRelation.RelatedQueryName
+	}
+	return "+"
+}
+func (r *genericRelReverseAdapter) AccessorName() string {
+	if r.IsHidden() {
+		return ""
+	}
+	return r.Name()
+}
+func (r *genericRelReverseAdapter) QueryName() string {
+	if r.rel != nil && r.rel.GenericRelation != nil {
+		return r.rel.GenericRelation.RelatedQueryName
+	}
+	return ""
+}
+func (r *genericRelReverseAdapter) Field() RelatedField { return nil }
+func (r *genericRelReverseAdapter) Model() *ModelMeta {
+	if r.rel != nil && r.rel.GenericRelation != nil {
+		return r.rel.GenericRelation.TargetMeta
+	}
+	return nil
+}
+func (r *genericRelReverseAdapter) RelatedModel() *ModelMeta {
+	if r.rel != nil {
+		return r.rel.SourceMeta
+	}
+	return nil
+}
+func (r *genericRelReverseAdapter) IsOneToOne() bool   { return false }
+func (r *genericRelReverseAdapter) IsManyToMany() bool { return false }
+func (r *genericRelReverseAdapter) IsMultiple() bool   { return true }
+func (r *genericRelReverseAdapter) IsHidden() bool {
+	return r.rel == nil || r.rel.GenericRelation == nil || r.rel.GenericRelation.RelatedQueryName == ""
+}
+func (r *genericRelReverseAdapter) GetJoiningFields() [][2]Field            { return nil }
+func (r *genericRelReverseAdapter) GetPathInfo(*FilteredRelation) []PathInfo { return nil }
+func (r *genericRelReverseAdapter) TargetField() Field                       { return nil }
 
 func (m *ModelMeta) orderedParents() []*ModelMeta {
 	if len(m.ParentOrder) > 0 {
@@ -571,6 +965,7 @@ func (m *ModelMeta) rebuildFieldCollections() {
 	var concrete []Field
 	var localConcrete []Field
 	var m2mList []*ManyToManyField
+	var m2mLocal []*ManyToManyField
 
 	seenGR := make(map[string]struct{})
 	var allGRs []*GenericRelation
@@ -644,6 +1039,9 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		if f.IsManyToMany() {
 			if mf, ok := f.(*ManyToManyField); ok {
 				m2mList = append(m2mList, mf)
+				if isLocal {
+					m2mLocal = append(m2mLocal, mf)
+				}
 			}
 		} else if f.IsConcrete() {
 			concrete = append(concrete, f)
@@ -660,7 +1058,7 @@ func (m *ModelMeta) rebuildFieldCollections() {
 		}
 	}
 
-	parentList := m.GetParentList()
+	parentList := m.getDepthFirstParents()
 	// 1. Concrete ancestors first (furthest-to-closest order so ancestor fields precede child fields).
 	for i := len(parentList) - 1; i >= 0; i-- {
 		p := parentList[i]
@@ -736,6 +1134,7 @@ func (m *ModelMeta) rebuildFieldCollections() {
 	m.ConcreteFields = concrete
 	m.LocalConcreteFields = localConcrete
 	m.ManyToMany = m2mList
+	m.LocalManyToMany = m2mLocal
 
 	// Determine PK and AutoField; proxy models always match their concrete base's PK/AutoField.
 	if m.Proxy && m.ConcreteModel != nil && m.ConcreteModel != m {

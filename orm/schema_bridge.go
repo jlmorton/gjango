@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -16,10 +17,15 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 	if meta == nil {
 		return backend.TableSpec{}, dberr.NewFieldError("cannot build TableSpec from nil ModelMeta", nil)
 	}
+	supportsTablespaces := b != nil && b.Features() != nil && b.Features().SupportsTablespaces()
+	tablespace := ""
+	if supportsTablespaces {
+		tablespace = meta.DBTablespace
+	}
 	spec := backend.TableSpec{
 		Name:       meta.DBTable,
 		Comment:    meta.DBTableComment,
-		Tablespace: meta.DBTablespace,
+		Tablespace: tablespace,
 	}
 
 	if meta.IsCompositePK() {
@@ -35,6 +41,11 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 		if err != nil {
 			return spec, fmt.Errorf("%s.%s: %w", meta.Label(), f.Name(), err)
 		}
+		if !supportsTablespaces {
+			colSpec.Tablespace = ""
+		} else if colSpec.Tablespace == "" && (f.IsPrimaryKey() || f.IsUnique() || f.IsDBIndex() || (meta.AutoCreated && f.IsRelation())) {
+			colSpec.Tablespace = meta.DBTablespace
+		}
 		spec.Columns = append(spec.Columns, colSpec)
 
 		if f.IsDBIndex() && !f.IsPrimaryKey() && !f.IsUnique() {
@@ -43,9 +54,10 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 			}
 			idxName := backend.NamesDigestLen(8, meta.DBTable, f.Column())
 			spec.Indexes = append(spec.Indexes, backend.IndexSpec{
-				Name:    truncateDDLName(b, fmt.Sprintf("%s_%s_%s_idx", meta.DBTable, f.Column(), idxName)),
-				Table:   meta.DBTable,
-				Columns: []string{f.Column()},
+				Name:       truncateDDLName(b, fmt.Sprintf("%s_%s_%s_idx", meta.DBTable, f.Column(), idxName)),
+				Table:      meta.DBTable,
+				Columns:    []string{f.Column()},
+				Tablespace: colSpec.Tablespace,
 			})
 		}
 	}
@@ -530,4 +542,45 @@ func truncateDDLName(b backend.Backend, name string) string {
 		}
 	}
 	return name
+}
+
+type sqlCollectExecutor struct {
+	stmts []string
+}
+
+type noopSQLResult struct{}
+
+func (noopSQLResult) LastInsertId() (int64, error) { return 0, nil }
+func (noopSQLResult) RowsAffected() (int64, error) { return 0, nil }
+
+func (e *sqlCollectExecutor) ExecContext(_ context.Context, query string, _ ...any) (sql.Result, error) {
+	e.stmts = append(e.stmts, query)
+	return noopSQLResult{}, nil
+}
+
+func (e *sqlCollectExecutor) QueryContext(_ context.Context, query string, _ ...any) (*sql.Rows, error) {
+	e.stmts = append(e.stmts, query)
+	return nil, nil
+}
+
+func (e *sqlCollectExecutor) QueryRowContext(_ context.Context, _ string, _ ...any) *sql.Row {
+	return nil
+}
+
+// CollectCreateTableSQL returns all DDL statements emitted by SchemaEditor.CreateTable
+// for meta on backend b without executing them against a database.
+func CollectCreateTableSQL(ctx context.Context, reg *Registry, b backend.Backend, meta *ModelMeta) ([]string, error) {
+	if b == nil {
+		return nil, dberr.NewInterfaceError("backend must not be nil", nil)
+	}
+	spec, err := TableSpecFromModel(reg, b, meta)
+	if err != nil {
+		return nil, err
+	}
+	exec := &sqlCollectExecutor{}
+	ed := b.SchemaEditor(exec)
+	if err := ed.CreateTable(ctx, spec); err != nil {
+		return nil, err
+	}
+	return exec.stmts, nil
 }

@@ -4,9 +4,14 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/mail"
+	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/dberr"
@@ -566,7 +571,7 @@ func RunFieldValidators(f Field, val any, b ...backend.Backend) error {
 				continue
 			}
 			if err := v.Validate(u); err != nil {
-				return err
+				return applyFieldErrorMessage(f, err)
 			}
 			switch mv := v.(type) {
 			case *MinValueValidator:
@@ -587,7 +592,23 @@ func RunFieldValidators(f Field, val any, b ...backend.Backend) error {
 	case *CharField, *SlugField, *EmailField, *URLField, *FileField, *FilePathField, *BinaryField, *CommaSeparatedIntegerField:
 		if bf != nil && bf.MaxLength > 0 {
 			if err := NewMaxLengthValidator(bf.MaxLength).Validate(u); err != nil {
-				return err
+				return applyFieldErrorMessage(f, err)
+			}
+		}
+		if s, ok := u.(string); ok && s != "" {
+			switch fld.(type) {
+			case *EmailField:
+				if err := ValidateEmail(s); err != nil {
+					return applyFieldErrorMessage(f, err)
+				}
+			case *URLField:
+				if err := ValidateURL(s); err != nil {
+					return applyFieldErrorMessage(f, err)
+				}
+			case *SlugField:
+				if err := ValidateSlug(s); err != nil {
+					return applyFieldErrorMessage(f, err)
+				}
 			}
 		}
 	case *DecimalField:
@@ -628,12 +649,77 @@ func CleanField(f Field, val any, model Model, b ...backend.Backend) (any, error
 		return nil, err
 	}
 	if err := ValidateField(f, cleaned, model); err != nil {
-		return nil, err
+		return nil, applyFieldErrorMessage(f, err)
 	}
 	if err := RunFieldValidators(f, cleaned, b...); err != nil {
-		return nil, err
+		return nil, applyFieldErrorMessage(f, err)
 	}
 	return cleaned, nil
+}
+
+var (
+	slugRegexp         = regexp.MustCompile(`^[-a-zA-Z0-9_]+$`)
+	dateFormatRegexp   = regexp.MustCompile(`^\d{4}-\d{1,2}-\d{1,2}$`)
+	dtFormatRegexp     = regexp.MustCompile(`^\d{4}-\d{1,2}-\d{1,2}[ T]\d{1,2}:\d{1,2}(:\d{1,2}(\.\d{1,6})?)?(Z|[+-]\d{2}:?\d{2})?$`)
+	timeFormatRegexp   = regexp.MustCompile(`^\d{1,2}:\d{1,2}(:\d{1,2}(\.\d{1,6})?)?$`)
+)
+
+// ValidateEmail validates an email address matching Django's EmailValidator.
+func ValidateEmail(val string) error {
+	if !strings.Contains(val, "@") {
+		return dberr.NewValidationError("Enter a valid email address.", "invalid", nil)
+	}
+	addr, err := mail.ParseAddress(val)
+	if err != nil || addr.Address != val {
+		return dberr.NewValidationError("Enter a valid email address.", "invalid", nil)
+	}
+	parts := strings.Split(val, "@")
+	if len(parts) != 2 || parts[0] == "" || !strings.Contains(parts[1], ".") {
+		return dberr.NewValidationError("Enter a valid email address.", "invalid", nil)
+	}
+	return nil
+}
+
+// ValidateURL validates an HTTP/HTTPS/FTP URL matching Django's URLValidator.
+func ValidateURL(val string) error {
+	u, err := url.ParseRequestURI(val)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return dberr.NewValidationError("Enter a valid URL.", "invalid", nil)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "ftp", "ftps":
+		return nil
+	default:
+		return dberr.NewValidationError("Enter a valid URL.", "invalid", nil)
+	}
+}
+
+// ValidateSlug validates a slug matching Django's validate_slug.
+func ValidateSlug(val string) error {
+	if !slugRegexp.MatchString(val) {
+		return dberr.NewValidationError("Enter a valid “slug” consisting of letters, numbers, underscores or hyphens.", "invalid", nil)
+	}
+	return nil
+}
+
+func applyFieldErrorMessage(f Field, err error) error {
+	if err == nil || f == nil {
+		return err
+	}
+	bf := fieldBase(f)
+	if bf == nil || len(bf.ErrorMessages) == 0 {
+		return err
+	}
+	ve, ok := err.(*dberr.ValidationError)
+	if !ok {
+		return err
+	}
+	if ve.Code != "" {
+		if custom, ok := bf.ErrorMessages[ve.Code]; ok {
+			return dberr.NewValidationError(custom, ve.Code, ve.Params)
+		}
+	}
+	return err
 }
 
 func toPythonField(f Field, val any) (any, error) {
@@ -645,6 +731,122 @@ func toPythonField(f Field, val any) (any, error) {
 		return nil, nil
 	}
 	switch fld := f.(type) {
+	case *BooleanField:
+		switch v := u.(type) {
+		case bool:
+			return v, nil
+		case int:
+			return v != 0, nil
+		case int64:
+			return v != 0, nil
+		case string:
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "true", "t", "1":
+				return true, nil
+			case "false", "f", "0":
+				return false, nil
+			}
+		}
+		if fld.IsNull() {
+			return nil, dberr.NewValidationError(fmt.Sprintf("“%v” value must be either True, False, or None.", u), "invalid", nil)
+		}
+		return nil, dberr.NewValidationError(fmt.Sprintf("“%v” value must be either True or False.", u), "invalid", nil)
+	case *FloatField:
+		switch v := u.(type) {
+		case float64:
+			return v, nil
+		case float32:
+			return float64(v), nil
+		case int:
+			return float64(v), nil
+		case int64:
+			return float64(v), nil
+		case string:
+			if strings.TrimSpace(v) == "" {
+				return nil, nil
+			}
+			parsed, pErr := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if pErr != nil {
+				return nil, dberr.NewValidationError(fmt.Sprintf("“%s” value must be a float.", v), "invalid", nil)
+			}
+			return parsed, nil
+		default:
+			return nil, dberr.NewValidationError(fmt.Sprintf("“%v” value must be a float.", u), "invalid", nil)
+		}
+	case *DateField:
+		if s, ok := u.(string); ok {
+			if s == "" {
+				return nil, nil
+			}
+			d, pErr := types.ParseDate(s)
+			if pErr == nil {
+				return d, nil
+			}
+			if dateFormatRegexp.MatchString(s) {
+				return nil, dberr.NewValidationError(
+					fmt.Sprintf("“%s” value has the correct format (YYYY-MM-DD) but it is an invalid date.", s),
+					"invalid_date",
+					nil,
+				)
+			}
+			return nil, dberr.NewValidationError(
+				fmt.Sprintf("“%s” value has an invalid date format. It must be in YYYY-MM-DD format.", s),
+				"invalid",
+				nil,
+			)
+		}
+		return fld.GetPrepValue(u)
+	case *DateTimeField:
+		if s, ok := u.(string); ok {
+			if s == "" {
+				return nil, nil
+			}
+			if dt, pErr := parseDateTimeStrict(s); pErr == nil {
+				return dt, nil
+			}
+			if dateFormatRegexp.MatchString(s) {
+				return nil, dberr.NewValidationError(
+					fmt.Sprintf("“%s” value has the correct format (YYYY-MM-DD) but it is an invalid date.", s),
+					"invalid_date",
+					nil,
+				)
+			}
+			if dtFormatRegexp.MatchString(s) {
+				return nil, dberr.NewValidationError(
+					fmt.Sprintf("“%s” value has the correct format (YYYY-MM-DD HH:MM[:ss[.uuuuuu]][TZ]) but it is an invalid date/time.", s),
+					"invalid_datetime",
+					nil,
+				)
+			}
+			return nil, dberr.NewValidationError(
+				fmt.Sprintf("“%s” value has an invalid format. It must be in YYYY-MM-DD HH:MM[:ss[.uuuuuu]][TZ] format.", s),
+				"invalid",
+				nil,
+			)
+		}
+		return fld.GetPrepValue(u)
+	case *TimeField:
+		if s, ok := u.(string); ok {
+			if s == "" {
+				return nil, nil
+			}
+			if tm, pErr := parseTimeStrict(s); pErr == nil {
+				return tm, nil
+			}
+			if timeFormatRegexp.MatchString(s) {
+				return nil, dberr.NewValidationError(
+					fmt.Sprintf("“%s” value has the correct format (HH:MM[:ss[.uuuuuu]]) but it is an invalid time.", s),
+					"invalid_time",
+					nil,
+				)
+			}
+			return nil, dberr.NewValidationError(
+				fmt.Sprintf("“%s” value has an invalid format. It must be in HH:MM[:ss[.uuuuuu]] format.", s),
+				"invalid",
+				nil,
+			)
+		}
+		return fld.GetPrepValue(u)
 	case *DecimalField:
 		return decimalToPython(fld, u)
 	case *IntegerField, *BigIntegerField, *SmallIntegerField,
@@ -926,4 +1128,128 @@ func FieldCompare(a, b Field) int {
 // SortFields orders a slice of Fields using Django's Field ordering.
 func SortFields(fields []Field) {
 	slices.SortStableFunc(fields, FieldCompare)
+}
+
+func parseDateTimeStrict(s string) (time.Time, error) {
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999-07:00",
+		"2006-01-02 15:04:05.999999Z07:00",
+		"2006-01-02 15:04:05.999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006-01-02T15:04:05.999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
+		"2006-1-2 15:04:05",
+		"2006-1-2 15:04",
+		"2006-01-02",
+	} {
+		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid datetime")
+}
+
+func parseTimeStrict(s string) (types.Time, error) {
+	for _, layout := range []string{"15:04:05.999999", "15:04:05", "15:04"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return types.TimeFromTime(t), nil
+		}
+	}
+	return types.Time{}, fmt.Errorf("invalid time")
+}
+
+// UniqueCheck describes a single-field or multi-field unique validation check.
+type UniqueCheck struct {
+	Model  *ModelMeta
+	Fields []string
+}
+
+// DateCheck describes a unique_for_date/month/year validation check.
+type DateCheck struct {
+	Model     *ModelMeta
+	Lookup    string // "date", "month", "year"
+	Field     string
+	DateField string
+}
+
+// GetUniqueChecks collects unique_checks and date_checks for instance,
+// matching Django's Model._get_unique_checks(exclude=exclude).
+func GetUniqueChecks(instance Model, exclude ...string) ([]UniqueCheck, []DateCheck) {
+	if instance == nil || instance.ModelMeta() == nil {
+		return nil, nil
+	}
+	exclSet := make(map[string]struct{}, len(exclude))
+	for _, e := range exclude {
+		exclSet[e] = struct{}{}
+	}
+	meta := instance.ModelMeta()
+	modelsToCheck := append([]*ModelMeta{meta}, meta.GetParentList()...)
+	seenModels := make(map[*ModelMeta]struct{}, len(modelsToCheck))
+
+	var uniqueChecks []UniqueCheck
+	var dateChecks []DateCheck
+
+	for _, m := range modelsToCheck {
+		if m == nil || m.Abstract {
+			continue
+		}
+		if _, seen := seenModels[m]; seen {
+			continue
+		}
+		seenModels[m] = struct{}{}
+
+		for _, ut := range m.UniqueTogether {
+			if len(ut) == 0 {
+				continue
+			}
+			excluded := false
+			for _, fname := range ut {
+				if _, ok := exclSet[fname]; ok {
+					excluded = true
+					break
+				}
+			}
+			if !excluded {
+				uniqueChecks = append(uniqueChecks, UniqueCheck{
+					Model:  m,
+					Fields: append([]string(nil), ut...),
+				})
+			}
+		}
+
+		for _, f := range m.LocalConcreteFields {
+			name := f.Name()
+			if _, ok := exclSet[name]; ok {
+				continue
+			}
+			if f.IsUnique() {
+				uniqueChecks = append(uniqueChecks, UniqueCheck{
+					Model:  m,
+					Fields: []string{name},
+				})
+			}
+			if bf := fieldBase(f); bf != nil {
+				if bf.UniqueForDate != "" {
+					if _, ok := exclSet[bf.UniqueForDate]; !ok {
+						dateChecks = append(dateChecks, DateCheck{Model: m, Lookup: "date", Field: name, DateField: bf.UniqueForDate})
+					}
+				}
+				if bf.UniqueForYear != "" {
+					if _, ok := exclSet[bf.UniqueForYear]; !ok {
+						dateChecks = append(dateChecks, DateCheck{Model: m, Lookup: "year", Field: name, DateField: bf.UniqueForYear})
+					}
+				}
+				if bf.UniqueForMonth != "" {
+					if _, ok := exclSet[bf.UniqueForMonth]; !ok {
+						dateChecks = append(dateChecks, DateCheck{Model: m, Lookup: "month", Field: name, DateField: bf.UniqueForMonth})
+					}
+				}
+			}
+		}
+	}
+	return uniqueChecks, dateChecks
 }

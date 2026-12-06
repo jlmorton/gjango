@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net"
+	"net/netip"
 	"reflect"
 	"strconv"
 	"strings"
@@ -993,6 +993,9 @@ func (f *DateField) GetPrepValue(val any) (any, error) {
 		if v.IsZero() {
 			return nil, nil
 		}
+		if cfg := ActiveConfig(); cfg.UseTZ && !types.IsNaiveDateTime(v) {
+			v = v.In(cfg.Location())
+		}
 		return types.DateFromTime(v), nil
 	case string:
 		if v == "" {
@@ -1072,6 +1075,9 @@ func (f *DateTimeField) GetPrepValue(val any) (any, error) {
 		if v.IsZero() {
 			return nil, nil
 		}
+		if cfg := ActiveConfig(); cfg.UseTZ {
+			return time.Date(v.Year, v.Month, v.Day, 0, 0, 0, 0, cfg.Location()), nil
+		}
 		return v.Time(), nil
 	case string:
 		if v == "" {
@@ -1092,11 +1098,36 @@ func (f *DateTimeField) GetDBPrepValue(val any, b backend.Backend, prepared bool
 	if err != nil || prepped == nil {
 		return nil, err
 	}
+	cfg := ActiveConfig()
 	t := prepped.(time.Time)
+	if cfg.UseTZ {
+		if types.IsNaiveDateTime(t) {
+			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), cfg.Location())
+		}
+		if b != nil && !b.Features().SupportsTimezones() && cfg.ConnTimeZone != nil {
+			l := t.In(cfg.ConnTimeZone)
+			t = time.Date(l.Year(), l.Month(), l.Day(), l.Hour(), l.Minute(), l.Second(), l.Nanosecond(), time.UTC)
+		} else {
+			t = t.UTC()
+		}
+	} else {
+		if types.IsNaiveDateTime(t) {
+			if b != nil && b.Features().SupportsTimezones() {
+				t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), cfg.Location()).UTC()
+			} else {
+				t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+			}
+		} else {
+			if b != nil && !b.Features().SupportsTimezones() && t.Location() != time.UTC {
+				return nil, dberr.NewValidationError(fmt.Sprintf("%s backend does not support timezone-aware datetimes when USE_TZ is False.", b.Vendor()), "invalid", nil)
+			}
+			t = t.UTC()
+		}
+	}
 	if b != nil {
 		return b.Operations().AdaptDatetimeValue(t)
 	}
-	return t.UTC(), nil
+	return t, nil
 }
 func (f *DateTimeField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
 	if _, ok := val.(Expression); ok {
@@ -1104,7 +1135,7 @@ func (f *DateTimeField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
 	}
 	return f.GetDBPrepValue(val, b, false)
 }
-func (f *DateTimeField) FromDBValue(val any, _ Expression, _ backend.Backend) (any, error) {
+func (f *DateTimeField) FromDBValue(val any, _ Expression, b backend.Backend) (any, error) {
 	if val == nil {
 		return nil, nil
 	}
@@ -1112,14 +1143,41 @@ func (f *DateTimeField) FromDBValue(val any, _ Expression, _ backend.Backend) (a
 	if err != nil || prepped == nil {
 		return prepped, err
 	}
-	if t, ok := prepped.(time.Time); ok {
+	t, ok := prepped.(time.Time)
+	if !ok {
+		return prepped, nil
+	}
+	cfg := ActiveConfig()
+	if cfg.UseTZ {
+		if b != nil && !b.Features().SupportsTimezones() && cfg.ConnTimeZone != nil {
+			return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), cfg.ConnTimeZone).UTC(), nil
+		}
 		return t.UTC(), nil
 	}
-	return prepped, nil
+	if cfg.Location().String() != "UTC" {
+		if types.IsNaiveDateTime(t) {
+			return t, nil
+		}
+		l := t.In(cfg.Location())
+		if b != nil && !b.Features().SupportsTimezones() {
+			l = t
+		}
+		return time.Date(l.Year(), l.Month(), l.Day(), l.Hour(), l.Minute(), l.Second(), l.Nanosecond(), types.NaiveLocation), nil
+	}
+	return t.UTC(), nil
 }
 func (f *DateTimeField) PreSave(model Model, add bool) (any, error) {
 	if f.AutoNow || (add && f.AutoNowAdd) {
+		cfg := ActiveConfig()
 		val := time.Now().UTC()
+		if !cfg.UseTZ {
+			l := val.In(cfg.Location())
+			if cfg.Location().String() != "UTC" {
+				val = time.Date(l.Year(), l.Month(), l.Day(), l.Hour(), l.Minute(), l.Second(), l.Nanosecond(), types.NaiveLocation)
+			} else {
+				val = l
+			}
+		}
 		if err := model.SetFieldValue(f.Attname(), val); err != nil {
 			return nil, err
 		}
@@ -1190,6 +1248,14 @@ func (f *TimeField) GetPrepValue(val any) (any, error) {
 	}
 }
 func (f *TimeField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	u, isNil, _ := unwrapValue(val)
+	if !isNil {
+		if t, ok := u.(time.Time); ok && !t.IsZero() && !types.IsNaiveDateTime(t) && t.Location() != time.UTC {
+			if b != nil && !b.Features().SupportsTimezones() {
+				return nil, dberr.NewValidationError(fmt.Sprintf("%s backend does not support timezone-aware times.", b.Vendor()), "invalid", nil)
+			}
+		}
+	}
 	prepped, err := f.GetPrepValue(val)
 	if err != nil || prepped == nil {
 		return nil, err
@@ -1699,6 +1765,16 @@ func (f *JSONField) GetTransform(name string) (TransformConstructor, bool) {
 }
 func (f *JSONField) Clone() Field { cp := *f; return &cp }
 
+// WithUnpackIPv4 configures whether IPv4-mapped IPv6 addresses are unpacked by GenericIPAddressField.
+func WithUnpackIPv4(enabled bool) FieldOption {
+	return func(f *BaseField) {
+		if f.Extra == nil {
+			f.Extra = make(map[string]any)
+		}
+		f.Extra["unpack_ipv4"] = enabled
+	}
+}
+
 // GenericIPAddressField represents Django's GenericIPAddressField.
 type GenericIPAddressField struct {
 	BaseField
@@ -1712,38 +1788,66 @@ func NewGenericIPAddressField(name string, opts ...FieldOption) *GenericIPAddres
 	if v, ok := bf.Extra["protocol"].(string); ok && v != "" {
 		proto = v
 	}
+	unpack := false
+	if v, ok := bf.Extra["unpack_ipv4"].(bool); ok {
+		unpack = v
+	}
 	return &GenericIPAddressField{
-		BaseField: bf,
-		Protocol:  proto,
+		BaseField:  bf,
+		Protocol:   proto,
+		UnpackIPv4: unpack,
 	}
 }
 func (f *GenericIPAddressField) InternalType() string { return "GenericIPAddressField" }
+func (f *GenericIPAddressField) ipErrorMessage() string {
+	switch strings.ToLower(f.Protocol) {
+	case "ipv4":
+		return "Enter a valid IPv4 address."
+	case "ipv6":
+		return "Enter a valid IPv6 address."
+	default:
+		return "Enter a valid IPv4 or IPv6 address."
+	}
+}
 func (f *GenericIPAddressField) GetPrepValue(val any) (any, error) {
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
 		return nil, err
 	}
-	s := strings.TrimSpace(fmt.Sprint(u))
+	var raw string
+	switch v := u.(type) {
+	case string:
+		raw = v
+	case []byte:
+		raw = string(v)
+	default:
+		return nil, dberr.NewValidationError(f.ipErrorMessage(), "invalid", nil)
+	}
+	s := strings.TrimSpace(raw)
 	if s == "" {
 		if f.Null {
 			return nil, nil
 		}
 		return "", nil
 	}
-	ip := net.ParseIP(s)
-	if ip == nil {
-		return nil, dberr.NewValidationError(fmt.Sprintf("invalid IP address %q", s), "invalid", nil)
+	addr, parseErr := netip.ParseAddr(s)
+	if parseErr != nil {
+		return nil, dberr.NewValidationError(f.ipErrorMessage(), "invalid", nil)
 	}
-	if f.Protocol == "IPv4" && ip.To4() == nil {
-		return nil, dberr.NewValidationError(fmt.Sprintf("expected IPv4 address, got %q", s), "invalid", nil)
+	switch strings.ToLower(f.Protocol) {
+	case "ipv4":
+		if !addr.Is4() {
+			return nil, dberr.NewValidationError(f.ipErrorMessage(), "invalid", nil)
+		}
+	case "ipv6":
+		if !addr.Is6() {
+			return nil, dberr.NewValidationError(f.ipErrorMessage(), "invalid", nil)
+		}
 	}
-	if f.Protocol == "IPv6" && ip.To4() != nil {
-		return nil, dberr.NewValidationError(fmt.Sprintf("expected IPv6 address, got %q", s), "invalid", nil)
+	if f.UnpackIPv4 && addr.Is4In6() {
+		return addr.Unmap().String(), nil
 	}
-	if f.UnpackIPv4 && ip.To4() != nil {
-		return ip.To4().String(), nil
-	}
-	return ip.String(), nil
+	return addr.String(), nil
 }
 func (f *GenericIPAddressField) GetDBPrepValue(val any, _ backend.Backend, prepared bool) (any, error) {
 	if prepared {

@@ -425,6 +425,7 @@ type Features interface {
 	SupportsSubqueriesInGroupBy() bool
 	RelatedFieldsMatchType() bool
 	SupportsPrimitivesInJSONField() bool
+	SupportsTablespaces() bool
 	MaxQueryParams() int
 	MaxInListSize() int
 }
@@ -517,6 +518,7 @@ type BaseFeatures struct {
 	HasSupportsSubqueriesInGroupBy             bool
 	HasRelatedFieldsMatchType                  bool
 	HasSupportsPrimitivesInJSONField           bool
+	HasSupportsTablespaces                     bool
 	MaxQueryParamsLimit                        int
 	MaxInListLimit                             int
 }
@@ -654,6 +656,7 @@ func (f BaseFeatures) AllowsGroupBySelectedPKs() bool              { return f.Ha
 func (f BaseFeatures) SupportsSubqueriesInGroupBy() bool           { return f.HasSupportsSubqueriesInGroupBy }
 func (f BaseFeatures) RelatedFieldsMatchType() bool                { return f.HasRelatedFieldsMatchType }
 func (f BaseFeatures) SupportsPrimitivesInJSONField() bool         { return f.HasSupportsPrimitivesInJSONField }
+func (f BaseFeatures) SupportsTablespaces() bool                   { return f.HasSupportsTablespaces }
 func (f BaseFeatures) MaxQueryParams() int                         { return f.MaxQueryParamsLimit }
 func (f BaseFeatures) MaxInListSize() int                          { return f.MaxInListLimit }
 
@@ -710,6 +713,7 @@ type ColumnSpec struct {
 	DBDefaultSQL       string
 	Collation          string
 	Comment            string
+	Tablespace         string
 	CheckSQL           string
 	GeneratedSQL       string
 	GeneratedPersisted bool

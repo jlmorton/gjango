@@ -89,15 +89,20 @@ type BaseField struct {
 	Choices       []Choice
 	ChoicesFunc   func() []Choice
 	HasChoices    bool
-	VerboseName   string
-	Validators    []Validator
-	CreationCounter int64
+	VerboseName      string
+	Validators       []Validator
+	ErrorMessages    map[string]string
+	UniqueForDate    string
+	UniqueForMonth   string
+	UniqueForYear    string
+	CreationCounter  int64
 	MaxLength     int
 	MaxDigits     int
 	DecimalPlaces int
 	ArraySize        int
 	AutoNow          bool
 	AutoNowAdd       bool
+	NoSerialize      bool
 	Meta             *ModelMeta
 	CustomLookups    map[string]LookupConstructor
 	CustomTransforms map[string]TransformConstructor
@@ -279,6 +284,36 @@ func WithValidators(validators ...Validator) FieldOption {
 	return func(f *BaseField) { f.Validators = append(f.Validators, validators...) }
 }
 
+func WithErrorMessages(msgs map[string]string) FieldOption {
+	return func(f *BaseField) {
+		if len(msgs) == 0 {
+			return
+		}
+		if f.ErrorMessages == nil {
+			f.ErrorMessages = make(map[string]string, len(msgs))
+		}
+		for k, v := range msgs {
+			f.ErrorMessages[k] = v
+		}
+	}
+}
+
+func WithUniqueForDate(field string) FieldOption {
+	return func(f *BaseField) { f.UniqueForDate = field }
+}
+
+func WithUniqueForMonth(field string) FieldOption {
+	return func(f *BaseField) { f.UniqueForMonth = field }
+}
+
+func WithUniqueForYear(field string) FieldOption {
+	return func(f *BaseField) { f.UniqueForYear = field }
+}
+
+func WithSerialize(enabled bool) FieldOption {
+	return func(f *BaseField) { f.NoSerialize = !enabled }
+}
+
 // SetAttributesFromName assigns FieldName, FieldAttname, and DBColumn from name.
 func (f *BaseField) SetAttributesFromName(name string) {
 	f.FieldName = name
@@ -388,6 +423,7 @@ func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.Colum
 		Unique:        f.Unique && !f.PrimaryKey,
 		Collation:     f.DBCollation,
 		Comment:       f.DBComment,
+		Tablespace:    f.DBTablespace,
 	}
 	if f.HasDBDefaultVal || f.DBDefaultExpr != nil {
 		if sqlStr, err := f.DBDefaultSQLForBackend(b); err == nil {

@@ -15,14 +15,27 @@ var DefaultRegistry = NewRegistry()
 
 // Registry stores registered ModelMeta definitions and resolves cross-model
 // relations, reverse accessors, and auto-created M2M through tables during Finalize.
+type pendingSignalOpKey struct {
+	signalPtr   any
+	receiverKey any
+	labelLower  string
+}
+
+type pendingSignalOp struct {
+	key pendingSignalOpKey
+	fn  func(*ModelMeta)
+}
+
 type Registry struct {
-	mu           sync.RWMutex
-	models       []*ModelMeta
-	byLabel      map[string]*ModelMeta
-	byLabelLower map[string]*ModelMeta
-	byTable      map[string]*ModelMeta
-	finalized    bool
-	Config       *Config
+	mu             sync.RWMutex
+	models         []*ModelMeta
+	byLabel        map[string]*ModelMeta
+	byLabelLower   map[string]*ModelMeta
+	byTable        map[string]*ModelMeta
+	finalized      bool
+	modelsNotReady bool
+	pendingOps     []pendingSignalOp
+	Config         *Config
 }
 
 // NewRegistry creates a new isolated model Registry.
@@ -31,15 +44,17 @@ func NewRegistry() *Registry {
 		byLabel:      make(map[string]*ModelMeta),
 		byLabelLower: make(map[string]*ModelMeta),
 		byTable:      make(map[string]*ModelMeta),
-		Config:       DefaultConfig(),
 	}
 }
 
 // Register adds one or more ModelMeta definitions to the registry.
 func (r *Registry) Register(metas ...*ModelMeta) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
+	var newlyRegistered []*ModelMeta
+	var resolvedOps []struct {
+		fn   func(*ModelMeta)
+		meta *ModelMeta
+	}
 	for _, meta := range metas {
 		if meta == nil {
 			continue
@@ -47,6 +62,7 @@ func (r *Registry) Register(metas ...*ModelMeta) error {
 		meta.registry = r
 		meta.Normalize()
 		if meta.AppLabel == "" || meta.ObjectName == "" {
+			r.mu.Unlock()
 			return dberr.NewFieldError("ModelMeta must define AppLabel and ObjectName", nil)
 		}
 		label := meta.Label()
@@ -55,6 +71,7 @@ func (r *Registry) Register(metas ...*ModelMeta) error {
 			if existing == meta {
 				continue
 			}
+			r.mu.Unlock()
 			return dberr.NewFieldError(fmt.Sprintf("model %q already registered", label), nil)
 		}
 		r.models = append(r.models, meta)
@@ -64,8 +81,57 @@ func (r *Registry) Register(metas ...*ModelMeta) error {
 			r.byTable[meta.DBTable] = meta
 		}
 		r.finalized = false
+		newlyRegistered = append(newlyRegistered, meta)
+		if len(r.pendingOps) > 0 {
+			var remaining []pendingSignalOp
+			for _, op := range r.pendingOps {
+				if op.key.labelLower == labelLower {
+					resolvedOps = append(resolvedOps, struct {
+						fn   func(*ModelMeta)
+						meta *ModelMeta
+					}{fn: op.fn, meta: meta})
+				} else {
+					remaining = append(remaining, op)
+				}
+			}
+			r.pendingOps = remaining
+		}
+	}
+	r.mu.Unlock()
+
+	for _, item := range resolvedOps {
+		item.fn(item.meta)
+	}
+	for _, m := range newlyRegistered {
+		if ClassPrepared.HasListeners(m) {
+			_, _ = ClassPrepared.Send(m, ClassPreparedEvent{Sender: m})
+		}
 	}
 	return nil
+}
+
+func (r *Registry) addPendingSignalOp(key pendingSignalOpKey, fn func(*ModelMeta)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pendingOps = append(r.pendingOps, pendingSignalOp{key: key, fn: fn})
+}
+
+func (r *Registry) removePendingSignalOp(key pendingSignalOpKey) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := 0; i < len(r.pendingOps); i++ {
+		if r.pendingOps[i].key == key {
+			r.pendingOps = append(r.pendingOps[:i], r.pendingOps[i+1:]...)
+			i--
+		}
+	}
+}
+
+// PendingSignalOpsCount returns the number of unresolved lazy signal connections on r.
+func (r *Registry) PendingSignalOpsCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.pendingOps)
 }
 
 // GetModel retrieves a ModelMeta by appLabel and modelName (case-insensitive).
@@ -111,6 +177,44 @@ func (r *Registry) IsFinalized() bool {
 	return r.finalized
 }
 
+// ModelsReady reports whether the registry models cache is ready.
+func (r *Registry) ModelsReady() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return !r.modelsNotReady
+}
+
+// SetModelsReady sets whether the registry models cache is ready.
+func (r *Registry) SetModelsReady(ready bool) {
+	r.mu.Lock()
+	r.modelsNotReady = !ready
+	r.mu.Unlock()
+}
+
+// ClearCache clears cached relation trees on all registered models.
+func (r *Registry) ClearCache() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, m := range r.models {
+		if m != nil {
+			m.relationTree = nil
+			m.relationTreePopulated = false
+		}
+	}
+}
+
+func (r *Registry) populateRelationTrees() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, m := range r.models {
+		if m == nil || m.Abstract {
+			continue
+		}
+		m.relationTree = m.GetRelatedObjects(true, true)
+		m.relationTreePopulated = true
+	}
+}
+
 // Finalize resolves proxy chains, inheritance parents, foreign keys, reverse
 // relations (RelatedObjects and ReverseManyToMany), and auto-created M2M through models.
 func (r *Registry) Finalize() error {
@@ -126,6 +230,7 @@ func (r *Registry) Finalize() error {
 		m.RelatedObjects = nil
 		m.ReverseManyToMany = nil
 		m.ReverseGenericRelations = nil
+		m.allReverseGenericRels = nil
 		m.finalized = false
 		m.Normalize()
 	}
@@ -286,11 +391,15 @@ func (r *Registry) Finalize() error {
 				}
 				gr.TargetMeta = resolved
 			}
-			if gr.TargetMeta != nil && gr.RelatedQueryName != "" && !m.Abstract && (gr.SourceMeta == nil || gr.SourceMeta == m) {
-				gr.TargetMeta.ReverseGenericRelations = append(gr.TargetMeta.ReverseGenericRelations, &GenericRel{
+			if gr.TargetMeta != nil && !m.Abstract {
+				rel := &GenericRel{
 					SourceMeta:      m,
 					GenericRelation: gr,
-				})
+				}
+				gr.TargetMeta.allReverseGenericRels = append(gr.TargetMeta.allReverseGenericRels, rel)
+				if gr.RelatedQueryName != "" && (gr.SourceMeta == nil || gr.SourceMeta == m) {
+					gr.TargetMeta.ReverseGenericRelations = append(gr.TargetMeta.ReverseGenericRelations, rel)
+				}
 			}
 		}
 		for _, m2m := range m.ManyToMany {
@@ -304,6 +413,20 @@ func (r *Registry) Finalize() error {
 			}
 			if through != nil {
 				autoThroughs = append(autoThroughs, through)
+			}
+		}
+	}
+
+	for _, m := range initialModels {
+		if !m.Proxy {
+			continue
+		}
+		for _, gr := range m.GenericRelations {
+			if gr != nil && gr.TargetMeta != nil {
+				gr.TargetMeta.allReverseGenericRels = append(gr.TargetMeta.allReverseGenericRels, &GenericRel{
+					SourceMeta:      m,
+					GenericRelation: gr,
+				})
 			}
 		}
 	}
@@ -425,8 +548,8 @@ func (r *Registry) finalizeForeignObject(source *ModelMeta, fo *ForeignObject) e
 		hidden = true
 	} else if relName != "" {
 		relName = formatRelatedName(relName, source)
-	} else if target.DefaultRelatedName != "" {
-		relName = formatRelatedName(target.DefaultRelatedName, source)
+	} else if source.DefaultRelatedName != "" {
+		relName = formatRelatedName(source.DefaultRelatedName, source)
 	} else {
 		relName = source.ModelName + "_set"
 	}
@@ -435,6 +558,8 @@ func (r *Registry) finalizeForeignObject(source *ModelMeta, fo *ForeignObject) e
 		relQueryName = formatRelatedName(relQueryName, source)
 	} else if fo.RelatedName != "" && !hidden {
 		relQueryName = formatRelatedName(fo.RelatedName, source)
+	} else if source.DefaultRelatedName != "" && !hidden {
+		relQueryName = formatRelatedName(source.DefaultRelatedName, source)
 	} else {
 		relQueryName = source.ModelName
 	}
@@ -512,8 +637,8 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 		hidden = true
 	} else if relName != "" {
 		relName = formatRelatedName(relName, source)
-	} else if target.DefaultRelatedName != "" {
-		relName = formatRelatedName(target.DefaultRelatedName, source)
+	} else if source.DefaultRelatedName != "" {
+		relName = formatRelatedName(source.DefaultRelatedName, source)
 	} else if isO2O {
 		relName = source.ModelName
 	} else {
@@ -524,6 +649,8 @@ func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O b
 		relQueryName = formatRelatedName(relQueryName, source)
 	} else if fk.RelatedName != "" && !hidden {
 		relQueryName = formatRelatedName(fk.RelatedName, source)
+	} else if source.DefaultRelatedName != "" && !hidden {
+		relQueryName = formatRelatedName(source.DefaultRelatedName, source)
 	} else {
 		relQueryName = source.ModelName
 	}
@@ -604,10 +731,15 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 			toFieldName = "to_" + target.ModelName
 		}
 
-		pkField := NewAutoField("id")
-		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE))
+		pkField := Field(NewAutoField("id"))
+		if r.Config != nil && r.Config.DefaultAutoFieldFactory != nil {
+			if customPK := r.Config.DefaultAutoFieldFactory("id"); customPK != nil {
+				pkField = customPK
+			}
+		}
+		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
 		fkFrom.TargetMeta = source
-		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE))
+		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
 		fkTo.TargetMeta = target
 
 		objName := source.ObjectName + "_" + m2m.Name()
@@ -617,7 +749,8 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 			ModelName:      modelName,
 			ObjectName:     objName,
 			DBTable:        throughTable,
-			Managed:        source.Managed,
+			DBTablespace:   source.DBTablespace,
+			Managed:        source.Managed || target.Managed,
 			ManagedSet:     true,
 			AutoCreated:    true,
 			PK:             pkField,
@@ -651,11 +784,11 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 
 	relName := m2m.RelatedName
 	hidden := strings.HasSuffix(relName, "+") || (source == target && m2m.Symmetrical)
-	if !hidden && relName != "" {
+	if relName != "" {
 		relName = formatRelatedName(relName, source)
-	} else if !hidden && relName == "" {
-		if target.DefaultRelatedName != "" {
-			relName = formatRelatedName(target.DefaultRelatedName, source)
+	} else if !hidden {
+		if source.DefaultRelatedName != "" {
+			relName = formatRelatedName(source.DefaultRelatedName, source)
 		} else {
 			relName = source.ModelName + "_set"
 		}
@@ -665,6 +798,8 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 		relQueryName = formatRelatedName(relQueryName, source)
 	} else if m2m.RelatedName != "" && !strings.HasSuffix(m2m.RelatedName, "+") {
 		relQueryName = formatRelatedName(m2m.RelatedName, source)
+	} else if source.DefaultRelatedName != "" && !hidden {
+		relQueryName = formatRelatedName(source.DefaultRelatedName, source)
 	} else {
 		relQueryName = source.ModelName
 	}
@@ -699,6 +834,7 @@ func formatRelatedName(tmpl string, source *ModelMeta) string {
 	r := strings.NewReplacer(
 		"%(app_label)s", source.AppLabel,
 		"%(class)s", source.ModelName,
+		"%(model_name)s", source.ModelName,
 	)
 	return r.Replace(tmpl)
 }

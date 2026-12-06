@@ -914,6 +914,7 @@ func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 	if m.usingAlias != "" {
 		qs = qs.Using(m.usingAlias)
 	}
+	qs = qs.nextIsSticky().Filter(m.coreFilters)
 	if m.mgrCfg.managerFilter == nil && !m.mgrCfg.isBase {
 		if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
 			qs.resultCache = append([]Model(nil), cached...)
@@ -922,7 +923,7 @@ func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 			return qs
 		}
 	}
-	return qs.nextIsSticky().Filter(m.coreFilters)
+	return qs
 }
 
 func (m *ManyRelatedManager) Update(ctx context.Context, updates KV) (int64, error) {

@@ -169,6 +169,7 @@ type Collector struct {
 	RestrictedObjects map[*ModelMeta]map[*ForeignKey]map[string]Model
 	FastDeletes       []*Query
 	Dependencies      map[*ModelMeta]map[*ModelMeta]struct{}
+	softDeps          map[*ModelMeta]map[*ModelMeta]struct{}
 
 	PreDeleteHook  DeleteHook
 	PostDeleteHook DeleteHook
@@ -192,6 +193,7 @@ func NewCollector(db *conn.DB, opts ...DeleteOption) *Collector {
 		seenPKs:           make(map[*ModelMeta]map[string]struct{}),
 		RestrictedObjects: make(map[*ModelMeta]map[*ForeignKey]map[string]Model),
 		Dependencies:      make(map[*ModelMeta]map[*ModelMeta]struct{}),
+		softDeps:          make(map[*ModelMeta]map[*ModelMeta]struct{}),
 		keepParents:       cfg.keepParents,
 	}
 }
@@ -242,6 +244,9 @@ func DeleteBase(ctx context.Context, db *conn.DB, models []Model, opts ...Delete
 		return 0, nil, err
 	}
 	c := NewCollector(resolvedDB, opts...)
+	if c.Origin == nil && len(models) == 1 {
+		c.Origin = models[0]
+	}
 	if err := c.Collect(ctx, models...); err != nil {
 		return 0, nil, err
 	}
@@ -328,7 +333,7 @@ func (c *Collector) CollectQuery(ctx context.Context, q *Query) error {
 }
 
 func (c *Collector) hasSignalListeners(meta *ModelMeta) bool {
-	return c.PreDeleteHook != nil || c.PostDeleteHook != nil || hasRegisteredDeleteSignals(meta)
+	return c.PreDeleteHook != nil || c.PostDeleteHook != nil || hasRegisteredDeleteSignals(meta) || PreDelete.HasListeners(meta) || PostDelete.HasListeners(meta)
 }
 
 // CanFastDelete reports whether target (*ModelMeta, Model, *Query, or AnyQuerySet)
@@ -499,10 +504,29 @@ func (c *Collector) add(objs []Model, source *ModelMeta, nullable bool, reverseD
 			newObjs = append(newObjs, obj)
 		}
 	}
-	if source != nil && !nullable {
-		c.addDependency(source, meta, reverseDependency)
+	if source != nil {
+		if !nullable {
+			c.addDependency(source, meta, reverseDependency)
+		} else {
+			c.addSoftDependency(source, meta, reverseDependency)
+		}
 	}
 	return newObjs
+}
+
+func (c *Collector) addSoftDependency(model, dependency *ModelMeta, reverseDependency bool) {
+	if reverseDependency {
+		model, dependency = dependency, model
+	}
+	cm := model.GetConcreteModel()
+	cd := dependency.GetConcreteModel()
+	if cm == cd {
+		return
+	}
+	if c.softDeps[cm] == nil {
+		c.softDeps[cm] = make(map[*ModelMeta]struct{})
+	}
+	c.softDeps[cm][cd] = struct{}{}
 }
 
 func (c *Collector) addDependency(model, dependency *ModelMeta, reverseDependency bool) {
@@ -999,29 +1023,48 @@ func (c *Collector) Sort() {
 
 	for len(sorted) < len(models) {
 		found := false
-		for _, m := range models {
-			already := false
-			for _, sm := range sorted {
-				if sm == m {
-					already = true
-					break
+		for _, checkSoft := range []bool{true, false} {
+			for _, m := range models {
+				already := false
+				for _, sm := range sorted {
+					if sm == m {
+						already = true
+						break
+					}
+				}
+				if already {
+					continue
+				}
+				deps := c.Dependencies[m.GetConcreteModel()]
+				blocked := false
+				for dep := range deps {
+					if dep == m.GetConcreteModel() {
+						continue
+					}
+					if !concreteDone[dep] {
+						blocked = true
+						break
+					}
+				}
+				if !blocked && checkSoft {
+					for sdep := range c.softDeps[m.GetConcreteModel()] {
+						if sdep == m.GetConcreteModel() {
+							continue
+						}
+						if !concreteDone[sdep] {
+							blocked = true
+							break
+						}
+					}
+				}
+				if !blocked {
+					sorted = append(sorted, m)
+					concreteDone[m.GetConcreteModel()] = true
+					found = true
 				}
 			}
-			if already {
-				continue
-			}
-			deps := c.Dependencies[m.GetConcreteModel()]
-			blocked := false
-			for dep := range deps {
-				if !concreteDone[dep] {
-					blocked = true
-					break
-				}
-			}
-			if !blocked {
-				sorted = append(sorted, m)
-				concreteDone[m.GetConcreteModel()] = true
-				found = true
+			if found {
+				break
 			}
 		}
 		if !found {
@@ -1086,7 +1129,8 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 			}
 			receivers := matchingDeleteReceivers(preDeleteReceivers, meta)
 			eventReceivers := matchingDeleteEventReceivers(preDeleteEventReceivers, meta)
-			if c.PreDeleteHook == nil && len(receivers) == 0 && len(eventReceivers) == 0 {
+			hasSig := PreDelete.HasListeners(meta)
+			if c.PreDeleteHook == nil && len(receivers) == 0 && len(eventReceivers) == 0 && !hasSig {
 				continue
 			}
 			using := c.Using
@@ -1110,6 +1154,18 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 						if err := fn(ev); err != nil {
 							return err
 						}
+					}
+				}
+				if hasSig {
+					if _, err := PreDelete.Send(meta, PreDeleteEvent{
+						Ctx:      txCtx,
+						DB:       c.DB,
+						Sender:   meta,
+						Instance: obj,
+						Origin:   c.Origin,
+						Using:    using,
+					}); err != nil {
+						return err
 					}
 				}
 			}
@@ -1206,7 +1262,8 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 			if !meta.AutoCreated {
 				receivers := matchingDeleteReceivers(postDeleteReceivers, meta)
 				eventReceivers := matchingDeleteEventReceivers(postDeleteEventReceivers, meta)
-				if c.PostDeleteHook != nil || len(receivers) > 0 || len(eventReceivers) > 0 {
+				hasSig := PostDelete.HasListeners(meta)
+				if c.PostDeleteHook != nil || len(receivers) > 0 || len(eventReceivers) > 0 || hasSig {
 					using := c.Using
 					if using == "" {
 						using = dbAliasOrDefault(c.DB)
@@ -1228,6 +1285,18 @@ func (c *Collector) Delete(ctx context.Context) (int64, map[string]int64, error)
 								if err := fn(ev); err != nil {
 									return err
 								}
+							}
+						}
+						if hasSig {
+							if _, err := PostDelete.Send(meta, PostDeleteEvent{
+								Ctx:      txCtx,
+								DB:       c.DB,
+								Sender:   meta,
+								Instance: obj,
+								Origin:   c.Origin,
+								Using:    using,
+							}); err != nil {
+								return err
 							}
 						}
 					}
