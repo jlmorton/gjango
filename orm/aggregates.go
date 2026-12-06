@@ -188,6 +188,12 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		params = append(params, defParams...)
 	}
 
+	if b != nil && b.Vendor() == "sqlite" {
+		if outF, err := a.GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DecimalField" {
+			aggSQL = fmt.Sprintf("CAST(%s AS NUMERIC)", aggSQL)
+		}
+	}
+
 	return aggSQL, params, nil
 }
 

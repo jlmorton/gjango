@@ -176,6 +176,10 @@ func (r *Registry) Finalize() error {
 		}
 		for _, f := range m.LocalFields {
 			switch relField := f.(type) {
+			case *ForeignObject:
+				if err := r.finalizeForeignObject(m, relField); err != nil {
+					return err
+				}
 			case *ForeignKey:
 				if err := r.finalizeForeignKey(m, relField, false); err != nil {
 					return err
@@ -254,6 +258,26 @@ func (r *Registry) resolveTargetLocked(sourceApp string, self *ModelMeta, target
 		return matches[0], nil
 	}
 	return nil, dberr.NewFieldError(fmt.Sprintf("unknown target model %q (app %q)", target, sourceApp), nil)
+}
+
+func (r *Registry) finalizeForeignObject(source *ModelMeta, fo *ForeignObject) error {
+	var target *ModelMeta
+	if fo.TargetMeta != nil && fo.TargetMeta.registry == r {
+		target = fo.TargetMeta
+	} else {
+		targetName := fo.TargetModel
+		if targetName == "" && fo.TargetMeta != nil {
+			targetName = fo.TargetMeta.Label()
+		}
+		resolved, err := r.resolveTargetLocked(source.AppLabel, source, targetName)
+		if err != nil {
+			return fmt.Errorf("%s.%s: %w", source.Label(), fo.Name(), err)
+		}
+		target = resolved
+		fo.TargetMeta = target
+	}
+	fo.Meta = source
+	return nil
 }
 
 func (r *Registry) finalizeForeignKey(source *ModelMeta, fk *ForeignKey, isO2O bool) error {

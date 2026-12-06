@@ -441,6 +441,102 @@ func (f *ForeignKey) GetJoiningFields(reverseJoin bool) [][2]Field {
 	return [][2]Field{{f, tf}}
 }
 
+// ForeignObject represents a non-concrete multi-column relation (Django's models.ForeignObject).
+type ForeignObject struct {
+	ForeignKey
+	FromFields []string
+	ToFields   []string
+}
+
+// NewForeignObject constructs a ForeignObject relation on a model.
+func NewForeignObject(name, targetModel string, fromFields, toFields []string, opts ...RelationOption) *ForeignObject {
+	fk := NewForeignKey(name, targetModel, opts...)
+	fk.FieldAttname = name
+	fk.DBColumn = ""
+	return &ForeignObject{
+		ForeignKey: *fk,
+		FromFields: append([]string(nil), fromFields...),
+		ToFields:   append([]string(nil), toFields...),
+	}
+}
+
+func (f *ForeignObject) InternalType() string { return "ForeignObject" }
+func (f *ForeignObject) IsConcrete() bool     { return false }
+func (f *ForeignObject) Clone() Field {
+	cp := *f
+	cp.FromFields = append([]string(nil), f.FromFields...)
+	cp.ToFields = append([]string(nil), f.ToFields...)
+	return &cp
+}
+
+func (f *ForeignObject) ForeignRelatedFields() []Field {
+	if f.TargetMeta == nil {
+		return nil
+	}
+	var out []Field
+	for _, tfName := range f.ToFields {
+		if tf, err := f.TargetMeta.GetField(tfName); err == nil {
+			out = append(out, tf)
+		}
+	}
+	return out
+}
+
+func (f *ForeignObject) RelatedFields() [][2]Field {
+	if f.Meta == nil || f.TargetMeta == nil {
+		return nil
+	}
+	var out [][2]Field
+	for i := 0; i < len(f.FromFields) && i < len(f.ToFields); i++ {
+		ff, err1 := f.Meta.GetField(f.FromFields[i])
+		tf, err2 := f.TargetMeta.GetField(f.ToFields[i])
+		if err1 == nil && err2 == nil {
+			out = append(out, [2]Field{ff, tf})
+		}
+	}
+	return out
+}
+
+func (f *ForeignObject) GetJoiningFields(reverseJoin bool) [][2]Field {
+	pairs := f.RelatedFields()
+	if !reverseJoin {
+		return pairs
+	}
+	rev := make([][2]Field, len(pairs))
+	for i, p := range pairs {
+		rev[i] = [2]Field{p[1], p[0]}
+	}
+	return rev
+}
+
+func (f *ForeignObject) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	return []PathInfo{{
+		FromOpts:         f.Meta,
+		ToOpts:           f.TargetMeta,
+		TargetFields:     f.ForeignRelatedFields(),
+		JoinField:        f,
+		M2M:              false,
+		Direct:           true,
+		FilteredRelation: filteredRelation,
+	}}
+}
+
+func (f *ForeignObject) GetReversePathInfo(filteredRelation *FilteredRelation) []PathInfo {
+	var targetFields []Field
+	if f.Meta != nil && f.Meta.PK != nil {
+		targetFields = []Field{f.Meta.PK}
+	}
+	return []PathInfo{{
+		FromOpts:         f.TargetMeta,
+		ToOpts:           f.Meta,
+		TargetFields:     targetFields,
+		JoinField:        f,
+		M2M:              false,
+		Direct:           false,
+		FilteredRelation: filteredRelation,
+	}}
+}
+
 func (f *ForeignKey) GetPathInfo(filteredRelation *FilteredRelation) []PathInfo {
 	tf := f.resolveTargetField()
 	var targets []Field

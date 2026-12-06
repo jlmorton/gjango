@@ -751,6 +751,9 @@ func (qs *QuerySet[T]) Extra(selectMap map[string]string, params ...any) *QueryS
 func (qs *QuerySet[T]) Using(alias string) *QuerySet[T] {
 	cp := qs.clone()
 	cp.usingAlias = alias
+	if cp.query != nil {
+		cp.query.UsingAlias = alias
+	}
 	if cp.conns != nil && alias != "" {
 		if db, err := cp.conns.Get(alias); err == nil {
 			cp.db = db
@@ -765,6 +768,9 @@ func (qs *QuerySet[T]) UsingDB(db *conn.DB) *QuerySet[T] {
 	cp.db = db
 	if db != nil {
 		cp.usingAlias = db.Alias()
+		if cp.query != nil {
+			cp.query.UsingAlias = db.Alias()
+		}
 	}
 	return cp
 }
@@ -788,6 +794,96 @@ func (qs *QuerySet[T]) SelectForUpdate(opts ...ForUpdateOption) *QuerySet[T] {
 	cp.query.ForUpdateSkipLock = cfg.skipLocked
 	cp.query.ForUpdateOf = append([]string(nil), cfg.of...)
 	cp.query.ForUpdateNoKey = cfg.noKey
+	return cp
+}
+
+// ComplexFilter adds filterObj (*QNode, KV, Predicate, or Expression) to the QuerySet filters.
+func (qs *QuerySet[T]) ComplexFilter(filterObj any) *QuerySet[T] {
+	if qs.err != nil {
+		return qs.clone()
+	}
+	if qn, ok := filterObj.(*QNode); ok {
+		cp := qs.clone()
+		if err := cp.query.AddQ(qn); err != nil {
+			cp.err = err
+		}
+		return cp
+	}
+	return qs.Filter(filterObj)
+}
+
+// And combines two QuerySets with SQL AND (matching Django's qs1 & qs2).
+func (qs *QuerySet[T]) And(other *QuerySet[T]) *QuerySet[T] {
+	return qs.combineBoolean(types.AND, other)
+}
+
+// Or combines two QuerySets with SQL OR (matching Django's qs1 | qs2).
+func (qs *QuerySet[T]) Or(other *QuerySet[T]) *QuerySet[T] {
+	return qs.combineBoolean(types.OR, other)
+}
+
+// Xor combines two QuerySets with SQL XOR (matching Django's qs1 ^ qs2).
+func (qs *QuerySet[T]) Xor(other *QuerySet[T]) *QuerySet[T] {
+	return qs.combineBoolean(types.XOR, other)
+}
+
+func (qs *QuerySet[T]) combineBoolean(connType types.Connector, other *QuerySet[T]) *QuerySet[T] {
+	if qs.err != nil {
+		return qs.clone()
+	}
+	if other == nil {
+		cp := qs.clone()
+		cp.err = dberr.NewFieldError("Cannot combine with nil QuerySet.", nil)
+		return cp
+	}
+	if other.err != nil {
+		cp := qs.clone()
+		cp.err = other.err
+		return cp
+	}
+	if err := qs.checkNotCombined(connType.String()); err != nil {
+		cp := qs.clone()
+		cp.err = err
+		return cp
+	}
+	if err := other.checkNotCombined(connType.String()); err != nil {
+		cp := qs.clone()
+		cp.err = err
+		return cp
+	}
+
+	selfEmpty := qs.query != nil && qs.query.IsEmpty()
+	otherEmpty := other.query != nil && other.query.IsEmpty()
+	if connType == types.AND {
+		if otherEmpty {
+			return other.clone()
+		}
+		if selfEmpty {
+			return qs.clone()
+		}
+	} else {
+		if selfEmpty {
+			return other.clone()
+		}
+		if otherEmpty {
+			return qs.clone()
+		}
+	}
+
+	left := qs
+	right := other
+	if connType != types.AND {
+		if !left.query.CanFilter() {
+			left = NewQuerySet[T](qs.db, qs.meta).Filter(KV{"pk__in": left})
+		}
+		if !right.query.CanFilter() {
+			right = NewQuerySet[T](other.db, other.meta).Filter(KV{"pk__in": right})
+		}
+	}
+	cp := left.clone()
+	if err := cp.query.Combine(right.query, connType); err != nil {
+		cp.err = err
+	}
 	return cp
 }
 
@@ -2365,6 +2461,9 @@ func (qs *QuerySet[T]) InBulk(ctx context.Context, idList []any, fieldName ...st
 		} else {
 			key, _ = item.GetFieldValue(keyField.Attname())
 		}
+		if u, isNil, err := unwrapValue(key); err == nil && !isNil {
+			key = u
+		}
 		out[key] = item
 	}
 	return out, nil
@@ -2605,7 +2704,11 @@ func (v *ValuesQuerySet) applyFields() error {
 	fieldNames := v.fields
 	if len(fieldNames) == 0 && v.base.meta != nil {
 		for _, f := range v.base.meta.ConcreteFields {
-			fieldNames = append(fieldNames, f.Name())
+			if f.Attname() != "" {
+				fieldNames = append(fieldNames, f.Attname())
+			} else {
+				fieldNames = append(fieldNames, f.Name())
+			}
 		}
 		for _, k := range q.AnnotationOrder {
 			if q.AnnotationMask == nil || q.AnnotationMask[k] {
@@ -2651,9 +2754,12 @@ func (v *ValuesQuerySet) clone() *ValuesQuerySet {
 	}
 }
 
-func (v *ValuesQuerySet) RawQuery() *Query { return v.base.query }
-
 func (v *ValuesQuerySet) All() *ValuesQuerySet { return v.clone() }
+func (v *ValuesQuerySet) RawQuery() *Query   { return v.base.query }
+func (v *ValuesQuerySet) Err() error         { return v.base.err }
+func (v *ValuesQuerySet) InBulk(_ context.Context, _ []any, _ ...string) (map[any]Model, error) {
+	return nil, dberr.NewFieldError("in_bulk() cannot be used with values() or values_list().", nil)
+}
 func (v *ValuesQuerySet) None() *ValuesQuerySet {
 	cp := v.clone()
 	cp.base.query.SetEmpty()
@@ -2714,6 +2820,23 @@ func (v *ValuesQuerySet) Annotate(annotations map[string]Expression) *ValuesQuer
 	cp.base = cp.base.Annotate(annotations)
 	if cp.base.err == nil {
 		_ = cp.applyFields()
+	}
+	return cp
+}
+func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
+	cp := v.clone()
+	if cp.base.query != nil && len(cp.base.query.GroupBy) == 0 {
+		for _, sel := range cp.base.query.Select {
+			if sel != nil && !sel.ContainsAggregate() {
+				cp.base.query.GroupBy = append(cp.base.query.GroupBy, sel.Clone())
+			}
+		}
+	}
+	cp.fields = append([]string(nil), fields...)
+	if cp.base.err == nil {
+		if err := cp.applyFields(); err != nil {
+			cp.base.err = err
+		}
 	}
 	return cp
 }

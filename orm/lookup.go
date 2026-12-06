@@ -2,11 +2,14 @@ package orm
 
 import (
 	"fmt"
+	"hash/fnv"
+	"math"
 	"reflect"
 	"strings"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
 	"github.com/go-django-orm/go-django-orm/db/dberr"
+	"github.com/go-django-orm/go-django-orm/db/types"
 )
 
 // LookupConstructor creates a Lookup Expression for (lhs, rhs).
@@ -88,6 +91,7 @@ type BuiltinLookup struct {
 	Rhs              any
 	RhsIsExpr        bool
 	BilateralApplied bool
+	TypeTag          string
 }
 
 func newBuiltinLookup(name string, lhs Expression, rhs any) *BuiltinLookup {
@@ -99,6 +103,165 @@ func newBuiltinLookup(name string, lhs Expression, rhs any) *BuiltinLookup {
 		Rhs:            rhs,
 		RhsIsExpr:      isExpr,
 	}
+}
+
+func wrapLookupLHS(lhs any) Expression {
+	if lhs == nil {
+		return NewValue(nil)
+	}
+	if expr, ok := lhs.(Expression); ok {
+		return expr
+	}
+	return NewValue(lhs)
+}
+
+func wrapLookupRHS(rhs any) any {
+	return rhs
+}
+
+// NewLookup constructs a generic Lookup(lhs, rhs) expression (for equality/repr/hash tests).
+func NewLookup(lhs, rhs any) *BuiltinLookup {
+	return &BuiltinLookup{
+		BaseExpression: BaseExpression{OutputField: NewBooleanField("")},
+		Name:           "lookup",
+		Lhs:            wrapLookupLHS(lhs),
+		Rhs:            wrapLookupRHS(rhs),
+		RhsIsExpr:      isExpression(rhs),
+		TypeTag:        "Lookup",
+	}
+}
+
+func isExpression(v any) bool {
+	_, ok := v.(Expression)
+	return ok
+}
+
+// Exact constructs an Exact(lhs, rhs) lookup expression.
+func Exact(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("exact", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "Exact"
+	return l
+}
+
+// GreaterThan constructs a GreaterThan(lhs, rhs) lookup expression.
+func GreaterThan(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("gt", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "GreaterThan"
+	return l
+}
+
+// GreaterThanOrEqual constructs a GreaterThanOrEqual(lhs, rhs) lookup expression.
+func GreaterThanOrEqual(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("gte", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "GreaterThanOrEqual"
+	return l
+}
+
+// LessThan constructs a LessThan(lhs, rhs) lookup expression.
+func LessThan(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("lt", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "LessThan"
+	return l
+}
+
+// LessThanOrEqual constructs a LessThanOrEqual(lhs, rhs) lookup expression.
+func LessThanOrEqual(lhs, rhs any) *BuiltinLookup {
+	l := newBuiltinLookup("lte", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "LessThanOrEqual"
+	return l
+}
+
+// In constructs an In(lhs, rhs) lookup expression.
+func In(lhs, rhs any) *InLookup {
+	return newInLookup(wrapLookupLHS(lhs), rhs)
+}
+
+// IsNull constructs an IsNull(lhs, rhs) lookup expression.
+func IsNull(lhs Expression, rhs any) *IsNullLookup {
+	return newIsNullLookup(lhs, rhs)
+}
+
+// YearLookupExpr represents Django's base YearLookup class.
+type YearLookupExpr struct {
+	BuiltinLookup
+}
+
+// NewYearLookup constructs a YearLookup(lhs, rhs) expression.
+func NewYearLookup(lhs, rhs any) *YearLookupExpr {
+	l := newBuiltinLookup("year", wrapLookupLHS(lhs), rhs)
+	l.TypeTag = "YearLookup"
+	return &YearLookupExpr{BuiltinLookup: *l}
+}
+
+// GetBoundParams matches Django's YearLookup.get_bound_params abstract method.
+func (y *YearLookupExpr) GetBoundParams(start, finish any) ([]any, error) {
+	return nil, dberr.NewNotSupportedError("subclasses of YearLookup must provide a get_bound_params() method", nil)
+}
+
+func (y *YearLookupExpr) String() string {
+	return fmt.Sprintf("YearLookup(%s, %s)", formatLookupArgRepr(y.Lhs), formatLookupArgRepr(y.Rhs))
+}
+
+func formatLookupArgRepr(v any) string {
+	if s, ok := v.(fmt.Stringer); ok {
+		return s.String()
+	}
+	return formatExprValueRepr(v)
+}
+
+func lookupTypeName(l *BuiltinLookup) string {
+	if l.TypeTag != "" {
+		return l.TypeTag
+	}
+	return "Lookup:" + l.Name
+}
+
+func (l *BuiltinLookup) Equal(other any) bool {
+	o, ok := other.(*BuiltinLookup)
+	if !ok || o == nil {
+		return l == nil
+	}
+	if l == nil {
+		return false
+	}
+	if lookupTypeName(l) != lookupTypeName(o) {
+		return false
+	}
+	return lookupArgEqual(l.Lhs, o.Lhs) && lookupArgEqual(l.Rhs, o.Rhs)
+}
+
+func (l *BuiltinLookup) Hash() uint64 {
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "%s(%s,%s)", lookupTypeName(l), formatLookupArgRepr(l.Lhs), formatLookupArgRepr(l.Rhs))
+	return h.Sum64()
+}
+
+func (l *BuiltinLookup) String() string {
+	tag := l.TypeTag
+	if tag == "" {
+		tag = "Lookup"
+	}
+	return fmt.Sprintf("%s(%s, %s)", tag, formatLookupArgRepr(l.Lhs), formatLookupArgRepr(l.Rhs))
+}
+
+func lookupArgEqual(a, b any) bool {
+	if eq, ok := a.(interface{ Equal(any) bool }); ok {
+		return eq.Equal(b)
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func (l *BuiltinLookup) And(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.AND, false)
+}
+func (l *BuiltinLookup) Or(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.OR, false)
+}
+func (l *BuiltinLookup) Xor(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.XOR, false)
+}
+func (l *BuiltinLookup) Not() *WhereNode {
+	return NewWhereNodeWith([]Expression{l}, types.AND, true)
 }
 
 func (l *BuiltinLookup) LookupName() string        { return l.Name }
@@ -132,6 +295,41 @@ func (l *BuiltinLookup) GetGroupByCols() []*Col {
 	return cols
 }
 
+func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Subquery, error) {
+	if subq == nil {
+		return nil, dberr.NewFieldError("Subquery has nil Query", nil)
+	}
+	if outer != nil && subq.UsingAlias != "" && subq.UsingAlias != outer.UsingAlias {
+		return nil, dberr.NewFieldError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.", nil)
+	}
+	if lookupName == "exact" && subq.IsSliced() {
+		if subq.HighMark == nil || *subq.HighMark-subq.LowMark != 1 {
+			return nil, dberr.NewFieldError("The QuerySet value for an exact lookup must be limited to one result using slicing.", nil)
+		}
+	}
+	if lookupName == "exact" || lookupName == "in" {
+		numCols := len(subq.Select)
+		if numCols == 0 && len(subq.ValuesSelect) > 0 {
+			numCols = len(subq.ValuesSelect)
+		}
+		if numCols > 1 {
+			label := lookupName
+			if label == "in" {
+				label = "'in'"
+			}
+			return nil, dberr.NewFieldError(fmt.Sprintf("The QuerySet value for the %s lookup must have 1 selected fields (received %d)", label, numCols), nil)
+		}
+	}
+	cloned := subq.Clone()
+	if (lookupName == "exact" || lookupName == "in") && cloned.DefaultCols && !cloned.ValuesMode && len(cloned.Select) == 0 {
+		if cloned.Model != nil && cloned.Model.PK != nil {
+			cloned.Select = []Expression{cloned.Model.PK.GetCol(cloned.GetInitialAlias())}
+			cloned.DefaultCols = false
+		}
+	}
+	return NewSubquery(cloned), nil
+}
+
 func (l *BuiltinLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
 	cp := *l
 	if l.Lhs != nil {
@@ -141,7 +339,19 @@ func (l *BuiltinLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[s
 		}
 		cp.Lhs = resLHS
 	}
-	if expr, ok := l.Rhs.(Expression); ok {
+	if sq, ok := l.Rhs.(*Subquery); ok {
+		if sq.Query != nil {
+			if _, err := prepareSubqueryForLookup(l.Name, sq.Query, q); err != nil {
+				return nil, err
+			}
+		}
+		resRHS, err := sq.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.Rhs = resRHS
+		cp.RhsIsExpr = true
+	} else if expr, ok := l.Rhs.(Expression); ok {
 		resRHS, err := expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 		if err != nil {
 			return nil, err
@@ -149,7 +359,10 @@ func (l *BuiltinLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[s
 		cp.Rhs = resRHS
 		cp.RhsIsExpr = true
 	} else if subq, ok := l.Rhs.(*Query); ok {
-		sq := NewSubquery(subq)
+		sq, err := prepareSubqueryForLookup(l.Name, subq, q)
+		if err != nil {
+			return nil, err
+		}
 		resRHS, err := sq.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 		if err != nil {
 			return nil, err
@@ -157,7 +370,13 @@ func (l *BuiltinLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[s
 		cp.Rhs = resRHS
 		cp.RhsIsExpr = true
 	} else if qsProvider, ok := l.Rhs.(interface{ RawQuery() *Query }); ok {
-		sq := NewSubquery(qsProvider.RawQuery())
+		if errProvider, hasErr := l.Rhs.(interface{ Err() error }); hasErr && errProvider.Err() != nil {
+			return nil, errProvider.Err()
+		}
+		sq, err := prepareSubqueryForLookup(l.Name, qsProvider.RawQuery(), q)
+		if err != nil {
+			return nil, err
+		}
 		resRHS, err := sq.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 		if err != nil {
 			return nil, err
@@ -210,6 +429,22 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 			if m, ok := val.(Model); ok {
 				val = m.PK()
 			}
+			if isIntegerInternalType(outField.InternalType()) {
+				switch f := val.(type) {
+				case float64:
+					if l.Name == "lt" || l.Name == "gte" {
+						val = int64(math.Ceil(f))
+					} else if l.Name == "gt" || l.Name == "lte" {
+						val = int64(math.Floor(f))
+					}
+				case float32:
+					if l.Name == "lt" || l.Name == "gte" {
+						val = int64(math.Ceil(float64(f)))
+					} else if l.Name == "gt" || l.Name == "lte" {
+						val = int64(math.Floor(float64(f)))
+					}
+				}
+			}
 			return outField.GetDBPrepValue(val, b, false)
 		}
 	}
@@ -217,6 +452,16 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 		return m.PK(), nil
 	}
 	return val, nil
+}
+
+func isIntegerInternalType(t string) bool {
+	switch t {
+	case "IntegerField", "BigIntegerField", "SmallIntegerField",
+		"PositiveIntegerField", "PositiveSmallIntegerField",
+		"AutoField", "BigAutoField", "SmallAutoField":
+		return true
+	}
+	return false
 }
 
 func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
@@ -256,7 +501,7 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 }
 
 func (l *BuiltinLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-	if l.Name == "exact" && l.Rhs == nil {
+	if (l.Name == "exact" || l.Name == "iexact") && l.Rhs == nil {
 		lhsSQL, params, err := l.processLHS(compiler, b)
 		if err != nil {
 			return "", nil, err
@@ -374,6 +619,19 @@ func (l *InLookup) Clone() Expression {
 	return &InLookup{BuiltinLookup: *res.(*BuiltinLookup)}
 }
 
+func (l *InLookup) And(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.AND, false)
+}
+func (l *InLookup) Or(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.OR, false)
+}
+func (l *InLookup) Xor(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.XOR, false)
+}
+func (l *InLookup) Not() *WhereNode {
+	return NewWhereNodeWith([]Expression{l}, types.AND, true)
+}
+
 func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	rhs := l.Rhs
 	switch v := rhs.(type) {
@@ -389,21 +647,23 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		if err != nil {
 			return "", nil, err
 		}
-		subQ := q.Clone()
+		subQ := q
 		if len(subQ.Select) == 0 && len(subQ.ValuesSelect) == 0 && subQ.DefaultCols && subQ.GetMeta() != nil && subQ.GetMeta().PK != nil {
-			targetCol := "pk"
 			if col, isCol := l.Lhs.(*Col); isCol && col.Target != nil {
 				if fk, isFK := asFK(col.Target); isFK && fk.ToField != "" && fk.TargetMeta == subQ.GetMeta() {
-					targetCol = fk.ToField
+					subQ = q.Clone()
+					subQ.ClearSelectClause()
+					subQ.DefaultCols = false
+					if err := subQ.AddFields([]string{fk.ToField}, false); err != nil {
+						return "", nil, err
+					}
 				}
 			}
-			subQ.ClearSelectClause()
-			subQ.DefaultCols = false
-			if err := subQ.AddFields([]string{targetCol}, false); err != nil {
-				return "", nil, err
-			}
 		}
-		sub := NewSubquery(subQ)
+		sub, err := prepareSubqueryForLookup("in", subQ, nil)
+		if err != nil {
+			return "", nil, err
+		}
 		subSQL, subParams, err := sub.AsSQL(compiler, b)
 		if err != nil {
 			return "", nil, err
@@ -432,19 +692,20 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 		return "", nil, dberr.ErrEmptyResultSet
 	}
 
-	lhsSQL, params, err := l.processLHS(compiler, b)
-	if err != nil {
-		return "", nil, err
-	}
-	placeholders := make([]string, 0, len(items))
+	var exprPlaceholders []string
+	var exprParams []any
+	var scalarItems []any
 	for _, item := range items {
+		if item == nil {
+			continue
+		}
 		if expr, ok := item.(Expression); ok {
 			esql, ep, err := compiler.Compile(expr)
 			if err != nil {
 				return "", nil, err
 			}
-			placeholders = append(placeholders, esql)
-			params = append(params, ep...)
+			exprPlaceholders = append(exprPlaceholders, esql)
+			exprParams = append(exprParams, ep...)
 			continue
 		}
 		prep, err := l.prepRHSValue(b, item)
@@ -452,11 +713,24 @@ func (l *InLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []an
 			return "", nil, err
 		}
 		if prep == nil {
-			placeholders = append(placeholders, "NULL")
-		} else {
-			placeholders = append(placeholders, compiler.NextPlaceholder())
-			params = append(params, prep)
+			continue
 		}
+		scalarItems = append(scalarItems, prep)
+	}
+	if len(exprPlaceholders) == 0 && len(scalarItems) == 0 {
+		return "", nil, dberr.ErrEmptyResultSet
+	}
+
+	lhsSQL, params, err := l.processLHS(compiler, b)
+	if err != nil {
+		return "", nil, err
+	}
+	placeholders := make([]string, 0, len(exprPlaceholders)+len(scalarItems))
+	placeholders = append(placeholders, exprPlaceholders...)
+	params = append(params, exprParams...)
+	for _, prep := range scalarItems {
+		placeholders = append(placeholders, compiler.NextPlaceholder())
+		params = append(params, prep)
 	}
 	return fmt.Sprintf("%s IN (%s)", lhsSQL, strings.Join(placeholders, ", ")), params, nil
 }
@@ -541,34 +815,53 @@ func (l *RangeLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, [
 
 type IsNullLookup struct {
 	BuiltinLookup
+	CanUseNoneAsRHSFlag bool
 }
 
 func newIsNullLookup(lhs Expression, rhs any) *IsNullLookup {
 	return &IsNullLookup{BuiltinLookup: *newBuiltinLookup("isnull", lhs, rhs)}
 }
 
+func (l *IsNullLookup) CanUseNoneAsRHS() bool { return l.CanUseNoneAsRHSFlag }
+
+func (l *IsNullLookup) And(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.AND, false)
+}
+func (l *IsNullLookup) Or(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.OR, false)
+}
+func (l *IsNullLookup) Xor(other Expression) *WhereNode {
+	return NewWhereNodeWith([]Expression{l, other}, types.XOR, false)
+}
+func (l *IsNullLookup) Not() *WhereNode {
+	return NewWhereNodeWith([]Expression{l}, types.AND, true)
+}
+
 func (l *IsNullLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if _, ok := l.Rhs.(bool); !ok {
+		return nil, dberr.NewFieldError("The QuerySet value for an isnull lookup must be True or False.", nil)
+	}
 	res, err := l.BuiltinLookup.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 	if err != nil {
 		return nil, err
 	}
-	return &IsNullLookup{BuiltinLookup: *res.(*BuiltinLookup)}, nil
+	return &IsNullLookup{BuiltinLookup: *res.(*BuiltinLookup), CanUseNoneAsRHSFlag: l.CanUseNoneAsRHSFlag}, nil
 }
 
 func (l *IsNullLookup) RelabeledClone(changeMap map[string]string) Expression {
 	res := l.BuiltinLookup.RelabeledClone(changeMap)
-	return &IsNullLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	return &IsNullLookup{BuiltinLookup: *res.(*BuiltinLookup), CanUseNoneAsRHSFlag: l.CanUseNoneAsRHSFlag}
 }
 
 func (l *IsNullLookup) Clone() Expression {
 	res := l.BuiltinLookup.Clone()
-	return &IsNullLookup{BuiltinLookup: *res.(*BuiltinLookup)}
+	return &IsNullLookup{BuiltinLookup: *res.(*BuiltinLookup), CanUseNoneAsRHSFlag: l.CanUseNoneAsRHSFlag}
 }
 
 func (l *IsNullLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	isNull, ok := l.Rhs.(bool)
 	if !ok {
-		return "", nil, dberr.NewFieldError("The value for an __isnull lookup must be bool", nil)
+		return "", nil, dberr.NewFieldError("The QuerySet value for an isnull lookup must be True or False.", nil)
 	}
 	if val, isVal := l.Lhs.(*Value); isVal {
 		isEmpty := val.Val == nil
@@ -643,6 +936,8 @@ type Transform struct {
 	LookupName string
 	Lhs        Expression
 	TZName     string
+	Template   string
+	CustomSQL  func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
 }
 
 // NewTransform constructs a Transform for lookupName on lhs.
@@ -697,6 +992,19 @@ func (t *Transform) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 }
 
 func (t *Transform) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
+	if t.CustomSQL != nil {
+		return t.CustomSQL(t, compiler, b)
+	}
+	if t.Template != "" {
+		if strings.Contains(t.Template, "%(expressions)s") {
+			lhsSQL, lhsParams, err := compiler.Compile(t.Lhs)
+			if err != nil {
+				return "", nil, err
+			}
+			return strings.ReplaceAll(t.Template, "%(expressions)s", lhsSQL), lhsParams, nil
+		}
+		return t.Template, nil, nil
+	}
 	lhsSQL, lhsParams, err := compiler.Compile(t.Lhs)
 	if err != nil {
 		return "", nil, err

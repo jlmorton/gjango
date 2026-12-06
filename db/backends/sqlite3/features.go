@@ -58,6 +58,7 @@ func NewFeatures() SQLiteFeatures {
 
 	// Pattern matching & limits
 	f.CaseInsensitiveLike = true
+	f.HasSupportsRegexBackreferencing = false
 	f.MaxQueryParamsLimit = 999
 
 	return SQLiteFeatures{BaseFeatures: f}

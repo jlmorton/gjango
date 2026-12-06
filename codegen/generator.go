@@ -142,6 +142,7 @@ type modelData struct {
 	RevFKHelpers         []revManagerHelperData
 	RevM2MHelpers        []revManagerHelperData
 	RevO2OHelpers        []revO2OHelperData
+	DateNavHelpers       []dateNavHelperData
 	FieldRefs            []fieldRefData
 }
 
@@ -222,6 +223,12 @@ type revO2OHelperData struct {
 	TargetBaseGoType  string
 	TargetIsNull      bool
 	TargetIsAutoField bool
+}
+
+type dateNavHelperData struct {
+	FieldName      string
+	NextMethod     string
+	PreviousMethod string
 }
 
 type fieldRefData struct {
@@ -977,6 +984,16 @@ func buildForwardRelHelpers(
 	md := rm.Data
 	for i := range m.Fields {
 		f := &m.Fields[i]
+		if !isVirtualField(f) && !f.Null && (f.InternalType == "DateField" || f.InternalType == "DateTimeField") {
+			pascal := toPascalCase(f.Name)
+			nextMethod := allocUniqueMemberName(rm.UsedMemberNames, "GetNextBy"+pascal)
+			prevMethod := allocUniqueMemberName(rm.UsedMemberNames, "GetPreviousBy"+pascal)
+			md.DateNavHelpers = append(md.DateNavHelpers, dateNavHelperData{
+				FieldName:      f.Name,
+				NextMethod:     nextMethod,
+				PreviousMethod: prevMethod,
+			})
+		}
 		if f.Relation == nil || isVirtualField(f) {
 			continue
 		}

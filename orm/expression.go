@@ -2,7 +2,9 @@ package orm
 
 import (
 	"fmt"
+	"hash/fnv"
 	"strings"
+	"time"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
 	"github.com/go-django-orm/go-django-orm/db/dberr"
@@ -251,6 +253,40 @@ func (v *Value) Clone() Expression {
 	return &cp
 }
 
+func (v *Value) Equal(other any) bool {
+	o, ok := other.(*Value)
+	if !ok || o == nil {
+		return v == nil
+	}
+	if v == nil {
+		return false
+	}
+	return fmt.Sprintf("%T:%v", v.Val, v.Val) == fmt.Sprintf("%T:%v", o.Val, o.Val)
+}
+
+func (v *Value) Hash() uint64 {
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "Value(%T:%v)", v.Val, v.Val)
+	return h.Sum64()
+}
+
+func (v *Value) String() string {
+	return fmt.Sprintf("Value(%s)", formatExprValueRepr(v.Val))
+}
+
+func formatExprValueRepr(val any) string {
+	switch x := val.(type) {
+	case nil:
+		return "None"
+	case string:
+		return fmt.Sprintf("'%s'", x)
+	case time.Time:
+		return fmt.Sprintf("datetime.datetime(%d, %d, %d, %d, %d)", x.Year(), int(x.Month()), x.Day(), x.Hour(), x.Minute())
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
 // --- F() Expression ---
 
 // FExpr represents a reference to a model field or annotation (Django's F()).
@@ -293,20 +329,44 @@ func (f *FExpr) Desc(opts ...OrderOption) *OrderBy { return NewOrderBy(f, true, 
 // OuterRefExpr references a field from an enclosing outer query inside a Subquery.
 type OuterRefExpr struct {
 	BaseExpression
-	Name string
+	Name  string
+	Level int
 }
 
 // OuterRef constructs an OuterRef expression for use inside Subquery/Exists.
-func OuterRef(name string) *OuterRefExpr {
-	return &OuterRefExpr{Name: name}
+// Accepts either a string field path or a nested *OuterRefExpr (e.g. OuterRef(OuterRef("name"))).
+func OuterRef(nameOrOuter any) *OuterRefExpr {
+	switch v := nameOrOuter.(type) {
+	case *OuterRefExpr:
+		if v == nil {
+			return &OuterRefExpr{Level: 1}
+		}
+		lvl := v.Level
+		if lvl <= 0 {
+			lvl = 1
+		}
+		return &OuterRefExpr{Name: v.Name, Level: lvl + 1}
+	case string:
+		return &OuterRefExpr{Name: v, Level: 1}
+	default:
+		return &OuterRefExpr{Name: fmt.Sprint(v), Level: 1}
+	}
 }
 
 func (o *OuterRefExpr) ContainsColumnReferences() bool { return true }
 func (o *OuterRefExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
-	if q != nil && q.OuterQuery != nil {
-		return q.OuterQuery.ResolveRef(o.Name, allowJoins, reuse, summarize)
+	lvl := o.Level
+	if lvl <= 0 {
+		lvl = 1
 	}
-	return &ResolvedOuterRef{Name: o.Name}, nil
+	targetQ := q
+	for i := 0; i < lvl && targetQ != nil; i++ {
+		targetQ = targetQ.OuterQuery
+	}
+	if targetQ != nil {
+		return targetQ.ResolveRef(o.Name, allowJoins, reuse, summarize)
+	}
+	return &ResolvedOuterRef{Name: o.Name, Level: lvl}, nil
 }
 func (o *OuterRefExpr) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
 	return "", nil, dberr.NewFieldError(fmt.Sprintf("OuterRef(%q) can only be used inside a Subquery", o.Name), nil)
@@ -317,11 +377,22 @@ func (o *OuterRefExpr) Clone() Expression                          { cp := *o; r
 // ResolvedOuterRef is an OuterRef bound to a subquery pending resolution against the outer query.
 type ResolvedOuterRef struct {
 	BaseExpression
-	Name string
+	Name  string
+	Level int
 }
 
 func (r *ResolvedOuterRef) ContainsColumnReferences() bool { return true }
 func (r *ResolvedOuterRef) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if r.Level > 1 {
+		targetQ := q
+		for i := 0; i < r.Level && targetQ != nil; i++ {
+			targetQ = targetQ.OuterQuery
+		}
+		if targetQ != nil {
+			return targetQ.ResolveRef(r.Name, allowJoins, reuse, summarize)
+		}
+		return r.Clone(), nil
+	}
 	if q != nil && q.OuterQuery != nil {
 		return q.OuterQuery.ResolveRef(r.Name, allowJoins, reuse, summarize)
 	}
@@ -423,7 +494,13 @@ func (c *CombinedExpression) AsSQL(compiler *SQLCompiler, b backend.Backend) (st
 	if conn == "%%" {
 		conn = "%"
 	}
-	return fmt.Sprintf("(%s %s %s)", lhsSQL, conn, rhsSQL), params, nil
+	sqlStr := fmt.Sprintf("(%s %s %s)", lhsSQL, conn, rhsSQL)
+	if b != nil && b.Vendor() == "sqlite" {
+		if outF, err := c.GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DecimalField" {
+			sqlStr = fmt.Sprintf("CAST(%s AS NUMERIC)", sqlStr)
+		}
+	}
+	return sqlStr, params, nil
 }
 
 func (c *CombinedExpression) RelabeledClone(changeMap map[string]string) Expression {
@@ -463,21 +540,29 @@ func (c *CombinedExpression) Div(rhs any) *CombinedExpression {
 
 // --- ExpressionWrapper ---
 
-// ExpressionWrapper wraps an inner Expression with an explicit OutputField.
+// ExpressionWrapper wraps an inner Expression or QItem with an explicit OutputField.
 type ExpressionWrapper struct {
 	BaseExpression
 	Expr Expression
+	Item QItem
 }
 
 // NewExpressionWrapper constructs an ExpressionWrapper.
-func NewExpressionWrapper(expr Expression, outputField Field) *ExpressionWrapper {
+func NewExpressionWrapper(expr QItem, outputField Field) *ExpressionWrapper {
+	ex, _ := expr.(Expression)
 	return &ExpressionWrapper{
 		BaseExpression: BaseExpression{OutputField: outputField},
-		Expr:           expr,
+		Expr:           ex,
+		Item:           expr,
 	}
 }
 
-func (e *ExpressionWrapper) GetSourceExpressions() []Expression { return []Expression{e.Expr} }
+func (e *ExpressionWrapper) GetSourceExpressions() []Expression {
+	if e.Expr == nil {
+		return nil
+	}
+	return []Expression{e.Expr}
+}
 func (e *ExpressionWrapper) SetSourceExpressions(exprs []Expression) {
 	if len(exprs) > 0 {
 		e.Expr = exprs[0]
@@ -494,28 +579,51 @@ func (e *ExpressionWrapper) GetGroupByCols() []*Col {
 	return e.Expr.GetGroupByCols()
 }
 func (e *ExpressionWrapper) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
-	inner, err := e.Expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	var inner Expression
+	var err error
+	if e.Expr != nil {
+		inner, err = e.Expr.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	} else if qn, ok := e.Item.(*QNode); ok {
+		inner, err = qn.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	} else if e.Item != nil {
+		inner, err = Q(e.Item).ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &ExpressionWrapper{
 		BaseExpression: BaseExpression{OutputField: e.OutputField},
 		Expr:           inner,
+		Item:           e.Item,
 	}, nil
 }
 func (e *ExpressionWrapper) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 	return compiler.Compile(e.Expr)
 }
 func (e *ExpressionWrapper) RelabeledClone(changeMap map[string]string) Expression {
+	var expr Expression
+	if e.Expr != nil {
+		expr = e.Expr.RelabeledClone(changeMap)
+	}
 	return &ExpressionWrapper{
 		BaseExpression: BaseExpression{OutputField: e.OutputField},
-		Expr:           e.Expr.RelabeledClone(changeMap),
+		Expr:           expr,
+		Item:           e.Item,
 	}
 }
 func (e *ExpressionWrapper) Clone() Expression {
+	var expr Expression
+	if e.Expr != nil {
+		expr = e.Expr.Clone()
+	}
+	var item QItem = e.Item
+	if qn, ok := e.Item.(*QNode); ok && qn != nil {
+		item = qn.Clone()
+	}
 	return &ExpressionWrapper{
 		BaseExpression: BaseExpression{OutputField: e.OutputField},
-		Expr:           e.Expr.Clone(),
+		Expr:           expr,
+		Item:           item,
 	}
 }
 
