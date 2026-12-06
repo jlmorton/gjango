@@ -425,3 +425,12 @@ func (jp *JoinPromoter) UpdateJoinTypes(q *Query) []string {
 	q.DemoteJoins(toDemote)
 	return toDemote
 }
+
+// String returns Django's JoinPromoter repr format.
+func (jp *JoinPromoter) String() string {
+	negStr := "False"
+	if jp.Negated {
+		negStr = "True"
+	}
+	return fmt.Sprintf("JoinPromoter(connector='%s', num_children=%d, negated=%s)", jp.Connector, jp.NumChildren, negStr)
+}

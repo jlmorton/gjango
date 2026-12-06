@@ -223,6 +223,7 @@ type explainConfig struct {
 	format  string
 	analyze bool
 	verbose bool
+	options map[string]any
 }
 
 // WithExplainFormat specifies the EXPLAIN output format (e.g. "JSON", "TEXT").
@@ -233,6 +234,21 @@ func WithExplainFormat(format string) ExplainOption {
 // WithExplainAnalyze enables EXPLAIN ANALYZE where supported.
 func WithExplainAnalyze() ExplainOption {
 	return func(c *explainConfig) { c.analyze = true }
+}
+
+// WithExplainOptions passes backend-specific EXPLAIN options (e.g. COSTS, BUFFERS, TIMING).
+func WithExplainOptions(opts map[string]any) ExplainOption {
+	return func(c *explainConfig) {
+		if len(opts) == 0 {
+			return
+		}
+		if c.options == nil {
+			c.options = make(map[string]any, len(opts))
+		}
+		for k, v := range opts {
+			c.options[k] = v
+		}
+	}
 }
 
 // QuerySet is a lazy, immutable, typed database query builder modeled on Django 5.2's QuerySet.
@@ -3199,9 +3215,6 @@ func (qs *QuerySet[T]) BulkUpdate(ctx context.Context, objs []T, fields []string
 	if len(fields) == 0 {
 		return 0, dberr.NewFieldError("Field names must be given to bulk_update().", nil)
 	}
-	if len(objs) == 0 {
-		return 0, nil
-	}
 	if qs.meta == nil {
 		return 0, dberr.NewFieldError("QuerySet has nil ModelMeta", nil)
 	}
@@ -3220,17 +3233,22 @@ func (qs *QuerySet[T]) BulkUpdate(ctx context.Context, objs []T, fields []string
 
 	resolvedFields := make([]Field, 0, len(fields))
 	for _, name := range fields {
-		f, err := qs.meta.GetField(name)
+		item, err := qs.meta.GetAnyField(name)
 		if err != nil {
 			return 0, err
 		}
-		if !f.IsConcrete() || f.IsManyToMany() {
+		f, ok := item.(Field)
+		if !ok || !f.IsConcrete() || f.IsManyToMany() {
 			return 0, dberr.NewFieldError("bulk_update() can only be used with concrete fields.", nil)
 		}
 		if _, isPK := pkSet[f.Name()]; isPK {
 			return 0, dberr.NewFieldError("bulk_update() cannot be used with primary key fields.", nil)
 		}
 		resolvedFields = append(resolvedFields, f)
+	}
+
+	if len(objs) == 0 {
+		return 0, nil
 	}
 
 	for _, obj := range objs {
@@ -3281,16 +3299,50 @@ func (qs *QuerySet[T]) BulkUpdate(ctx context.Context, objs []T, fields []string
 					if pending, ok := obj.State().GetPendingExpr(f.Name(), f.Attname()); ok {
 						val = pending
 					} else {
-						val, err = obj.GetFieldValue(f.Attname())
-						if err != nil {
-							return err
+						if fk, isFK := asFK(f); isFK {
+							if cached, ok := obj.State().GetCachedField(fk.Name()); ok {
+								if cached == nil {
+									val = nil
+								} else if relModel, ok := cached.(Model); ok {
+									if isNilModel(relModel) {
+										val = nil
+									} else if !isModelPKSet(relModel, relModel.ModelMeta()) {
+										return dberr.NewFieldError(fmt.Sprintf("bulk_update() prohibited to prevent data loss due to unsaved related object '%s'.", fk.Name()), nil)
+									} else {
+										tf := fk.resolveTargetField()
+										if tf != nil {
+											val, _ = relModel.GetFieldValue(tf.Attname())
+										} else {
+											val = relModel.PK()
+										}
+										_ = obj.SetFieldValue(f.Attname(), val)
+									}
+								}
+							} else {
+								val, err = obj.GetFieldValue(f.Attname())
+								if err != nil {
+									return err
+								}
+							}
+						} else {
+							val, err = obj.GetFieldValue(f.Attname())
+							if err != nil {
+								return err
+							}
 						}
 					}
 					var thenExpr Expression
 					if expr, ok := val.(Expression); ok {
 						thenExpr = expr
+					} else if f.InternalType() == "JSONField" {
+						isEmpty, isWrap := isNullWrapperEmpty(val)
+						if val == nil || (isWrap && isEmpty) {
+							thenExpr = &Value{BaseExpression: BaseExpression{OutputField: f}, Val: nil, ForSave: true}
+						} else {
+							thenExpr = &Value{BaseExpression: BaseExpression{OutputField: f}, Val: val, ForSave: true}
+						}
 					} else {
-						thenExpr = NewValue(val, f)
+						thenExpr = &Value{BaseExpression: BaseExpression{OutputField: f}, Val: val, ForSave: true}
 					}
 					whens[i] = NewWhen(KV{"pk": obj.PK()}, thenExpr)
 				}
@@ -3583,6 +3635,114 @@ func (qs *QuerySet[T]) Iterator(ctx context.Context, chunkSize ...int) iter.Seq2
 	}
 }
 
+func isValidExplainOptionName(name string) bool {
+	if name == "" || strings.Contains(name, "--") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c > 127 {
+			return false
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func formatExplainQuery(b backend.Backend, cfg explainConfig) (string, error) {
+	vendor := ""
+	display := ""
+	if b != nil {
+		vendor = b.Vendor()
+		display = b.DisplayName()
+	}
+
+	var allowedFormats map[string]bool
+	var allowedOptions map[string]bool
+	switch vendor {
+	case "postgresql":
+		allowedFormats = map[string]bool{"TEXT": true, "JSON": true, "XML": true, "YAML": true}
+		allowedOptions = map[string]bool{
+			"ANALYZE": true, "VERBOSE": true, "COSTS": true, "SETTINGS": true,
+			"BUFFERS": true, "WAL": true, "TIMING": true, "SUMMARY": true,
+			"GENERIC_PLAN": true, "MEMORY": true, "SERIALIZE": true,
+		}
+	default:
+		allowedFormats = map[string]bool{}
+		allowedOptions = map[string]bool{}
+	}
+
+	if cfg.format != "" {
+		upperFmt := strings.ToUpper(cfg.format)
+		if !allowedFormats[upperFmt] {
+			if len(allowedFormats) == 0 {
+				return "", &ValueError{Message: fmt.Sprintf("%s is not a recognized format. %s does not support any formats.", upperFmt, display)}
+			}
+			allowedList := make([]string, 0, len(allowedFormats))
+			for f := range allowedFormats {
+				allowedList = append(allowedList, f)
+			}
+			sort.Strings(allowedList)
+			return "", &ValueError{Message: fmt.Sprintf("%s is not a recognized format. Allowed formats: %s", upperFmt, strings.Join(allowedList, ", "))}
+		}
+	}
+
+	var unknown []string
+	var optParts []string
+	if len(cfg.options) > 0 {
+		keys := make([]string, 0, len(cfg.options))
+		for k := range cfg.options {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if !isValidExplainOptionName(k) {
+				return "", &ValueError{Message: fmt.Sprintf("Invalid option name: '%s'", k)}
+			}
+			upper := strings.ToUpper(k)
+			if !allowedOptions[upper] {
+				unknown = append(unknown, upper)
+				continue
+			}
+			val := cfg.options[k]
+			switch v := val.(type) {
+			case bool:
+				if v {
+					optParts = append(optParts, upper+" true")
+				} else {
+					optParts = append(optParts, upper+" false")
+				}
+			case string:
+				optParts = append(optParts, upper+" "+strings.ToUpper(v))
+			default:
+				optParts = append(optParts, fmt.Sprintf("%s %v", upper, v))
+			}
+		}
+	}
+	if len(unknown) > 0 {
+		return "", &ValueError{Message: fmt.Sprintf("Unknown options: %s", strings.Join(unknown, ", "))}
+	}
+
+	if vendor == "sqlite" {
+		return "EXPLAIN QUERY PLAN", nil
+	}
+	var parts []string
+	if cfg.analyze {
+		parts = append(parts, "ANALYZE")
+	}
+	if cfg.format != "" {
+		parts = append(parts, "FORMAT "+strings.ToUpper(cfg.format))
+	}
+	parts = append(parts, optParts...)
+	if len(parts) > 0 {
+		return fmt.Sprintf("EXPLAIN (%s)", strings.Join(parts, ", ")), nil
+	}
+	return "EXPLAIN", nil
+}
+
 // Explain executes an EXPLAIN statement for the QuerySet's SQL query and returns the plan text.
 func (qs *QuerySet[T]) Explain(ctx context.Context, opts ...ExplainOption) (string, error) {
 	if qs.err != nil {
@@ -3602,24 +3762,13 @@ func (qs *QuerySet[T]) Explain(ctx context.Context, opts ...ExplainOption) (stri
 		return "", err
 	}
 	b := db.Backend()
-	sqlStr, args, err := NewSQLCompiler(qs.query, b).AsSQL(true, true)
+	prefix, err := formatExplainQuery(b, cfg)
 	if err != nil {
 		return "", err
 	}
-	prefix := "EXPLAIN"
-	if b != nil && b.Vendor() == "sqlite" {
-		prefix = "EXPLAIN QUERY PLAN"
-	} else if cfg.analyze || cfg.format != "" {
-		var parts []string
-		if cfg.analyze {
-			parts = append(parts, "ANALYZE")
-		}
-		if cfg.format != "" {
-			parts = append(parts, "FORMAT "+strings.ToUpper(cfg.format))
-		}
-		if len(parts) > 0 {
-			prefix = fmt.Sprintf("EXPLAIN (%s)", strings.Join(parts, ", "))
-		}
+	sqlStr, args, err := NewSQLCompiler(qs.query, b).AsSQL(true, true)
+	if err != nil {
+		return "", err
 	}
 	rows, err := db.QueryContext(ctx, prefix+" "+sqlStr, args...)
 	if err != nil {
@@ -3983,8 +4132,50 @@ func (v *ValuesQuerySet) Union(others ...*ValuesQuerySet) *ValuesQuerySet {
 	cp.base = cp.base.Union(qsOthers...)
 	return cp
 }
+func (v *ValuesQuerySet) UnionAll(others ...*ValuesQuerySet) *ValuesQuerySet {
+	cp := v.clone()
+	qsOthers := make([]*QuerySet[Model], 0, len(others))
+	for _, o := range others {
+		if o != nil {
+			qsOthers = append(qsOthers, o.base)
+		}
+	}
+	cp.base = cp.base.UnionAll(qsOthers...)
+	return cp
+}
+func (v *ValuesQuerySet) Intersection(others ...*ValuesQuerySet) *ValuesQuerySet {
+	cp := v.clone()
+	qsOthers := make([]*QuerySet[Model], 0, len(others))
+	for _, o := range others {
+		if o != nil {
+			qsOthers = append(qsOthers, o.base)
+		}
+	}
+	cp.base = cp.base.Intersection(qsOthers...)
+	return cp
+}
+func (v *ValuesQuerySet) Difference(others ...*ValuesQuerySet) *ValuesQuerySet {
+	cp := v.clone()
+	qsOthers := make([]*QuerySet[Model], 0, len(others))
+	for _, o := range others {
+		if o != nil {
+			qsOthers = append(qsOthers, o.base)
+		}
+	}
+	cp.base = cp.base.Difference(qsOthers...)
+	return cp
+}
 func (v *ValuesQuerySet) Count(ctx context.Context) (int64, error)  { return v.base.Count(ctx) }
 func (v *ValuesQuerySet) Exists(ctx context.Context) (bool, error)  { return v.base.Exists(ctx) }
+func (v *ValuesQuerySet) Contains(_ context.Context, _ Model) (bool, error) {
+	if v.base != nil && v.base.err != nil {
+		return false, v.base.err
+	}
+	return false, dberr.NewFieldError("Cannot call QuerySet.contains() after .values() or .values_list().", nil)
+}
+func (v *ValuesQuerySet) Explain(ctx context.Context, opts ...ExplainOption) (string, error) {
+	return v.base.Explain(ctx, opts...)
+}
 func (v *ValuesQuerySet) Delete(ctx context.Context) (int64, map[string]int64, error) {
 	if v.base != nil && v.base.err != nil {
 		return 0, nil, v.base.err

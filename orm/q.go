@@ -1,10 +1,15 @@
 package orm
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
+	"github.com/jlmorton/gjango/db/conn"
+	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
 )
 
@@ -81,17 +86,31 @@ func appendQItem(dst *QNode, item QItem) {
 	}
 }
 
+func isEmptyQNode(item QItem) bool {
+	qn, ok := item.(*QNode)
+	return ok && qn != nil && !qn.Negated && len(qn.Children) == 0
+}
+
 func combineQ(conn types.Connector, items ...QItem) *QNode {
-	node := &QNode{Connector: conn}
+	var nonEmpty []QItem
 	for _, item := range items {
-		if item == nil {
+		if item == nil || isEmptyQNode(item) {
 			continue
 		}
+		nonEmpty = append(nonEmpty, item)
+	}
+	if len(nonEmpty) == 0 {
+		return &QNode{Connector: types.AND}
+	}
+	if len(nonEmpty) == 1 {
+		if qn, ok := nonEmpty[0].(*QNode); ok {
+			return qn.Clone()
+		}
+	}
+	node := &QNode{Connector: conn}
+	for _, item := range nonEmpty {
 		if qn, ok := item.(*QNode); ok {
-			if len(qn.Children) == 0 && !qn.Negated {
-				continue
-			}
-			if !qn.Negated && qn.Connector == conn {
+			if !qn.Negated && (qn.Connector == conn || len(qn.Children) == 1) {
 				node.Children = append(node.Children, qn.Children...)
 				continue
 			}
@@ -111,6 +130,36 @@ func combineQ(conn types.Connector, items ...QItem) *QNode {
 		node.Children = append(node.Children, item)
 	}
 	return node
+}
+
+// QWithOptions constructs a QNode with explicit connector validation and negation flag.
+func QWithOptions(conn types.Connector, negated bool, items ...QItem) (*QNode, error) {
+	if conn == "" {
+		conn = types.AND
+	}
+	if conn != types.AND && conn != types.OR && conn != types.XOR {
+		return nil, &ValueError{Message: fmt.Sprintf("_connector must be one of 'AND', 'OR', 'XOR', or None.")}
+	}
+	node := &QNode{
+		Connector: conn,
+		Negated:   negated,
+	}
+	for _, item := range items {
+		appendQItem(node, item)
+	}
+	return node, nil
+}
+
+// QCreate constructs a QNode directly from children, connector, and negated flag.
+func QCreate(children []QItem, conn types.Connector, negated bool) *QNode {
+	if conn == "" {
+		conn = types.AND
+	}
+	return &QNode{
+		Connector: conn,
+		Negated:   negated,
+		Children:  append([]QItem(nil), children...),
+	}
 }
 
 // And combines items with SQL AND.
@@ -255,6 +304,395 @@ func (q *QNode) ResolveExpression(query *Query, allowJoins bool, reuse map[strin
 	}
 	clause.Resolved = true
 	return clause, nil
+}
+
+// Deconstruct returns ("django.db.models.Q", args, kwargs) matching Django's Q.deconstruct().
+func (q *QNode) Deconstruct() (string, []any, map[string]any) {
+	if q == nil {
+		return "django.db.models.Q", nil, map[string]any{}
+	}
+	args := make([]any, 0, len(q.Children))
+	for _, ch := range q.Children {
+		args = append(args, ch)
+	}
+	kwargs := map[string]any{}
+	if q.Connector != "" && q.Connector != types.AND {
+		kwargs["_connector"] = q.Connector
+	}
+	if q.Negated {
+		kwargs["_negated"] = true
+	}
+	return "django.db.models.Q", args, kwargs
+}
+
+// Equal reports whether q and other are structurally equivalent QNodes.
+func (q *QNode) Equal(other *QNode) bool {
+	if q == nil || other == nil {
+		return q == other
+	}
+	c1 := q.Connector
+	if c1 == "" {
+		c1 = types.AND
+	}
+	c2 := other.Connector
+	if c2 == "" {
+		c2 = types.AND
+	}
+	if c1 != c2 || q.Negated != other.Negated || len(q.Children) != len(other.Children) {
+		return false
+	}
+	for i := range q.Children {
+		if !qItemEqual(q.Children[i], other.Children[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func qItemEqual(a, b QItem) bool {
+	if qa, ok := a.(*QNode); ok {
+		qb, okb := b.(*QNode)
+		return okb && qa.Equal(qb)
+	}
+	if pa, ok := a.(Predicate); ok {
+		pb, okb := b.(Predicate)
+		if !okb || pa.Path != pb.Path {
+			return false
+		}
+		return qValEqual(pa.Value, pb.Value)
+	}
+	return qValEqual(a, b)
+}
+
+func qValEqual(a, b any) bool {
+	if eq, ok := a.(interface{ Equal(any) bool }); ok {
+		return eq.Equal(b)
+	}
+	if sa, ok := sliceToAny(a); ok {
+		if sb, okb := sliceToAny(b); okb {
+			if len(sa) != len(sb) {
+				return false
+			}
+			for i := range sa {
+				if !qValEqual(sa[i], sb[i]) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// Flatten yields q followed by all descendant nodes/expressions in pre-order.
+func (q *QNode) Flatten() []any {
+	if q == nil {
+		return nil
+	}
+	out := []any{q}
+	for _, ch := range q.Children {
+		switch v := ch.(type) {
+		case *QNode:
+			out = append(out, v.Flatten()...)
+		case Predicate:
+			if qn, ok := v.Value.(*QNode); ok {
+				out = append(out, qn.Flatten()...)
+			} else if ex, ok := v.Value.(Expression); ok {
+				out = append(out, flattenExpr(ex)...)
+			}
+		case Expression:
+			out = append(out, flattenExpr(v)...)
+		default:
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func flattenExpr(e Expression) []any {
+	if e == nil {
+		return nil
+	}
+	out := []any{e}
+	if ew, ok := e.(*ExpressionWrapper); ok && ew.Item != nil {
+		if qn, isQ := ew.Item.(*QNode); isQ {
+			out = append(out, qn.Flatten()...)
+			return out
+		}
+	}
+	for _, src := range e.GetSourceExpressions() {
+		out = append(out, flattenExpr(src)...)
+	}
+	return out
+}
+
+// ReferencedBaseFields returns the set of top-level field names referenced in filters and expressions.
+func (q *QNode) ReferencedBaseFields() map[string]struct{} {
+	out := make(map[string]struct{})
+	if q == nil {
+		return out
+	}
+	for _, ch := range q.Children {
+		switch v := ch.(type) {
+		case *QNode:
+			for k := range v.ReferencedBaseFields() {
+				out[k] = struct{}{}
+			}
+		case Predicate:
+			parts := strings.Split(v.Path, LookupSep)
+			if len(parts) > 0 && parts[0] != "" {
+				out[parts[0]] = struct{}{}
+			}
+			collectExprBaseFields(v.Value, out)
+		case Expression:
+			collectExprBaseFields(v, out)
+		}
+	}
+	return out
+}
+
+func collectExprBaseFields(v any, out map[string]struct{}) {
+	switch x := v.(type) {
+	case *FExpr:
+		parts := strings.Split(x.Name, LookupSep)
+		if len(parts) > 0 && parts[0] != "" {
+			out[parts[0]] = struct{}{}
+		}
+	case *QNode:
+		for k := range x.ReferencedBaseFields() {
+			out[k] = struct{}{}
+		}
+	case *BuiltinLookup:
+		collectExprBaseFields(x.Lhs, out)
+		collectExprBaseFields(x.Rhs, out)
+	case *IsNullLookup:
+		collectExprBaseFields(x.Lhs, out)
+		collectExprBaseFields(x.Rhs, out)
+	case *InLookup:
+		collectExprBaseFields(x.Lhs, out)
+		collectExprBaseFields(x.Rhs, out)
+	case *RangeLookup:
+		collectExprBaseFields(x.Lhs, out)
+		collectExprBaseFields(x.Rhs, out)
+	case Expression:
+		for _, src := range x.GetSourceExpressions() {
+			collectExprBaseFields(src, out)
+		}
+	}
+}
+
+// ReplaceExpressions replaces field/F references using replacements (mirroring Django's Q.replace_expressions).
+func (q *QNode) ReplaceExpressions(replacements map[string]Expression) *QNode {
+	if q == nil {
+		return nil
+	}
+	cp := &QNode{
+		Connector: q.Connector,
+		Negated:   q.Negated,
+		Children:  make([]QItem, len(q.Children)),
+	}
+	for i, ch := range q.Children {
+		switch v := ch.(type) {
+		case *QNode:
+			cp.Children[i] = v.ReplaceExpressions(replacements)
+		case Predicate:
+			cp.Children[i] = replacePredicateExpr(v, replacements)
+		case Expression:
+			cp.Children[i] = replaceExprTree(v, replacements)
+		default:
+			cp.Children[i] = v
+		}
+	}
+	return cp
+}
+
+func replacePredicateExpr(p Predicate, replacements map[string]Expression) QItem {
+	parts := strings.Split(p.Path, LookupSep)
+	if len(parts) == 0 {
+		return p
+	}
+	repl, ok := replacements[parts[0]]
+	if !ok {
+		return Predicate{Path: p.Path, Value: replaceAnyExpr(p.Value, replacements)}
+	}
+	if valExpr, isVal := repl.(*Value); isVal && valExpr.Val == nil {
+		return p
+	}
+	rhs := replaceAnyExpr(p.Value, replacements)
+	lhs := repl.Clone()
+	rest := parts[1:]
+	// Walk transform chains until the final lookup (or exact if none).
+	lookupName := "exact"
+	if len(rest) > 0 {
+		for idx, seg := range rest {
+			if idx == len(rest)-1 {
+				if isKnownLookupNameForReplace(seg) {
+					lookupName = seg
+				} else if isKnownTransformNameForReplace(seg) {
+					lhs = NewTransform(seg, lhs)
+				} else {
+					return p
+				}
+			} else {
+				if isKnownTransformNameForReplace(seg) {
+					lhs = NewTransform(seg, lhs)
+				} else {
+					return p
+				}
+			}
+		}
+	}
+	if lookupName == "exact" && rhs == nil {
+		return newIsNullLookup(lhs, true)
+	}
+	if lookupName == "isnull" {
+		return newIsNullLookup(lhs, rhs)
+	}
+	if lookupName == "in" {
+		return newInLookup(lhs, rhs)
+	}
+	if lookupName == "range" {
+		return newRangeLookup(lhs, rhs)
+	}
+	return newBuiltinLookup(lookupName, lhs, rhs)
+}
+
+func isKnownTransformNameForReplace(name string) bool {
+	switch name {
+	case "year", "month", "day", "hour", "minute", "second",
+		"week", "week_day", "iso_week_day", "quarter", "iso_year",
+		"date", "time", "lower", "upper", "length", "trim":
+		return true
+	default:
+		return false
+	}
+}
+
+func isKnownLookupNameForReplace(name string) bool {
+	switch name {
+	case "exact", "iexact", "gt", "gte", "lt", "lte", "in", "range", "isnull",
+		"contains", "icontains", "startswith", "istartswith", "endswith", "iendswith",
+		"regex", "iregex":
+		return true
+	default:
+		return false
+	}
+}
+
+func replaceAnyExpr(v any, replacements map[string]Expression) any {
+	if expr, ok := v.(Expression); ok {
+		return replaceExprTree(expr, replacements)
+	}
+	if qn, ok := v.(*QNode); ok {
+		return qn.ReplaceExpressions(replacements)
+	}
+	return v
+}
+
+func replaceExprTree(e Expression, replacements map[string]Expression) Expression {
+	if e == nil {
+		return nil
+	}
+	if fe, ok := e.(*FExpr); ok {
+		if repl, found := replacements[fe.Name]; found {
+			return repl.Clone()
+		}
+		return fe.Clone()
+	}
+	if ew, ok := e.(*ExpressionWrapper); ok {
+		cp := *ew
+		if qn, isQ := ew.Item.(*QNode); isQ {
+			nq := qn.ReplaceExpressions(replacements)
+			cp.Item = nq
+			return &cp
+		}
+		if ew.Expr != nil {
+			re := replaceExprTree(ew.Expr, replacements)
+			cp.Expr = re
+			cp.Item = re
+		}
+		return &cp
+	}
+	cp := e.Clone()
+	srcs := cp.GetSourceExpressions()
+	if len(srcs) > 0 {
+		newSrcs := make([]Expression, len(srcs))
+		for i, s := range srcs {
+			newSrcs[i] = replaceExprTree(s, replacements)
+		}
+		cp.SetSourceExpressions(newSrcs)
+	}
+	return cp
+}
+
+// Check evaluates the QNode in-memory against the field values in against via a
+// model-less SELECT query, matching Django 5.2's Q.check().
+func (q *QNode) Check(ctx context.Context, db *conn.DB, against map[string]any) (bool, error) {
+	if q == nil {
+		return true, nil
+	}
+	if db == nil {
+		return false, dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for fieldName := range q.ReferencedBaseFields() {
+		if _, ok := against[fieldName]; !ok {
+			return false, dberr.NewFieldError(fmt.Sprintf("Cannot resolve keyword '%s' into field.", fieldName), nil)
+		}
+	}
+	replacements := make(map[string]Expression, len(against))
+	for k, v := range against {
+		if expr, ok := v.(Expression); ok {
+			replacements[k] = expr
+		} else {
+			replacements[k] = NewValue(v)
+		}
+	}
+	replaced := q.ReplaceExpressions(replacements)
+	query := NewQuery(nil)
+	query.AddAnnotation("_check", NewExpressionWrapper(replaced, NewBooleanField("")))
+
+	var matched bool
+	err := conn.Atomic(ctx, db, conn.AtomicOptions{}, func(txCtx context.Context) error {
+		b := db.Backend()
+		compiler := NewSQLCompiler(query, b)
+		sqlStr, args, err := compiler.AsSQL(true, true)
+		if err != nil {
+			return err
+		}
+		var raw any
+		if err := db.QueryRowContext(txCtx, sqlStr, args...).Scan(&raw); err != nil {
+			return db.TranslateError(err)
+		}
+		if raw == nil {
+			matched = false
+			return nil
+		}
+		switch v := raw.(type) {
+		case bool:
+			matched = v
+		case int64:
+			matched = v != 0
+		case int:
+			matched = v != 0
+		default:
+			matched = fmt.Sprint(v) == "true" || fmt.Sprint(v) == "1"
+		}
+		return nil
+	})
+	if err != nil {
+		var dbErr *dberr.DatabaseError
+		var opErr *dberr.OperationalError
+		if errors.As(err, &dbErr) || errors.As(err, &opErr) {
+			// Matching Django's Q.check(): database errors (e.g. RawSQL referencing an
+			// un-substituted column) log a warning and return true without poisoning db.
+			return true, nil
+		}
+		return false, err
+	}
+	return matched, nil
 }
 
 // --- Typed Codegen Field Handles ---

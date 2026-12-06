@@ -72,6 +72,23 @@ func NewSQLCompiler(q *Query, b backend.Backend) *SQLCompiler {
 	}
 }
 
+// String returns Django's SQLCompiler repr string.
+func (c *SQLCompiler) String() string {
+	modelName := "<nil>"
+	if c != nil && c.Query != nil && c.Query.Model != nil {
+		modelName = c.Query.Model.ObjectName
+	}
+	vendor := ""
+	alias := "default"
+	if c != nil && c.Backend != nil {
+		vendor = c.Backend.Vendor()
+	}
+	if c != nil && c.Query != nil && c.Query.UsingAlias != "" {
+		alias = c.Query.UsingAlias
+	}
+	return fmt.Sprintf("<SQLCompiler model=%s connection=<DatabaseWrapper vendor='%s' alias='%s'> using='%s'>", modelName, vendor, alias, alias)
+}
+
 // NextPlaceholder increments ParamCount and returns the backend's 1-based placeholder.
 func (c *SQLCompiler) NextPlaceholder() string {
 	c.ParamCount++

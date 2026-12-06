@@ -791,10 +791,38 @@ func (q *Query) SolveLookupType(arg string, summarize bool) (lookups []string, p
 	return []string{}, split, nil, nil
 }
 
+// GetFieldNamesFromOpts returns the set of field/relation query names on opts (or empty set if opts is nil).
+func GetFieldNamesFromOpts(opts *ModelMeta) map[string]struct{} {
+	out := make(map[string]struct{})
+	if opts == nil {
+		return out
+	}
+	for _, f := range opts.Fields {
+		if f != nil {
+			out[f.Name()] = struct{}{}
+		}
+	}
+	for _, rel := range opts.RelatedObjects {
+		if rel != nil && !rel.IsHidden() {
+			out[rel.QueryName()] = struct{}{}
+		}
+	}
+	return out
+}
+
 // NamesToPath walks names (e.g. ["author", "name"]) across ModelMeta relations.
 func (q *Query) NamesToPath(names []string, opts *ModelMeta, allowMany bool, failOnMissing bool) (path []PathInfo, finalField Field, targets []Field, rest []string, err error) {
+	if len(names) > 0 && q != nil {
+		if ann, ok := q.Annotations[names[0]]; ok && ann != nil {
+			outF, _ := ann.GetOutputField()
+			return nil, outF, []Field{outF}, names[1:], nil
+		}
+	}
 	if opts == nil {
-		return nil, nil, nil, nil, dberr.NewFieldError("Query has nil ModelMeta", nil)
+		if len(names) > 0 && failOnMissing {
+			return nil, nil, nil, nil, dberr.NewFieldError(fmt.Sprintf("Cannot resolve keyword '%s' into field.", names[0]), nil)
+		}
+		return nil, nil, nil, names, nil
 	}
 	curOpts := opts
 	var namesWithPath []NamePath
@@ -1641,6 +1669,27 @@ func (q *Query) AddQWithReuse(qObj *QNode, reuseAll bool) error {
 // AddFilter adds a single path=val filter to the WHERE clause.
 func (q *Query) AddFilter(path string, val any) error {
 	return q.AddQ(Q(Predicate{Path: path, Value: val}))
+}
+
+// BuildWhere builds a WhereNode for filterExpr without permitting joins (matching Django's Query.build_where).
+func (q *Query) BuildWhere(filterExpr QItem) (*WhereNode, error) {
+	if expr, ok := filterExpr.(Expression); ok && expr != nil {
+		if !expr.Conditional() {
+			return nil, dberr.NewFieldError("Cannot filter against a non-conditional expression.", nil)
+		}
+	}
+	clause, _, err := q.buildFilterItem(filterExpr, false, false, nil, false, false, false, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if clause != nil && len(clause.Children) == 1 {
+		switch ch := clause.Children[0].(type) {
+		case Lookup, *WhereNode, *Exists, *NegatedExpression, *RawSQL:
+		default:
+			clause.Children[0] = newBuiltinLookup("exact", ch, true)
+		}
+	}
+	return clause, nil
 }
 
 func (q *Query) buildFilterQ(
