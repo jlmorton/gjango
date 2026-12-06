@@ -305,9 +305,17 @@ func (f *intField) Clone() Field { cp := *f; return &cp }
 // AutoField represents Django's AutoField.
 type AutoField struct{ intField }
 
-// NewAutoField constructs an AutoField (automatically PrimaryKey: true, Blank: true).
+func withAutoDefaults() FieldOption {
+	return func(bf *BaseField) {
+		bf.PrimaryKey = true
+		bf.Blank = true
+		bf.Editable = false
+	}
+}
+
+// NewAutoField constructs an AutoField (automatically PrimaryKey: true, Blank: true, Editable: false).
 func NewAutoField(name string, opts ...FieldOption) *AutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank()}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{withAutoDefaults()}, opts...)...)
 	return &AutoField{intField{BaseField: bf, internalType: "AutoField", isAuto: true}}
 }
 func (f *AutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
@@ -318,7 +326,7 @@ type BigAutoField struct{ intField }
 
 // NewBigAutoField constructs a BigAutoField.
 func NewBigAutoField(name string, opts ...FieldOption) *BigAutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank()}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{withAutoDefaults()}, opts...)...)
 	return &BigAutoField{intField{BaseField: bf, internalType: "BigAutoField", isAuto: true}}
 }
 func (f *BigAutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
@@ -329,7 +337,7 @@ type SmallAutoField struct{ intField }
 
 // NewSmallAutoField constructs a SmallAutoField.
 func NewSmallAutoField(name string, opts ...FieldOption) *SmallAutoField {
-	bf := newBaseField(name, append([]FieldOption{WithPrimaryKey(), WithBlank()}, opts...)...)
+	bf := newBaseField(name, append([]FieldOption{withAutoDefaults()}, opts...)...)
 	return &SmallAutoField{intField{BaseField: bf, internalType: "SmallAutoField", isAuto: true}}
 }
 func (f *SmallAutoField) GetCol(alias string) *Col { return NewCol(alias, f, f) }
