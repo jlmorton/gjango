@@ -30,6 +30,26 @@ type NaturalKeyModel interface {
 	NaturalKey() ([]any, error)
 }
 
+// NaturalKeyDBModel can be implemented by models whose natural_key() needs DB access (e.g. via FK).
+type NaturalKeyDBModel interface {
+	NaturalKeyWithDB(ctx context.Context, db *conn.DB) ([]any, error)
+}
+
+func callNaturalKey(obj Model, ctx context.Context, db *conn.DB) ([]any, bool, error) {
+	if obj == nil {
+		return nil, false, nil
+	}
+	if nkDB, ok := obj.(NaturalKeyDBModel); ok {
+		vals, err := nkDB.NaturalKeyWithDB(ctx, db)
+		return vals, true, err
+	}
+	if nk, ok := obj.(NaturalKeyModel); ok {
+		vals, err := nk.NaturalKey()
+		return vals, true, err
+	}
+	return nil, false, nil
+}
+
 // SerializerImpl defines an abstract serializer/deserializer implementation registered by format name.
 type SerializerImpl interface {
 	Format() string
@@ -38,11 +58,16 @@ type SerializerImpl interface {
 	DeserializeFromReader(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error)
 }
 
+type StreamDeserializer interface {
+	DeserializeStreamFromReader(r io.Reader, cfg SerializerConfig, onObj func(*DeserializedObject) error) error
+}
+
 type funcSerializer struct {
-	format string
-	public bool
-	ser    func(w io.Writer, objs []Model, cfg SerializerConfig) error
-	deser  func(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error)
+	format      string
+	public      bool
+	ser         func(w io.Writer, objs []Model, cfg SerializerConfig) error
+	deser       func(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error)
+	streamDeser func(r io.Reader, cfg SerializerConfig, onObj func(*DeserializedObject) error) error
 }
 
 func (f *funcSerializer) Format() string { return f.format }
@@ -58,6 +83,21 @@ func (f *funcSerializer) DeserializeFromReader(r io.Reader, cfg SerializerConfig
 		return nil, dberr.NewSerializerDoesNotExistError(f.format, nil)
 	}
 	return f.deser(r, cfg)
+}
+func (f *funcSerializer) DeserializeStreamFromReader(r io.Reader, cfg SerializerConfig, onObj func(*DeserializedObject) error) error {
+	if f.streamDeser != nil {
+		return f.streamDeser(r, cfg, onObj)
+	}
+	objs, err := f.DeserializeFromReader(r, cfg)
+	if err != nil {
+		return err
+	}
+	for _, obj := range objs {
+		if err := onObj(obj); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // NewFuncSerializer wraps serialize/deserialize functions as a SerializerImpl.
@@ -85,9 +125,9 @@ func init() {
 }
 
 func registerBuiltinSerializers() {
-	serializerRegistry["json"] = NewFuncSerializer("json", true, serializeJSON, deserializeJSON)
-	serializerRegistry["jsonl"] = NewFuncSerializer("jsonl", true, serializeJSONL, deserializeJSONL)
-	serializerRegistry["xml"] = NewFuncSerializer("xml", true, serializeXML, deserializeXML)
+	serializerRegistry["json"] = &funcSerializer{format: "json", public: true, ser: serializeJSON, deser: deserializeJSON, streamDeser: deserializeJSONStream}
+	serializerRegistry["jsonl"] = &funcSerializer{format: "jsonl", public: true, ser: serializeJSONL, deser: deserializeJSONL, streamDeser: deserializeJSONLStream}
+	serializerRegistry["xml"] = &funcSerializer{format: "xml", public: true, ser: serializeXML, deser: deserializeXML, streamDeser: deserializeXMLStream}
 	serializerRegistry["python"] = NewFuncSerializer("python", false, nil, nil)
 }
 
@@ -458,6 +498,30 @@ func DeserializeFromReader(r io.Reader, format string, opts ...SerializerOption)
 	return impl.DeserializeFromReader(r, cfg)
 }
 
+// DeserializeStreamFromReader decodes serialized objects from r one at a time,
+// invoking onObj after each object is constructed so earlier objects can be saved
+// before subsequent objects resolve natural keys.
+func DeserializeStreamFromReader(r io.Reader, format string, onObj func(*DeserializedObject) error, opts ...SerializerOption) error {
+	impl, err := GetDeserializer(format)
+	if err != nil {
+		return err
+	}
+	cfg := buildSerializerConfig(opts)
+	if sd, ok := impl.(StreamDeserializer); ok {
+		return sd.DeserializeStreamFromReader(r, cfg, onObj)
+	}
+	objs, err := impl.DeserializeFromReader(r, cfg)
+	if err != nil {
+		return err
+	}
+	for _, obj := range objs {
+		if err := onObj(obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type orderedKV struct {
 	Key   string
 	Value any
@@ -491,19 +555,15 @@ func serializeFieldVal(obj Model, f Field, raw any, cfg SerializerConfig, isXML 
 			// Check cached object on state first (avoids superfluous queries).
 			if cached, okCached := obj.State().GetCachedField(f.Name()); okCached {
 				if targetObj, isModel := cached.(Model); isModel && !isNilModel(targetObj) {
-					if nk, okNK := targetObj.(NaturalKeyModel); okNK {
-						if keyVals, nkErr := nk.NaturalKey(); nkErr == nil {
-							return keyVals, false, nil
-						}
+					if keyVals, okNK, nkErr := callNaturalKey(targetObj, cfg.Context, cfg.DB); okNK && nkErr == nil {
+						return keyVals, false, nil
 					}
 				}
 			}
 			if cfg.DB != nil {
 				if target, qErr := NewQuerySet[Model](cfg.DB, fk.TargetMeta).Filter(KV{"pk": u}).First(cfg.Context); qErr == nil && target != nil {
-					if nk, okNK := target.(NaturalKeyModel); okNK {
-						if keyVals, nkErr := nk.NaturalKey(); nkErr == nil {
-							return keyVals, false, nil
-						}
+					if keyVals, okNK, nkErr := callNaturalKey(target, cfg.Context, cfg.DB); okNK && nkErr == nil {
+						return keyVals, false, nil
 					}
 				}
 			}
@@ -527,6 +587,9 @@ func serializeFieldVal(obj Model, f Field, raw any, cfg SerializerConfig, isXML 
 		}
 		if t.IsZero() {
 			return nil, true, nil
+		}
+		if !obj.State().Adding && !ActiveConfig().UseTZ && ActiveConfig().Location().String() == "UTC" && t.Location() == time.UTC {
+			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), types.NaiveLocation)
 		}
 		if isXML {
 			return formatDateTimeXML(t), false, nil
@@ -571,12 +634,22 @@ func serializeFieldVal(obj Model, f Field, raw any, cfg SerializerConfig, isXML 
 	return u, false, nil
 }
 
+func modelHasNaturalKey(m Model) bool {
+	if m == nil {
+		return false
+	}
+	if _, ok := m.(NaturalKeyModel); ok {
+		return true
+	}
+	_, ok := m.(NaturalKeyDBModel)
+	return ok
+}
+
 func targetMetaHasNaturalKey(meta *ModelMeta) bool {
 	if meta == nil || meta.New == nil {
 		return false
 	}
-	_, ok := meta.New().(NaturalKeyModel)
-	return ok
+	return modelHasNaturalKey(meta.New())
 }
 
 func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string, any, bool, []orderedKV, []orderedKV, error) {
@@ -591,6 +664,7 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 	}
 
 	hasPK := true
+	hasSavedPK := false
 	var pkVal any
 	pkField := concrete.PK
 	if pkField == nil {
@@ -606,6 +680,7 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 			pkVal = nil
 		} else {
 			pkVal = u
+			hasSavedPK = true
 		}
 		if cfg.UseNaturalPrimaryKeys {
 			hasParentLink := false
@@ -613,7 +688,7 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 				hasParentLink = true
 			}
 			if !hasParentLink {
-				if _, okNK := obj.(NaturalKeyModel); okNK {
+				if modelHasNaturalKey(obj) {
 					hasPK = false
 					pkVal = nil
 				}
@@ -653,7 +728,6 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 	}
 
 	var m2mFields []orderedKV
-	hasSavedPK := pkVal != nil
 	for _, m2m := range concrete.LocalManyToMany {
 		if m2m == nil {
 			continue
@@ -665,11 +739,9 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 			items := make([]any, 0, len(prefetched))
 			for _, relObj := range prefetched {
 				if cfg.UseNaturalForeignKeys {
-					if nk, okNK := relObj.(NaturalKeyModel); okNK {
-						if keyVals, nkErr := nk.NaturalKey(); nkErr == nil {
-							items = append(items, keyVals)
-							continue
-						}
+					if keyVals, okNK, nkErr := callNaturalKey(relObj, cfg.Context, cfg.DB); okNK && nkErr == nil {
+						items = append(items, keyVals)
+						continue
 					}
 				}
 				items = append(items, relObj.PK())
@@ -693,11 +765,9 @@ func extractModelDumpFields(obj Model, cfg SerializerConfig, isXML bool) (string
 			items := make([]any, 0, len(related))
 			for _, relObj := range related {
 				if cfg.UseNaturalForeignKeys {
-					if nk, okNK := relObj.(NaturalKeyModel); okNK {
-						if keyVals, nkErr := nk.NaturalKey(); nkErr == nil {
-							items = append(items, keyVals)
-							continue
-						}
+					if keyVals, okNK, nkErr := callNaturalKey(relObj, cfg.Context, cfg.DB); okNK && nkErr == nil {
+						items = append(items, keyVals)
+						continue
 					}
 				}
 				items = append(items, relObj.PK())
@@ -1040,7 +1110,7 @@ func serializeJSONL(w io.Writer, objs []Model, cfg SerializerConfig) error {
 	return nil
 }
 
-func deserializeJSON(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error) {
+func decodeJSONItems(r io.Reader) ([]map[string]any, error) {
 	rawBytes, err := io.ReadAll(r)
 	if err != nil {
 		return nil, dberr.NewDeserializationError("failed reading JSON", err)
@@ -1051,15 +1121,53 @@ func deserializeJSON(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, 
 	if err := dec.Decode(&items); err != nil {
 		return nil, dberr.NewDeserializationError("invalid JSON", err)
 	}
+	return items, nil
+}
+
+func deserializeJSON(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error) {
+	items, err := decodeJSONItems(r)
+	if err != nil {
+		return nil, err
+	}
 	return buildDeserializedObjects(items, cfg)
 }
 
+func deserializeJSONStream(r io.Reader, cfg SerializerConfig, onObj func(*DeserializedObject) error) error {
+	items, err := decodeJSONItems(r)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		d, skip, err := buildDeserializedObject(item, cfg)
+		if err != nil {
+			return err
+		}
+		if skip {
+			continue
+		}
+		if err := onObj(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func deserializeJSONL(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error) {
+	var out []*DeserializedObject
+	if err := deserializeJSONLStream(r, cfg, func(d *DeserializedObject) error {
+		out = append(out, d)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func deserializeJSONLStream(r io.Reader, cfg SerializerConfig, onObj func(*DeserializedObject) error) error {
 	rawBytes, err := io.ReadAll(r)
 	if err != nil {
-		return nil, dberr.NewDeserializationError("failed reading JSONL", err)
+		return dberr.NewDeserializationError("failed reading JSONL", err)
 	}
-	var items []map[string]any
 	for _, line := range strings.Split(string(rawBytes), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -1069,11 +1177,20 @@ func deserializeJSONL(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject,
 		dec.UseNumber()
 		var item map[string]any
 		if err := dec.Decode(&item); err != nil {
-			return nil, dberr.NewDeserializationError("invalid JSONL line", err)
+			return dberr.NewDeserializationError("invalid JSONL line", err)
 		}
-		items = append(items, item)
+		d, skip, err := buildDeserializedObject(item, cfg)
+		if err != nil {
+			return err
+		}
+		if skip {
+			continue
+		}
+		if err := onObj(d); err != nil {
+			return err
+		}
 	}
-	return buildDeserializedObjects(items, cfg)
+	return nil
 }
 
 func formatDeserValueRepr(val any) string {
@@ -1097,134 +1214,185 @@ func withDeserData(modelLabel string, pk any, fieldVal any, cause error) error {
 	return dberr.NewDeserializationError(msg, cause)
 }
 
+func syncParentLinkPKOnDeserialize(inst Model, meta *ModelMeta, pkVal any) {
+	if inst == nil || meta == nil || pkVal == nil {
+		return
+	}
+	for parent, link := range meta.Parents {
+		if parent == nil || link == nil || parent.PK == nil {
+			continue
+		}
+		if fk, ok := asFK(link); ok && fk.ParentLink {
+			if meta.PK != nil && meta.PK.Attname() == link.Attname() {
+				_ = inst.SetFieldValue(parent.PK.Attname(), pkVal)
+				syncParentLinkPKOnDeserialize(inst, parent, pkVal)
+			}
+		}
+	}
+}
+
 func buildDeserializedObjects(items []map[string]any, cfg SerializerConfig) ([]*DeserializedObject, error) {
 	out := make([]*DeserializedObject, 0, len(items))
 	for _, item := range items {
-		modelNameRaw, ok := item["model"]
-		if !ok {
-			return nil, dberr.NewDeserializationError("missing 'model' key", nil)
+		d, skip, err := buildDeserializedObject(item, cfg)
+		if err != nil {
+			return nil, err
 		}
-		modelLabel, ok := modelNameRaw.(string)
-		if !ok {
-			return nil, dberr.NewDeserializationError("invalid 'model' key", nil)
+		if skip {
+			continue
 		}
-		meta, ok := cfg.Registry.GetModelByLabel(modelLabel)
-		if !ok || meta == nil {
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func buildDeserializedObject(item map[string]any, cfg SerializerConfig) (*DeserializedObject, bool, error) {
+	modelNameRaw, ok := item["model"]
+	if !ok {
+		return nil, false, dberr.NewDeserializationError("missing 'model' key", nil)
+	}
+	modelLabel, ok := modelNameRaw.(string)
+	if !ok {
+		return nil, false, dberr.NewDeserializationError("invalid 'model' key", nil)
+	}
+	meta, ok := cfg.Registry.GetModelByLabel(modelLabel)
+	if !ok || meta == nil {
+		if cfg.IgnoreNonexistent {
+			return nil, true, nil
+		}
+		return nil, false, dberr.NewDeserializationError(fmt.Sprintf("Invalid model identifier: '%s'", modelLabel), nil)
+	}
+	if meta.New == nil {
+		return nil, false, dberr.NewDeserializationError(fmt.Sprintf("model %s has no constructor", modelLabel), nil)
+	}
+	inst := meta.New()
+	pkVal, hasPK := item["pk"]
+	if hasPK && meta.PK != nil && pkVal != nil {
+		convPK, cErr := convertDeserializedScalar(meta.PK, pkVal)
+		if cErr != nil {
+			return nil, false, withDeserData(modelLabel, pkVal, nil, cErr)
+		}
+		if err := inst.SetFieldValue(meta.PK.Attname(), convPK); err != nil {
+			return nil, false, withDeserData(modelLabel, pkVal, nil, err)
+		}
+		syncParentLinkPKOnDeserialize(inst, meta, convPK)
+	}
+
+	fieldsRaw, ok := item["fields"].(map[string]any)
+	if !ok {
+		return nil, false, dberr.NewDeserializationError("missing or invalid 'fields' object", nil)
+	}
+	m2mData := make(map[string][]any)
+	deferredFields := make(map[string]any)
+	for fieldName, val := range fieldsRaw {
+		if m2m := findM2MField(meta, fieldName); m2m != nil {
+			arr, ok := val.([]any)
+			if !ok {
+				return nil, false, withDeserData(modelLabel, pkVal, val, fmt.Errorf("M2M value for %s is not iterable", fieldName))
+			}
+			pks := make([]any, 0, len(arr))
+			deferred := false
+			for _, elem := range arr {
+				resolved, rErr := resolveDeserializedRelTarget(m2m.TargetMeta, elem, cfg)
+				if rErr != nil {
+					if cfg.HandleForwardReferences {
+						deferred = true
+						break
+					}
+					return nil, false, withDeserData(modelLabel, pkVal, elem, rErr)
+				}
+				if m2m.TargetMeta != nil && m2m.TargetMeta.PK != nil {
+					convElem, cErr := convertDeserializedScalar(m2m.TargetMeta.PK, resolved)
+					if cErr != nil {
+						return nil, false, withDeserData(modelLabel, pkVal, elem, cErr)
+					}
+					resolved = convElem
+				}
+				pks = append(pks, resolved)
+			}
+			if deferred {
+				deferredFields[fieldName] = val
+			} else {
+				m2mData[fieldName] = pks
+			}
+			continue
+		}
+
+		f, fErr := meta.GetField(fieldName)
+		if fErr != nil || f == nil {
 			if cfg.IgnoreNonexistent {
 				continue
 			}
-			return nil, dberr.NewDeserializationError(fmt.Sprintf("Invalid model identifier: '%s'", modelLabel), nil)
+			return nil, false, dberr.NewDeserializationError(fmt.Sprintf("%s has no field named '%s'", meta.Label(), fieldName), fErr)
 		}
-		if meta.New == nil {
-			return nil, dberr.NewDeserializationError(fmt.Sprintf("model %s has no constructor", modelLabel), nil)
-		}
-		inst := meta.New()
-		pkVal, hasPK := item["pk"]
-		if hasPK && meta.PK != nil && pkVal != nil {
-			convPK, cErr := convertDeserializedScalar(meta.PK, pkVal)
-			if cErr != nil {
-				return nil, withDeserData(modelLabel, pkVal, nil, cErr)
+		if fk, isFK := asFK(f); isFK {
+			if nt, isNT := val.(xmlNaturalOrText); isNT {
+				val = nt.naturals
 			}
-			if err := inst.SetFieldValue(meta.PK.Attname(), convPK); err != nil {
-				return nil, withDeserData(modelLabel, pkVal, nil, err)
+			if val == nil {
+				if err := inst.SetFieldValue(f.Attname(), nil); err != nil {
+					return nil, false, withDeserData(modelLabel, pkVal, val, err)
+				}
+				continue
 			}
-		}
-
-		fieldsRaw, ok := item["fields"].(map[string]any)
-		if !ok {
-			return nil, dberr.NewDeserializationError("missing or invalid 'fields' object", nil)
-		}
-		m2mData := make(map[string][]any)
-		deferredFields := make(map[string]any)
-		for fieldName, val := range fieldsRaw {
-			if m2m := findM2MField(meta, fieldName); m2m != nil {
-				arr, ok := val.([]any)
-				if !ok {
-					return nil, withDeserData(modelLabel, pkVal, val, fmt.Errorf("M2M value for %s is not iterable", fieldName))
-				}
-				pks := make([]any, 0, len(arr))
-				deferred := false
-				for _, elem := range arr {
-					resolved, rErr := resolveDeserializedRelTarget(m2m.TargetMeta, elem, cfg)
-					if rErr != nil {
-						if cfg.HandleForwardReferences {
-							deferred = true
-							break
-						}
-						return nil, withDeserData(modelLabel, pkVal, elem, rErr)
-					}
-					if m2m.TargetMeta != nil && m2m.TargetMeta.PK != nil {
-						convElem, cErr := convertDeserializedScalar(m2m.TargetMeta.PK, resolved)
-						if cErr != nil {
-							return nil, withDeserData(modelLabel, pkVal, elem, cErr)
-						}
-						resolved = convElem
-					}
-					pks = append(pks, resolved)
-				}
-				if deferred {
+			resolved, rErr := resolveDeserializedRelTarget(fk.TargetMeta, val, cfg)
+			if rErr != nil {
+				if cfg.HandleForwardReferences {
 					deferredFields[fieldName] = val
-				} else {
-					m2mData[fieldName] = pks
-				}
-				continue
-			}
-
-			f, fErr := meta.GetField(fieldName)
-			if fErr != nil || f == nil {
-				if cfg.IgnoreNonexistent {
 					continue
 				}
-				return nil, dberr.NewDeserializationError(fmt.Sprintf("%s has no field named '%s'", meta.Label(), fieldName), fErr)
+				return nil, false, withDeserData(modelLabel, pkVal, val, rErr)
 			}
-			if fk, isFK := asFK(f); isFK {
-				if val == nil {
-					if err := inst.SetFieldValue(f.Attname(), nil); err != nil {
-						return nil, withDeserData(modelLabel, pkVal, val, err)
-					}
-					continue
-				}
-				resolved, rErr := resolveDeserializedRelTarget(fk.TargetMeta, val, cfg)
-				if rErr != nil {
-					if cfg.HandleForwardReferences {
-						deferredFields[fieldName] = val
-						continue
-					}
-					return nil, withDeserData(modelLabel, pkVal, val, rErr)
-				}
-				convFK, cErr := convertDeserializedScalar(f, resolved)
-				if cErr != nil {
-					return nil, withDeserData(modelLabel, pkVal, val, cErr)
-				}
-				if err := inst.SetFieldValue(f.Attname(), convFK); err != nil {
-					return nil, withDeserData(modelLabel, pkVal, val, err)
-				}
-				continue
-			}
-
-			convVal, cErr := convertDeserializedScalar(f, val)
+			convFK, cErr := convertDeserializedScalar(f, resolved)
 			if cErr != nil {
-				return nil, withDeserData(modelLabel, pkVal, val, cErr)
+				return nil, false, withDeserData(modelLabel, pkVal, val, cErr)
 			}
-			if err := inst.SetFieldValue(f.Attname(), convVal); err != nil {
-				return nil, withDeserData(modelLabel, pkVal, val, err)
+			if err := inst.SetFieldValue(f.Attname(), convFK); err != nil {
+				return nil, false, withDeserData(modelLabel, pkVal, val, err)
 			}
+			continue
 		}
-		if len(m2mData) == 0 {
-			m2mData = nil
+		if nt, isNT := val.(xmlNaturalOrText); isNT {
+			val = nt.text
 		}
-		if len(deferredFields) == 0 {
-			deferredFields = nil
+
+		convVal, cErr := convertDeserializedScalar(f, val)
+		if cErr != nil {
+			return nil, false, withDeserData(modelLabel, pkVal, val, cErr)
 		}
-		out = append(out, &DeserializedObject{
-			Object:         inst,
-			M2MData:        m2mData,
-			DeferredFields: deferredFields,
-			RawFields:      fieldsRaw,
-			Registry:       cfg.Registry,
-		})
+		if err := inst.SetFieldValue(f.Attname(), convVal); err != nil {
+			return nil, false, withDeserData(modelLabel, pkVal, val, err)
+		}
 	}
-	return out, nil
+
+	// Match Django serializers.base.build_instance: if PK was omitted/nil and the
+	// model supports natural keys, try resolving an existing row via get_by_natural_key.
+	if (!hasPK || pkVal == nil) && meta.PK != nil && meta.GetByNaturalKeyFunc != nil && cfg.DB != nil {
+		if nkArgs, okNK, nkErr := callNaturalKey(inst, cfg.Context, cfg.DB); okNK && nkErr == nil {
+			if existing, gErr := meta.GetByNaturalKeyFunc(cfg.Context, cfg.DB, nkArgs...); gErr == nil && existing != nil {
+				if existingPK := existing.PK(); existingPK != nil {
+					if convPK, cErr := convertDeserializedScalar(meta.PK, existingPK); cErr == nil {
+						_ = inst.SetFieldValue(meta.PK.Attname(), convPK)
+						syncParentLinkPKOnDeserialize(inst, meta, convPK)
+					}
+				}
+			}
+		}
+	}
+
+	if len(m2mData) == 0 {
+		m2mData = nil
+	}
+	if len(deferredFields) == 0 {
+		deferredFields = nil
+	}
+	return &DeserializedObject{
+		Object:         inst,
+		M2MData:        m2mData,
+		DeferredFields: deferredFields,
+		RawFields:      fieldsRaw,
+		Registry:       cfg.Registry,
+	}, false, nil
 }
 
 func findM2MField(meta *ModelMeta, name string) *ManyToManyField {
@@ -1518,6 +1686,39 @@ func serializeXML(w io.Writer, objs []Model, cfg SerializerConfig) error {
 }
 
 func deserializeXML(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, error) {
+	items, err := decodeXMLItems(r)
+	if err != nil {
+		return nil, err
+	}
+	return buildDeserializedObjects(items, cfg)
+}
+
+func deserializeXMLStream(r io.Reader, cfg SerializerConfig, onObj func(*DeserializedObject) error) error {
+	items, err := decodeXMLItems(r)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		d, skip, err := buildDeserializedObject(item, cfg)
+		if err != nil {
+			return err
+		}
+		if skip {
+			continue
+		}
+		if err := onObj(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type xmlNaturalOrText struct {
+	text     string
+	naturals []any
+}
+
+func decodeXMLItems(r io.Reader) ([]map[string]any, error) {
 	dec := xml.NewDecoder(r)
 	type xmlObjectNode struct {
 		PK       string
@@ -1618,7 +1819,8 @@ func deserializeXML(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, e
 						if err := dec.DecodeElement(&natText, &v); err != nil {
 							return nil, dberr.NewDeserializationError("invalid natural XML element", err)
 						}
-						fn.Naturals = append(fn.Naturals, natText)
+						textBuf.WriteString(natText)
+						fn.Naturals = append(fn.Naturals, strings.TrimSpace(natText))
 					case "object":
 						var objNode xmlObjectNode
 						for _, a := range v.Attr {
@@ -1639,7 +1841,7 @@ func deserializeXML(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, e
 								if err := dec.DecodeElement(&natText, &ose); err != nil {
 									return nil, dberr.NewDeserializationError("invalid M2M natural XML", err)
 								}
-								objNode.Naturals = append(objNode.Naturals, natText)
+								objNode.Naturals = append(objNode.Naturals, strings.TrimSpace(natText))
 							}
 						}
 						fn.Objects = append(fn.Objects, objNode)
@@ -1647,7 +1849,7 @@ func deserializeXML(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, e
 				}
 			}
 		doneField:
-			fn.Text = textBuf.String()
+			fn.Text = strings.TrimSpace(textBuf.String())
 			mo.Fields = append(mo.Fields, fn)
 		}
 		parsed = append(parsed, mo)
@@ -1689,12 +1891,131 @@ func deserializeXML(r io.Reader, cfg SerializerConfig) ([]*DeserializedObject, e
 				for i, ns := range fn.Naturals {
 					nat[i] = ns
 				}
-				fmap[fn.Name] = nat
+				fmap[fn.Name] = xmlNaturalOrText{
+					text:     fn.Text,
+					naturals: nat,
+				}
 				continue
 			}
 			fmap[fn.Name] = fn.Text
 		}
 		items = append(items, rec)
 	}
-	return buildDeserializedObjects(items, cfg)
+	return items, nil
+}
+
+// AppModelGroup pairs an app label with an optional list of models for SortDependencies.
+// When Models is nil, all registered non-abstract models for AppLabel are included.
+type AppModelGroup struct {
+	AppLabel string
+	Models   []*ModelMeta
+}
+
+func modelsForApp(reg *Registry, appLabel string) []*ModelMeta {
+	var out []*ModelMeta
+	for _, m := range reg.AllModels() {
+		if m != nil && m.AppLabel == appLabel && !m.Abstract && !m.AutoCreated {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// SortDependencies orders models so that any model defining natural keys is serialized
+// before models depending on it, matching django.core.serializers.sort_dependencies.
+func SortDependencies(reg *Registry, groups []AppModelGroup, allowCycles bool) ([]*ModelMeta, error) {
+	if reg == nil {
+		reg = DefaultRegistry
+	}
+	type modelDep struct {
+		model *ModelMeta
+		deps  []*ModelMeta
+	}
+	var modelDependencies []modelDep
+	models := make(map[*ModelMeta]bool)
+
+	for _, g := range groups {
+		modelList := g.Models
+		if modelList == nil {
+			modelList = modelsForApp(reg, g.AppLabel)
+		}
+		for _, model := range modelList {
+			if model == nil {
+				continue
+			}
+			models[model] = true
+			var deps []*ModelMeta
+			if targetMetaHasNaturalKey(model) {
+				for _, depLabel := range model.NaturalKeyDependencies {
+					if depMeta, ok := reg.GetModelByLabel(depLabel); ok && depMeta != nil {
+						deps = append(deps, depMeta)
+					}
+				}
+			}
+			for _, f := range model.Fields {
+				if fk, ok := asFK(f); ok && fk.TargetMeta != nil {
+					if targetMetaHasNaturalKey(fk.TargetMeta) && fk.TargetMeta != model {
+						deps = append(deps, fk.TargetMeta)
+					}
+				}
+			}
+			for _, m2m := range model.ManyToMany {
+				if m2m != nil && m2m.RemoteRel != nil && m2m.RemoteRel.Through != nil && m2m.RemoteRel.Through.AutoCreated && m2m.TargetMeta != nil {
+					if targetMetaHasNaturalKey(m2m.TargetMeta) && m2m.TargetMeta != model {
+						deps = append(deps, m2m.TargetMeta)
+					}
+				}
+			}
+			modelDependencies = append(modelDependencies, modelDep{model: model, deps: deps})
+		}
+	}
+
+	// Reverse modelDependencies to match Python's model_dependencies.reverse() + pop().
+	for i, j := 0, len(modelDependencies)-1; i < j; i, j = i+1, j-1 {
+		modelDependencies[i], modelDependencies[j] = modelDependencies[j], modelDependencies[i]
+	}
+
+	var modelList []*ModelMeta
+	inModelList := make(map[*ModelMeta]bool)
+	for len(modelDependencies) > 0 {
+		var skipped []modelDep
+		changed := false
+		for len(modelDependencies) > 0 {
+			last := modelDependencies[len(modelDependencies)-1]
+			modelDependencies = modelDependencies[:len(modelDependencies)-1]
+			satisfied := true
+			for _, d := range last.deps {
+				if models[d] && !inModelList[d] {
+					satisfied = false
+					break
+				}
+			}
+			if satisfied {
+				modelList = append(modelList, last.model)
+				inModelList[last.model] = true
+				changed = true
+			} else {
+				skipped = append(skipped, last)
+			}
+		}
+		if !changed {
+			if allowCycles {
+				last := skipped[len(skipped)-1]
+				skipped = skipped[:len(skipped)-1]
+				modelList = append(modelList, last.model)
+				inModelList[last.model] = true
+			} else {
+				sort.Slice(skipped, func(i, j int) bool {
+					return skipped[i].model.ObjectName < skipped[j].model.ObjectName
+				})
+				labels := make([]string, len(skipped))
+				for i, s := range skipped {
+					labels[i] = s.model.Label()
+				}
+				return nil, fmt.Errorf("Can't resolve dependencies for %s in serialized app list.", strings.Join(labels, ", "))
+			}
+		}
+		modelDependencies = skipped
+	}
+	return modelList, nil
 }

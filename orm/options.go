@@ -177,6 +177,7 @@ type ModelMeta struct {
 	DefaultManagerFilter   func(*QuerySet[Model]) *QuerySet[Model]
 	BaseManagerUsesDefault bool
 	GetByNaturalKeyFunc    func(ctx context.Context, db *conn.DB, args ...any) (Model, error)
+	NaturalKeyDependencies []string
 
 	ConcreteModel *ModelMeta
 	ProxyForModel *ModelMeta

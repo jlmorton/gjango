@@ -801,7 +801,7 @@ func (m *ManyRelatedManager) WithManagerFilter(fn func(*QuerySet[Model]) *QueryS
 // GetQuerySet returns a QuerySet[Model] scoped to related target objects,
 // reusing PrefetchedObjectsCache if already prefetched (0 extra SQL queries).
 func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
-	qs := buildRelatedManagerTargetQS(m.db, m.targetModel, m.mgrCfg)
+	qs := buildRelatedManagerTargetQS(m.db, m.targetModel, m.mgrCfg).nextIsSticky().Filter(m.coreFilters)
 	if m.mgrCfg.managerFilter == nil && !m.mgrCfg.isBase {
 		if cached, ok := m.instance.State().Prefetched(m.prefetchCacheName); ok {
 			qs.resultCache = append([]Model(nil), cached...)
@@ -810,7 +810,7 @@ func (m *ManyRelatedManager) GetQuerySet() *QuerySet[Model] {
 			return qs
 		}
 	}
-	return qs.nextIsSticky().Filter(m.coreFilters)
+	return qs
 }
 
 func (m *ManyRelatedManager) All() *QuerySet[Model]                  { return m.GetQuerySet() }

@@ -44,6 +44,14 @@ func newContentTypeMeta() *ModelMeta {
 			m.State().Adding = true
 			return m
 		},
+		GetByNaturalKeyFunc: func(ctx context.Context, db *conn.DB, args ...any) (Model, error) {
+			if len(args) != 2 {
+				return nil, fmt.Errorf("expected 2 args for ContentType natural key, got %d", len(args))
+			}
+			appLabel := fmt.Sprint(args[0])
+			modelName := fmt.Sprint(args[1])
+			return NewQuerySet[*ContentType](db, meta).Get(ctx, KV{"app_label": appLabel, "model": modelName})
+		},
 	}
 	meta.Normalize()
 	return meta
