@@ -42,6 +42,7 @@ type Query struct {
 	AnnotationMask     map[string]bool
 	ExtraSelect        map[string]ExtraSelectItem
 	ExtraSelectOrder   []string
+	ExtraTables        []string
 	ExtraOrderBy       []string
 	Select             []Expression
 	DefaultCols        bool
@@ -161,6 +162,7 @@ func (q *Query) Clone() *Query {
 		cp.ExtraSelect[k] = ExtraSelectItem{SQL: v.SQL, Params: append([]any(nil), v.Params...)}
 	}
 	cp.ExtraSelectOrder = append([]string(nil), q.ExtraSelectOrder...)
+	cp.ExtraTables = append([]string(nil), q.ExtraTables...)
 	cp.ExtraOrderBy = append([]string(nil), q.ExtraOrderBy...)
 	cp.Select = make([]Expression, len(q.Select))
 	for i, s := range q.Select {
@@ -665,6 +667,11 @@ func (q *Query) Combine(rhs *Query, conn types.Connector) error {
 			q.ExtraSelectOrder = append(q.ExtraSelectOrder, k)
 		}
 		q.ExtraSelect[k] = rhsClone.ExtraSelect[k]
+	}
+	for _, tbl := range rhsClone.ExtraTables {
+		if !containsString(q.ExtraTables, tbl) {
+			q.ExtraTables = append(q.ExtraTables, tbl)
+		}
 	}
 
 	if len(rhsClone.OrderBy) > 0 {

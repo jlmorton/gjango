@@ -1591,8 +1591,12 @@ func (r *RawSQL) Conditional() bool {
 	return r.OutputField != nil && r.OutputField.InternalType() == "BooleanField"
 }
 
-func (r *RawSQL) AsSQL(_ *SQLCompiler, _ backend.Backend) (string, []any, error) {
-	return fmt.Sprintf("(%s)", r.SQL), append([]any(nil), r.Params...), nil
+func (r *RawSQL) AsSQL(compiler *SQLCompiler, _ backend.Backend) (string, []any, error) {
+	sqlStr := r.SQL
+	if compiler != nil && len(r.Params) > 0 {
+		sqlStr = compiler.RewriteOperationPlaceholders(sqlStr, len(r.Params))
+	}
+	return fmt.Sprintf("(%s)", sqlStr), append([]any(nil), r.Params...), nil
 }
 
 func (r *RawSQL) RelabeledClone(map[string]string) Expression { return r.Clone() }

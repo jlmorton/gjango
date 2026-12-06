@@ -816,9 +816,14 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if matchedAnnTransform {
 				continue
 			}
-			if _, ok := q.ExtraSelect[fieldPath]; ok {
+			if es, ok := q.ExtraSelect[fieldPath]; ok {
 				qn := c.Backend.Operations().QuoteName
-				ob := NewOrderBy(NewRawSQL(qn(fieldPath), nil), desc)
+				var ob *OrderBy
+				if q.ValuesMode && !containsString(q.ValuesSelect, fieldPath) && !q.Distinct {
+					ob = NewOrderBy(NewRawSQL(es.SQL, es.Params), desc)
+				} else {
+					ob = NewOrderBy(NewRawSQL(qn(fieldPath), nil), desc)
+				}
 				sqlStr, params, err := probe.Compile(ob)
 				if err != nil {
 					return nil, err
@@ -1414,6 +1419,7 @@ func (c *SQLCompiler) GetFromClause() ([]string, []any, error) {
 	var result []string
 	var params []any
 	q := c.Query
+	activeTables := make(map[string]struct{}, len(q.AliasOrder))
 	for _, alias := range q.AliasOrder {
 		if q.AliasRefcount[alias] <= 0 {
 			continue
@@ -1422,12 +1428,26 @@ func (c *SQLCompiler) GetFromClause() ([]string, []any, error) {
 		if !ok {
 			continue
 		}
+		activeTables[entry.GetTableName()] = struct{}{}
 		sqlStr, p, err := entry.AsSQL(c, c.Backend)
 		if err != nil {
 			return nil, nil, err
 		}
 		result = append(result, sqlStr)
 		params = append(params, p...)
+	}
+	for _, tbl := range q.ExtraTables {
+		if tbl == "" {
+			continue
+		}
+		if _, exists := activeTables[tbl]; exists {
+			continue
+		}
+		qn := tbl
+		if c.Backend != nil {
+			qn = c.Backend.Operations().QuoteName(tbl)
+		}
+		result = append(result, ", "+qn)
 	}
 	return result, params, nil
 }
@@ -1543,6 +1563,32 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		params = append(params, exprParams...)
 	}
 	c.recordSelectParams = false
+	if q.Distinct && len(q.DistinctFields) == 0 && q.ValuesMode && len(q.ExtraSelect) > 0 && len(orderBy) > 0 {
+		qn := c.Backend.Operations().QuoteName
+		selectedNames := make(map[string]struct{}, len(q.ValuesSelect))
+		for _, vs := range q.ValuesSelect {
+			selectedNames[vs] = struct{}{}
+		}
+		for _, rawOrd := range q.OrderBy {
+			s, ok := rawOrd.(string)
+			if !ok {
+				continue
+			}
+			name := strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
+			if _, already := selectedNames[name]; already {
+				continue
+			}
+			if es, ok := q.ExtraSelect[name]; ok {
+				esSQL, esParams, err := c.Compile(NewRawSQL(es.SQL, es.Params))
+				if err != nil {
+					return "", nil, err
+				}
+				selectSQLs = append(selectSQLs, fmt.Sprintf("%s AS %s", esSQL, qn(name)))
+				params = append(params, esParams...)
+				selectedNames[name] = struct{}{}
+			}
+		}
+	}
 
 	var result []string
 	result = append(result, "SELECT")

@@ -793,52 +793,80 @@ func (qs *QuerySet[T]) Offset(n int64) *QuerySet[T] {
 	return qs.Slice(n, -1)
 }
 
-// ExtraWithOrderBy adds raw SQL select expressions and extra order_by items (matching Django's QuerySet.extra(select=..., order_by=...)).
-func (qs *QuerySet[T]) ExtraWithOrderBy(selectMap map[string]string, orderBy []string, params ...any) *QuerySet[T] {
-	cp := qs.Extra(selectMap, params...)
+// ExtraArgs configures QuerySet.ExtraOpts (matching Django's QuerySet.extra(select=..., where=..., params=..., tables=..., order_by=..., select_params=...)).
+type ExtraArgs struct {
+	Select       map[string]string
+	SelectParams []any
+	Where        []string
+	Params       []any
+	Tables       []string
+	OrderBy      []string
+}
+
+// ExtraOpts applies full Django extra() clauses to the QuerySet.
+func (qs *QuerySet[T]) ExtraOpts(opts ExtraArgs) *QuerySet[T] {
+	cp := qs.clone()
 	if cp.err != nil {
 		return cp
 	}
-	if len(orderBy) > 0 {
-		cp.query.ExtraOrderBy = append([]string(nil), orderBy...)
+	if len(opts.Select) > 0 {
+		keys := make([]string, 0, len(opts.Select))
+		for k := range opts.Select {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		paramIdx := 0
+		for _, k := range keys {
+			sqlExpr := opts.Select[k]
+			nPh := strings.Count(sqlExpr, "?")
+			var itemParams []any
+			if nPh > 0 && paramIdx+nPh <= len(opts.SelectParams) {
+				itemParams = append([]any(nil), opts.SelectParams[paramIdx:paramIdx+nPh]...)
+				paramIdx += nPh
+			}
+			if _, exists := cp.query.ExtraSelect[k]; !exists {
+				cp.query.ExtraSelectOrder = append(cp.query.ExtraSelectOrder, k)
+			}
+			cp.query.ExtraSelect[k] = ExtraSelectItem{
+				SQL:    sqlExpr,
+				Params: itemParams,
+			}
+		}
+	}
+	if len(opts.Where) > 0 {
+		cp.query.Where.Add(&ExtraWhere{
+			SQLs:   append([]string(nil), opts.Where...),
+			Params: append([]any(nil), opts.Params...),
+		}, types.AND)
+	}
+	for _, tbl := range opts.Tables {
+		if tbl != "" && !containsString(cp.query.ExtraTables, tbl) {
+			cp.query.ExtraTables = append(cp.query.ExtraTables, tbl)
+		}
+	}
+	if len(opts.OrderBy) > 0 {
+		cp.query.ExtraOrderBy = append([]string(nil), opts.OrderBy...)
 	}
 	return cp
+}
+
+// ExtraWithOrderBy adds raw SQL select expressions and extra order_by items (matching Django's QuerySet.extra(select=..., order_by=...)).
+func (qs *QuerySet[T]) ExtraWithOrderBy(selectMap map[string]string, orderBy []string, params ...any) *QuerySet[T] {
+	return qs.ExtraOpts(ExtraArgs{
+		Select:       selectMap,
+		SelectParams: params,
+		OrderBy:      orderBy,
+	})
 }
 
 // Extra adds raw SQL select expressions to the QuerySet (matching Django's QuerySet.extra(select=...)).
 // For model queries, keys that are valid identifiers are stored on ModelState.Extra; non-identifier keys
 // (such as names with dashes) are ignored on model instances but remain selectable via ValuesQuery/ValuesListQuery.
 func (qs *QuerySet[T]) Extra(selectMap map[string]string, params ...any) *QuerySet[T] {
-	cp := qs.clone()
-	if cp.err != nil {
-		return cp
-	}
-	if len(selectMap) == 0 {
-		return cp
-	}
-	keys := make([]string, 0, len(selectMap))
-	for k := range selectMap {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	paramIdx := 0
-	for _, k := range keys {
-		sqlExpr := selectMap[k]
-		nPh := strings.Count(sqlExpr, "?")
-		var itemParams []any
-		if nPh > 0 && paramIdx+nPh <= len(params) {
-			itemParams = append([]any(nil), params[paramIdx:paramIdx+nPh]...)
-			paramIdx += nPh
-		}
-		if _, exists := cp.query.ExtraSelect[k]; !exists {
-			cp.query.ExtraSelectOrder = append(cp.query.ExtraSelectOrder, k)
-		}
-		cp.query.ExtraSelect[k] = ExtraSelectItem{
-			SQL:    sqlExpr,
-			Params: itemParams,
-		}
-	}
-	return cp
+	return qs.ExtraOpts(ExtraArgs{
+		Select:       selectMap,
+		SelectParams: params,
+	})
 }
 
 // Using selects a database connection alias for execution (looking up via attached Connections if configured).
@@ -3298,14 +3326,16 @@ func (qs *QuerySet[T]) Raw(rawSQL string, params ...any) *RawQuerySet[T] {
 
 // ValuesQuerySet is a chainable QuerySet variant returning maps, value tuples, or flat slices.
 type ValuesQuerySet struct {
-	base   *QuerySet[Model]
-	fields []string
+	base           *QuerySet[Model]
+	fields         []string
+	explicitFields bool
 }
 
 func newValuesQuerySet(base *QuerySet[Model], fields ...string) *ValuesQuerySet {
 	v := &ValuesQuerySet{
-		base:   base,
-		fields: append([]string(nil), fields...),
+		base:           base,
+		fields:         append([]string(nil), fields...),
+		explicitFields: len(fields) > 0,
 	}
 	if v.base.err != nil {
 		return v
@@ -3407,8 +3437,9 @@ func isValidExtraIdent(s string) bool {
 
 func (v *ValuesQuerySet) clone() *ValuesQuerySet {
 	return &ValuesQuerySet{
-		base:   v.base.clone(),
-		fields: append([]string(nil), v.fields...),
+		base:           v.base.clone(),
+		fields:         append([]string(nil), v.fields...),
+		explicitFields: v.explicitFields,
 	}
 }
 
@@ -3539,6 +3570,7 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 		}
 	}
 	cp.fields = append([]string(nil), fields...)
+	cp.explicitFields = len(fields) > 0
 	if cp.base.err == nil {
 		if err := cp.maskAnnotationsForValues(fields); err != nil {
 			cp.base.err = err
@@ -3549,6 +3581,23 @@ func (v *ValuesQuerySet) ValuesQuery(fields ...string) *ValuesQuerySet {
 		}
 	}
 	return cp
+}
+func (v *ValuesQuerySet) ExtraOpts(opts ExtraArgs) *ValuesQuerySet {
+	cp := v.clone()
+	cp.base = cp.base.ExtraOpts(opts)
+	if !cp.explicitFields && cp.base.err == nil {
+		cp.fields = nil
+		if err := cp.applyFields(); err != nil {
+			cp.base.err = err
+		}
+	}
+	return cp
+}
+func (v *ValuesQuerySet) Extra(selectMap map[string]string, params ...any) *ValuesQuerySet {
+	return v.ExtraOpts(ExtraArgs{
+		Select:       selectMap,
+		SelectParams: params,
+	})
 }
 func (v *ValuesQuerySet) Alias(aliases map[string]Expression) *ValuesQuerySet {
 	cp := v.clone()
@@ -3614,10 +3663,16 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 	}
 	defer rows.Close()
 
+	sqlCols, _ := rows.Columns()
+	scanCols := len(compiler.Select)
+	if len(sqlCols) > scanCols {
+		scanCols = len(sqlCols)
+	}
+
 	var result [][]any
 	for rows.Next() {
-		vals := make([]any, len(compiler.Select))
-		ptrs := make([]any, len(compiler.Select))
+		vals := make([]any, scanCols)
+		ptrs := make([]any, scanCols)
 		for i := range vals {
 			ptrs[i] = &vals[i]
 		}
@@ -3640,7 +3695,7 @@ func (v *ValuesQuerySet) executeSelect(ctx context.Context) ([]string, [][]any, 
 				}
 			}
 		}
-		result = append(result, vals)
+		result = append(result, vals[:len(compiler.Select)])
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, db.TranslateError(err)
