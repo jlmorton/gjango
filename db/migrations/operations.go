@@ -520,10 +520,57 @@ func (op *CreateModel) Reduce(other Operation, appLabel string) ReduceResult {
 				Managers: append([]string(nil), op.Managers...),
 			}}}
 		}
+	case *RenameIndex:
+		if nameLower == strings.ToLower(o.ModelName) {
+			opts := op.Options.Clone()
+			if len(o.OldFields) > 0 {
+				opts.Indexes = append(opts.Indexes, IndexState{
+					Name:   o.NewName,
+					Fields: append([]string(nil), o.OldFields...),
+				})
+				targetKey := togetherKey(o.OldFields)
+				keptIT := make([][]string, 0, len(opts.IndexTogether))
+				for _, it := range opts.IndexTogether {
+					if togetherKey(it) != targetKey {
+						keptIT = append(keptIT, it)
+					}
+				}
+				opts.IndexTogether = keptIT
+			} else {
+				for i := range opts.Indexes {
+					if opts.Indexes[i].Name == o.OldName {
+						opts.Indexes[i].Name = o.NewName
+					}
+				}
+			}
+			return ReduceResult{Reduced: true, Ops: []Operation{&CreateModel{
+				Name:     op.Name,
+				Fields:   cloneFields(op.Fields),
+				Options:  opts,
+				Bases:    append([]string(nil), op.Bases...),
+				Managers: append([]string(nil), op.Managers...),
+			}}}
+		}
 	case *AddConstraint:
 		if nameLower == strings.ToLower(o.ModelName) {
 			opts := op.Options.Clone()
 			opts.Constraints = append(opts.Constraints, o.Constraint.Clone())
+			return ReduceResult{Reduced: true, Ops: []Operation{&CreateModel{
+				Name:     op.Name,
+				Fields:   cloneFields(op.Fields),
+				Options:  opts,
+				Bases:    append([]string(nil), op.Bases...),
+				Managers: append([]string(nil), op.Managers...),
+			}}}
+		}
+	case *AlterConstraint:
+		if nameLower == strings.ToLower(o.ModelName) {
+			opts := op.Options.Clone()
+			for i := range opts.Constraints {
+				if opts.Constraints[i].Name == o.Name {
+					opts.Constraints[i] = o.Constraint.Clone()
+				}
+			}
 			return ReduceResult{Reduced: true, Ops: []Operation{&CreateModel{
 				Name:     op.Name,
 				Fields:   cloneFields(op.Fields),
