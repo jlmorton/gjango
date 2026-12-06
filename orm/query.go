@@ -298,6 +298,17 @@ func (q *Query) Join(join *Join, reuse map[string]struct{}) string {
 	alias, _ := q.TableAlias(join.TableName, true, join.FilteredRelation)
 	j := *join
 	j.TableAlias = alias
+	if j.JoinType != "" {
+		parentLouter := false
+		if j.ParentAlias != "" {
+			if pEntry, ok := q.AliasMap[j.ParentAlias]; ok && pEntry.GetJoinType() == types.LOUTER {
+				parentLouter = true
+			}
+		}
+		if parentLouter || j.Nullable {
+			j.JoinType = types.LOUTER
+		}
+	}
 	if j.FilteredRelation != nil && j.FilteredRelation.Condition != nil {
 		// Resolve extra condition on join
 		cond, _, err := q.buildFilterQ(j.FilteredRelation.Condition, false, false, nil, false, true, true, false, false)
@@ -1631,7 +1642,13 @@ func (q *Query) TrimStart(namesWithPath []NamePath) (string, bool) {
 			}
 			q.AliasOrder = newOrder
 			q.BaseTable = childAlias
-			if len(firstStep.TargetFields) > 0 {
+			if firstStep.JoinField != nil {
+				pairs := firstStep.JoinField.GetJoiningFields(!firstStep.Direct)
+				if len(pairs) > 0 && pairs[0][1] != nil {
+					q.Select = []Expression{pairs[0][1].GetCol(childAlias)}
+					q.DefaultCols = false
+				}
+			} else if len(firstStep.TargetFields) > 0 {
 				q.Select = []Expression{firstStep.TargetFields[0].GetCol(childAlias)}
 				q.DefaultCols = false
 			}
