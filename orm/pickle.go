@@ -2110,6 +2110,9 @@ func decodeExpr(pe *pickleExpr, db *conn.DB, reg *Registry) Expression {
 		for _, se := range pe.Expressions {
 			exprs = append(exprs, decodeExpr(se, db, reg))
 		}
+		if kind, ok := pe.Extra["_trunc_kind"]; ok && pe.Function == "TRUNC" && len(exprs) > 0 {
+			return newDateTruncFunc(exprs[0], kind, pe.Extra["_trunc_datetime"] == "true", pe.Extra["_trunc_tz"])
+		}
 		return &Func{
 			BaseExpression:    BaseExpression{OutputField: outF},
 			Function:          pe.Function,

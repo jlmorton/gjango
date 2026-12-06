@@ -354,6 +354,7 @@ func (qs *QuerySet[T]) ModelMeta() *ModelMeta        { return qs.meta }
 func (qs *QuerySet[T]) RawQuery() *Query             { return qs.query }
 func (qs *QuerySet[T]) DB() *conn.DB                 { db, _ := qs.resolveDB(); return db }
 func (qs *QuerySet[T]) Err() error                   { return qs.err }
+func (qs *QuerySet[T]) HasResultCache() bool         { return qs != nil && qs.hasResultCache }
 func (qs *QuerySet[T]) PrefetchLookups() []*PrefetchSpec { return qs.prefetchLookups }
 func (qs *QuerySet[T]) CloneAny() AnyQuerySet        { return qs.clone() }
 func (qs *QuerySet[T]) FilterAny(args ...any) AnyQuerySet {
@@ -939,6 +940,10 @@ func (qs *QuerySet[T]) ExtraOpts(opts ExtraArgs) *QuerySet[T] {
 	}
 	if err := cp.checkNotCombined("extra"); err != nil {
 		cp.err = err
+		return cp
+	}
+	if !cp.query.CanFilter() {
+		cp.err = dberr.NewFieldError("Cannot change a query once a slice has been taken.", nil)
 		return cp
 	}
 	if len(opts.Select) > 0 {
@@ -2248,6 +2253,28 @@ func (qs *QuerySet[T]) prepareDatetimesQuery(field, kind, order string, tz *time
 		return nil, nil, err
 	}
 	return db, dq, nil
+}
+
+// DatesQuery returns a lazy ValuesQuerySet configured to select distinct truncated dates.
+func (qs *QuerySet[T]) DatesQuery(field, kind, order string) *ValuesQuerySet {
+	db, dq, err := qs.prepareDatesQuery(field, kind, order)
+	if err != nil {
+		base := qs.clone().toModelQS()
+		base.err = err
+		return &ValuesQuerySet{base: base, fields: []string{"datefield"}}
+	}
+	return NewValuesQuerySetFromQuery(db, dq)
+}
+
+// DatetimesQuery returns a lazy ValuesQuerySet configured to select distinct truncated datetimes.
+func (qs *QuerySet[T]) DatetimesQuery(field, kind, order string, tz *time.Location) *ValuesQuerySet {
+	db, dq, err := qs.prepareDatetimesQuery(field, kind, order, tz)
+	if err != nil {
+		base := qs.clone().toModelQS()
+		base.err = err
+		return &ValuesQuerySet{base: base, fields: []string{"datefield"}}
+	}
+	return NewValuesQuerySetFromQuery(db, dq)
 }
 
 // Dates returns distinct truncated types.Date values for field, ordered by order ("ASC" or "DESC").

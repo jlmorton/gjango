@@ -1602,6 +1602,17 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		return "", nil, dberr.ErrEmptyResultSet
 	}
 
+	q.GetInitialAlias()
+	refcountsBefore := make(map[string]int, len(q.AliasRefcount))
+	for a, cnt := range q.AliasRefcount {
+		refcountsBefore[a] = cnt
+	}
+	defer func() {
+		for a := range q.AliasRefcount {
+			q.AliasRefcount[a] = refcountsBefore[a]
+		}
+	}()
+
 	selItems, orderBy, groupBy, err := c.PreSQLSetup(withColAliases)
 	if err != nil {
 		return "", nil, err

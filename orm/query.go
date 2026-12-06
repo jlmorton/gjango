@@ -701,7 +701,11 @@ func (q *Query) Combine(rhs *Query, conn types.Connector) error {
 		if len(changeMap) > 0 {
 			w = w.RelabeledClone(changeMap).(*WhereNode)
 		}
-		q.Where.Add(w, conn)
+		if conn == types.OR && (len(q.Where.Children) == 0 || len(w.Children) == 0) {
+			q.Where = NewWhereNode()
+		} else {
+			q.Where.Add(w, conn)
+		}
 	}
 
 	for _, k := range rhsClone.AnnotationOrder {
@@ -2921,25 +2925,24 @@ func (q *Query) Datetimes(fieldName, kind, order string, tz *time.Location) (*Qu
 	return q.datesQuery(fieldName, kind, order, true, tz)
 }
 
-func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *time.Location) (*Query, error) {
-	dq := q.Clone()
-	dq.ClearSelectClause()
-	dq.ClearOrdering(true, true)
-	dq.Distinct = true
-
-	truncFunc := &Func{
-		BaseExpression: BaseExpression{OutputField: NewDateField("")},
-		Function:       "TRUNC",
-		Expressions:    []Expression{F(fieldName)},
-	}
+func newDateTruncFunc(expr Expression, kind string, isDatetime bool, tzName string) *Func {
+	outField := Field(NewDateField(""))
 	if isDatetime {
-		truncFunc.OutputField = NewDateTimeField("")
+		outField = NewDateTimeField("")
 	}
-	tzName := ""
-	if tz != nil {
-		tzName = tz.String()
-	} else if dq.Config != nil {
-		tzName = dq.Config.TZName()
+	dtStr := "false"
+	if isDatetime {
+		dtStr = "true"
+	}
+	truncFunc := &Func{
+		BaseExpression: BaseExpression{OutputField: outField},
+		Function:       "TRUNC",
+		Expressions:    []Expression{expr},
+		Extra: map[string]string{
+			"_trunc_kind":     kind,
+			"_trunc_tz":       tzName,
+			"_trunc_datetime": dtStr,
+		},
 	}
 	truncFunc.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 		innerSQL, innerParams, err := compiler.Compile(fn.Expressions[0])
@@ -2959,6 +2962,22 @@ func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *t
 		outSQL = compiler.RewriteOperationPlaceholders(outSQL, len(outParams)-len(innerParams))
 		return outSQL, outParams, nil
 	}
+	return truncFunc
+}
+
+func (q *Query) datesQuery(fieldName, kind, order string, isDatetime bool, tz *time.Location) (*Query, error) {
+	dq := q.Clone()
+	dq.ClearSelectClause()
+	dq.ClearOrdering(true, true)
+	dq.Distinct = true
+
+	tzName := ""
+	if tz != nil {
+		tzName = tz.String()
+	} else if dq.Config != nil {
+		tzName = dq.Config.TZName()
+	}
+	truncFunc := newDateTruncFunc(F(fieldName), kind, isDatetime, tzName)
 
 	if err := dq.AddAnnotation("datefield", truncFunc); err != nil {
 		return nil, err

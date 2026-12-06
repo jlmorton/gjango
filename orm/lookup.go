@@ -413,6 +413,9 @@ func prepareSubqueryForLookup(lookupName string, subq *Query, outer *Query) (*Su
 		}
 	}
 	cloned := subq.Clone()
+	if lookupName == "in" && !cloned.IsSliced() && len(cloned.DistinctFields) == 0 && !cloned.SelectForUpdate {
+		cloned.ClearOrdering(true, true)
+	}
 	if (lookupName == "exact" || lookupName == "in") && cloned.DefaultCols && !cloned.ValuesMode && len(cloned.Select) == 0 {
 		if cloned.Model != nil && cloned.Model.PK != nil {
 			cloned.Select = []Expression{cloned.Model.PK.GetCol(cloned.GetInitialAlias())}
@@ -2592,6 +2595,9 @@ func (l *TupleLookup) validateAndPrep(outer *Query) {
 		}
 		// l.Name == "in"
 		cloned := subq.Clone()
+		if !cloned.IsSliced() && len(cloned.DistinctFields) == 0 && !cloned.SelectForUpdate {
+			cloned.ClearOrdering(true, true)
+		}
 		if l.FromRelation && !cloned.ValuesMode && cloned.DefaultCols && len(cloned.Select) == 0 &&
 			l.TargetMeta != nil && cloned.Model != nil &&
 			cloned.Model.GetConcreteModel() == l.TargetMeta.GetConcreteModel() && len(l.TargetFields) == nLHS {
