@@ -1,5 +1,7 @@
 package migrations
 
+import "fmt"
+
 // MigrationOptimizer optimizes a sequence of migration Operations by iteratively
 // applying pairwise Operation.Reduce rules until convergence, matching Django 5.2's
 // django.db.migrations.optimizer.MigrationOptimizer.
@@ -11,6 +13,14 @@ type MigrationOptimizer struct {
 // NewMigrationOptimizer constructs a MigrationOptimizer.
 func NewMigrationOptimizer() *MigrationOptimizer {
 	return &MigrationOptimizer{}
+}
+
+// OptimizeChecked validates appLabel (must be non-empty) and optimizes operations.
+func (o *MigrationOptimizer) OptimizeChecked(operations []Operation, appLabel string) ([]Operation, error) {
+	if appLabel == "" {
+		return nil, fmt.Errorf("app_label must be a str")
+	}
+	return o.Optimize(operations, appLabel), nil
 }
 
 // Optimize iteratively reduces operations for appLabel until no further reductions apply.
