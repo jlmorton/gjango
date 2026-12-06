@@ -974,7 +974,7 @@ func newJSONKeyTransform(key string, expr any, asText bool) *Transform {
 			}
 			ph := compiler.NextPlaceholder()
 			if num, err := strconv.Atoi(keys[0]); err == nil {
-				return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, num), nil
+				return fmt.Sprintf("(%s %s %s::integer)", lhsSQL, op, ph), append(params, num), nil
 			}
 			return fmt.Sprintf("(%s %s %s)", lhsSQL, op, ph), append(params, keys[0]), nil
 		}
