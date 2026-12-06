@@ -2,6 +2,7 @@ package orm
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/jlmorton/gjango/db/backend"
@@ -9,10 +10,22 @@ import (
 )
 
 func argToExpr(a any) Expression {
-	if s, ok := a.(string); ok {
-		return F(s)
+	switch v := a.(type) {
+	case string:
+		return F(v)
+	case Expression:
+		return v
+	case *Query:
+		return NewSubquery(v)
+	case interface{ RawQuery() *Query }:
+		sq := NewSubquery(v.RawQuery())
+		if errP, ok := v.(interface{ Err() error }); ok && errP.Err() != nil {
+			sq.Query = nil
+		}
+		return sq
+	default:
+		return asExpression(a)
 	}
-	return asExpression(a)
 }
 
 func argsToExprs(args ...any) []Expression {
@@ -60,18 +73,29 @@ func Length(expr any) *Func {
 
 // Abs returns a SQL ABS(expr) function expression.
 func Abs(expr any) *Func {
-	f := NewFunc("ABS", expr)
-	f.OutputField = NewIntegerField("")
-	return f
+	return NewFunc("ABS", expr)
 }
 
 // Coalesce returns a SQL COALESCE(expr1, expr2, ...) function expression.
 func Coalesce(exprs ...any) *Func {
-	f := NewFunc("COALESCE", exprs...)
+	f := &Func{
+		Function:    "COALESCE",
+		Template:    "%(function)s(%(expressions)s)",
+		ArgJoiner:   ", ",
+		Expressions: argsToExprs(exprs...),
+	}
 	if len(exprs) < 2 {
 		f.Err = dberr.NewFieldError("Coalesce must take at least two expressions", nil)
 	}
 	return f
+}
+
+func isTextLikeInternalType(t string) bool {
+	switch t {
+	case "CharField", "TextField", "SlugField", "EmailField", "URLField", "FileField", "FilePathField":
+		return true
+	}
+	return false
 }
 
 // Concat returns a string concatenation expression (COALESCE(x, '') || ... on SQLite/PG, CONCAT_WS('', ...) on MySQL).
@@ -82,20 +106,31 @@ func Concat(exprs ...any) *Func {
 	}
 	f.OutputField = NewTextField("")
 	if len(exprs) < 2 {
-		f.Err = dberr.NewFieldError("Concat requires at least 2 expressions", nil)
+		f.Err = dberr.NewFieldError("Concat must take at least two expressions", nil)
 	}
 	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 		if len(fn.Expressions) < 2 {
-			return "", nil, dberr.NewFieldError("Concat requires at least 2 expressions", nil)
+			return "", nil, dberr.NewFieldError("Concat must take at least two expressions", nil)
 		}
 		var parts []string
 		var params []any
 		for _, e := range fn.Expressions {
-			s, p, err := compiler.Compile(e)
+			s, p, err := compileFuncArg(compiler, e)
 			if err != nil {
 				return "", nil, err
 			}
 			params = append(params, p...)
+			if b != nil && b.Vendor() == "postgresql" {
+				isText := false
+				if e != nil {
+					if of, ferr := e.GetOutputField(); ferr == nil && of != nil && isTextLikeInternalType(of.InternalType()) {
+						isText = true
+					}
+				}
+				if !isText {
+					s = fmt.Sprintf("(%s)::text", s)
+				}
+			}
 			if b != nil && (b.Vendor() == "sqlite" || b.Vendor() == "postgresql") {
 				parts = append(parts, fmt.Sprintf("COALESCE(%s, '')", s))
 			} else {
@@ -167,9 +202,7 @@ func RTrim(expr any) *Func {
 
 // Mod returns a SQL MOD(lhs, rhs) function expression.
 func Mod(lhs, rhs any) *Func {
-	f := NewFunc("MOD", lhs, rhs)
-	f.OutputField = NewIntegerField("")
-	return f
+	return newFixDecimalNumericMathFunc("MOD", lhs, rhs)
 }
 
 // Cast returns a SQL CAST(expr AS dbType) function expression.
@@ -188,6 +221,23 @@ func Cast(expr any, outputField Field) *Func {
 			return "", nil, err
 		}
 		dbType := outputField.DBType(b)
+		if b != nil {
+			switch b.Vendor() {
+			case "sqlite":
+				switch dbType {
+				case "datetime":
+					ph := compiler.NextPlaceholder()
+					return fmt.Sprintf("strftime(%s, %s)", ph, innerSQL), append([]any{"%Y-%m-%d %H:%M:%f"}, params...), nil
+				case "time":
+					ph := compiler.NextPlaceholder()
+					return fmt.Sprintf("strftime(%s, %s)", ph, innerSQL), append([]any{"%H:%M:%f"}, params...), nil
+				case "date":
+					return fmt.Sprintf("date(%s)", innerSQL), params, nil
+				}
+			case "postgresql":
+				return fmt.Sprintf("(%s)::%s", innerSQL, dbType), params, nil
+			}
+		}
 		return b.Operations().CastSQL(innerSQL, dbType), params, nil
 	}
 	return f
@@ -200,10 +250,64 @@ func Now() *Func {
 		Function:       "CURRENT_TIMESTAMP",
 	}
 	f.CustomSQL = func(fn *Func, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-		if b != nil && b.Vendor() == "postgresql" {
-			return "STATEMENT_TIMESTAMP()", nil, nil
+		if b != nil {
+			switch b.Vendor() {
+			case "postgresql":
+				return "STATEMENT_TIMESTAMP()", nil, nil
+			case "sqlite":
+				return "STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')", nil, nil
+			case "mysql":
+				return "CURRENT_TIMESTAMP(6)", nil, nil
+			}
 		}
 		return "CURRENT_TIMESTAMP", nil, nil
 	}
 	return f
+}
+
+// Equal reports whether two Func expressions have the same function, output field, and arguments.
+func (f *Func) Equal(other any) bool {
+	o, ok := other.(*Func)
+	if !ok || o == nil {
+		return f == nil
+	}
+	if f == nil {
+		return false
+	}
+	if f.Function != o.Function || f.Template != o.Template || f.ArgJoiner != o.ArgJoiner {
+		return false
+	}
+	if len(f.Expressions) != len(o.Expressions) {
+		return false
+	}
+	of1, _ := f.GetOutputField()
+	of2, _ := o.GetOutputField()
+	if (of1 == nil) != (of2 == nil) {
+		return false
+	}
+	if of1 != nil && of1.InternalType() != of2.InternalType() {
+		return false
+	}
+	for i := range f.Expressions {
+		a, b := f.Expressions[i], o.Expressions[i]
+		if eq, ok := a.(interface{ Equal(any) bool }); ok {
+			if !eq.Equal(b) {
+				return false
+			}
+			continue
+		}
+		if fa, okA := a.(*FExpr); okA {
+			if fb, okB := b.(*FExpr); okB {
+				if fa.Name != fb.Name {
+					return false
+				}
+				continue
+			}
+			return false
+		}
+		if !reflect.DeepEqual(a, b) {
+			return false
+		}
+	}
+	return true
 }

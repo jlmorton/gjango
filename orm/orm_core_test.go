@@ -973,7 +973,7 @@ func TestJoinPromoterSubqueriesLookupsDatesAndConstraints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("qRand AsSQL failed: %v", err)
 	}
-	if !strings.Contains(randSQL, "ORDER BY RAND()") || !strings.Contains(randSQL, "CAST(") || !strings.Contains(randSQL, "CURRENT_TIMESTAMP") {
+	if !strings.Contains(randSQL, "ORDER BY RAND()") || !strings.Contains(randSQL, "CAST(") || !strings.Contains(randSQL, "STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')") {
 		t.Fatalf("unexpected qRand SQL: %s", randSQL)
 	}
 	if rows, err := db.QueryContext(ctx, randSQL, randArgs...); err != nil {

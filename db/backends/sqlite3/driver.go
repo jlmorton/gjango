@@ -539,6 +539,9 @@ func typecastTime(v any) (types.Time, bool) {
 }
 
 func splitTznameDelta(tzname string) (string, string, string) {
+	if _, err := loadLocation(tzname); err == nil {
+		return tzname, "", ""
+	}
 	for _, sign := range []string{"+", "-"} {
 		if idx := strings.LastIndex(tzname, sign); idx >= 0 {
 			name := tzname[:idx]

@@ -1169,6 +1169,56 @@ func resolveFieldTransform(lhs Expression, field Field, name string) (TransformC
 	return transformRegistryLookup(name)
 }
 
+func collectBilateralTransforms(lhs Expression) []*Transform {
+	var list []*Transform
+	cur := lhs
+	for cur != nil {
+		tr, ok := cur.(*Transform)
+		if !ok {
+			break
+		}
+		if tr.Bilateral {
+			list = append(list, tr)
+		}
+		cur = tr.Lhs
+	}
+	// Reverse so innermost bilateral transform is applied first.
+	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
+		list[i], list[j] = list[j], list[i]
+	}
+	return list
+}
+
+func applyBilateralTransforms(bilateral []*Transform, rhs any, lookupName string) any {
+	if len(bilateral) == 0 || rhs == nil || isRHSQueryOrExpr(rhs) {
+		return rhs
+	}
+	wrap := func(expr Expression) Expression {
+		for _, tr := range bilateral {
+			cp := tr.Clone().(*Transform)
+			cp.SetSourceExpressions([]Expression{expr})
+			expr = cp
+		}
+		return expr
+	}
+	if lookupName == "in" {
+		if items, ok := sliceToAny(rhs); ok {
+			out := make([]any, len(items))
+			for i, it := range items {
+				if it == nil {
+					out[i] = nil
+				} else if expr, isExpr := it.(Expression); isExpr {
+					out[i] = wrap(expr)
+				} else {
+					out[i] = wrap(asExpression(it))
+				}
+			}
+			return out
+		}
+	}
+	return wrap(asExpression(rhs))
+}
+
 func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, error) {
 	if len(lookups) == 0 {
 		lookups = []string{"exact"}
@@ -1193,6 +1243,7 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 		} else if okSub {
 			rhs = sqRhs
 		}
+		rhs = applyBilateralTransforms(collectBilateralTransforms(curLHS), rhs, lookupName)
 		l := ctor(curLHS, rhs)
 		if rhs == nil {
 			if lookupName == "exact" || lookupName == "iexact" {
@@ -1216,6 +1267,7 @@ func (q *Query) buildLookup(lookups []string, lhs Expression, rhs any) (Lookup, 
 		if rhs == nil {
 			return newIsNullLookup(curLHS, true), nil
 		}
+		rhs = applyBilateralTransforms(collectBilateralTransforms(curLHS), rhs, "exact")
 		ctor, _ := resolveFieldLookup(curLHS, nil, "exact")
 		return ctor(curLHS, rhs), nil
 	}

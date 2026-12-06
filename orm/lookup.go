@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/dberr"
@@ -556,6 +557,10 @@ func (l *BuiltinLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string,
 		return fmt.Sprintf("%s IS NULL", lhsSQL), params, nil
 	}
 
+	if sqlStr, params, handled, err := l.tryYearLookupSQL(compiler, b); handled {
+		return sqlStr, params, err
+	}
+
 	lhsSQL, params, err := l.processLHS(compiler, b)
 	if err != nil {
 		return "", nil, err
@@ -578,6 +583,137 @@ func (l *BuiltinLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string,
 	}
 	params = append(params, rhsParams...)
 	return l.formatOpSQL(b, lhsSQL, rhsSQL, false), params, nil
+}
+
+func firstMondayOfISOYear(year int, loc *time.Location) time.Time {
+	jan4 := time.Date(year, time.January, 4, 0, 0, 0, 0, loc)
+	isoWD := int(jan4.Weekday())
+	if isoWD == 0 {
+		isoWD = 7
+	}
+	return jan4.AddDate(0, 0, -(isoWD - 1))
+}
+
+func toIntYear(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case int32:
+		return int(x), true
+	case int16:
+		return int(x), true
+	case int8:
+		return int(x), true
+	case uint:
+		return int(x), true
+	case uint64:
+		return int(x), true
+	case uint32:
+		return int(x), true
+	}
+	return 0, false
+}
+
+func (l *BuiltinLookup) tryYearLookupSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, bool, error) {
+	if l.RhsIsExpr || l.Rhs == nil {
+		return "", nil, false, nil
+	}
+	tr, ok := l.Lhs.(*Transform)
+	if !ok || tr == nil || tr.Lhs == nil {
+		return "", nil, false, nil
+	}
+	if tr.LookupName != "year" && tr.LookupName != "iso_year" {
+		return "", nil, false, nil
+	}
+	switch l.Name {
+	case "exact", "gt", "gte", "lt", "lte":
+	default:
+		return "", nil, false, nil
+	}
+	yearVal, ok := toIntYear(l.Rhs)
+	if !ok {
+		return "", nil, false, nil
+	}
+	outField, err := tr.Lhs.GetOutputField()
+	if err != nil || outField == nil {
+		return "", nil, false, nil
+	}
+	internalType := outField.InternalType()
+	if internalType != "DateField" && internalType != "DateTimeField" {
+		return "", nil, false, nil
+	}
+
+	loc := time.UTC
+	if tr.TZName != "" {
+		if loaded, lerr := time.LoadLocation(tr.TZName); lerr == nil {
+			loc = loaded
+		}
+	}
+
+	var startVal, finishVal any
+	if internalType == "DateField" {
+		if tr.LookupName == "year" {
+			startVal = types.Date{Year: yearVal, Month: time.January, Day: 1}
+			finishVal = types.Date{Year: yearVal, Month: time.December, Day: 31}
+		} else {
+			isoStart := firstMondayOfISOYear(yearVal, time.UTC)
+			isoFinish := firstMondayOfISOYear(yearVal+1, time.UTC).AddDate(0, 0, -1)
+			startVal = types.DateFromTime(isoStart)
+			finishVal = types.DateFromTime(isoFinish)
+		}
+	} else {
+		var startDT, finishDT time.Time
+		if tr.LookupName == "year" {
+			startDT = time.Date(yearVal, time.January, 1, 0, 0, 0, 0, loc)
+			finishDT = time.Date(yearVal, time.December, 31, 23, 59, 59, 999999000, loc)
+		} else {
+			startDT = firstMondayOfISOYear(yearVal, loc)
+			finishDay := firstMondayOfISOYear(yearVal+1, loc).AddDate(0, 0, -1)
+			finishDT = time.Date(finishDay.Year(), finishDay.Month(), finishDay.Day(), 23, 59, 59, 999999000, loc)
+		}
+		startVal = startDT.UTC()
+		finishVal = finishDT.UTC()
+	}
+
+	startPrep, err := outField.GetDBPrepValue(startVal, b, false)
+	if err != nil {
+		return "", nil, true, err
+	}
+	finishPrep, err := outField.GetDBPrepValue(finishVal, b, false)
+	if err != nil {
+		return "", nil, true, err
+	}
+
+	lhsSQL, params, err := compiler.Compile(tr.Lhs)
+	if err != nil {
+		return "", nil, true, err
+	}
+	switch l.Name {
+	case "exact":
+		ph1 := compiler.NextPlaceholder()
+		ph2 := compiler.NextPlaceholder()
+		params = append(params, startPrep, finishPrep)
+		return fmt.Sprintf("%s BETWEEN %s AND %s", lhsSQL, ph1, ph2), params, true, nil
+	case "gt":
+		ph := compiler.NextPlaceholder()
+		params = append(params, finishPrep)
+		return fmt.Sprintf("%s > %s", lhsSQL, ph), params, true, nil
+	case "gte":
+		ph := compiler.NextPlaceholder()
+		params = append(params, startPrep)
+		return fmt.Sprintf("%s >= %s", lhsSQL, ph), params, true, nil
+	case "lt":
+		ph := compiler.NextPlaceholder()
+		params = append(params, startPrep)
+		return fmt.Sprintf("%s < %s", lhsSQL, ph), params, true, nil
+	case "lte":
+		ph := compiler.NextPlaceholder()
+		params = append(params, finishPrep)
+		return fmt.Sprintf("%s <= %s", lhsSQL, ph), params, true, nil
+	}
+	return "", nil, false, nil
 }
 
 func (l *BuiltinLookup) formatOpSQL(b backend.Backend, lhsSQL, rhsSQL string, rhsIsExpr bool) string {
@@ -1044,7 +1180,9 @@ type Transform struct {
 	TZName             string
 	Template           string
 	IsJSONKeyTransform bool
+	Bilateral          bool
 	CustomSQL          func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error)
+	ResolveOutputField func(t *Transform) (Field, error)
 }
 
 // NewJSONKeyTransform constructs a JSON key/index extraction transform on lhs.
@@ -1077,6 +1215,15 @@ func NewTransform(lookupName string, lhs Expression) *Transform {
 	}
 }
 
+func (t *Transform) GetOutputField() (Field, error) {
+	if t.OutputField != nil {
+		return t.OutputField, nil
+	}
+	if t.ResolveOutputField != nil {
+		return t.ResolveOutputField(t)
+	}
+	return nil, nil
+}
 func (t *Transform) GetSourceExpressions() []Expression { return []Expression{t.Lhs} }
 func (t *Transform) SetSourceExpressions(exprs []Expression) {
 	if len(exprs) > 0 {
