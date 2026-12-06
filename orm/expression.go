@@ -3,7 +3,9 @@ package orm
 import (
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -269,6 +271,9 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 		case float32, float64:
 			ph += "::double precision"
 		}
+	}
+	if !v.ForSave && b != nil && b.Vendor() == "sqlite" && outField != nil && outField.InternalType() == "DecimalField" {
+		ph = fmt.Sprintf("(CAST(%s AS NUMERIC))", ph)
 	}
 	return ph, []any{val}, nil
 }
@@ -788,14 +793,32 @@ type When struct {
 	Condition QItem
 	CondExpr  Expression
 	Then      Expression
+	Err       error
 }
 
 // NewWhen constructs a When branch.
 func NewWhen(condition QItem, thenVal any) *When {
-	return &When{
+	w := &When{
 		Condition: condition,
 		Then:      asExpression(thenVal),
 	}
+	switch c := condition.(type) {
+	case nil:
+		w.Err = dberr.NewFieldError("When() supports a Q object, a boolean expression, or lookups as a condition.", nil)
+	case *QNode:
+		if c == nil || (!c.Negated && len(c.Children) == 0) {
+			w.Err = dberr.NewFieldError("An empty Q() can't be used as a When() condition.", nil)
+		}
+	case KV:
+		if len(c) == 0 {
+			w.Err = dberr.NewFieldError("An empty Q() can't be used as a When() condition.", nil)
+		}
+	case Expression:
+		if !c.Conditional() {
+			w.Err = dberr.NewFieldError("When() supports a Q object, a boolean expression, or lookups as a condition.", nil)
+		}
+	}
+	return w
 }
 
 func (w *When) GetSourceExpressions() []Expression {
@@ -814,6 +837,9 @@ func (w *When) IsSummary() bool                { return anySourceIsSummary(w.Get
 func (w *When) GetGroupByCols() []*Col         { return collectGroupByCols(w.GetSourceExpressions()) }
 
 func (w *When) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	if w.Err != nil {
+		return nil, w.Err
+	}
 	cp := *w
 	switch cond := w.Condition.(type) {
 	case *QNode:
@@ -1022,7 +1048,13 @@ func (c *Case) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, e
 		params = append(params, defParams...)
 	}
 	sb.WriteString(" END")
-	return sb.String(), params, nil
+	sqlOut := sb.String()
+	if b != nil && b.Vendor() == "sqlite" {
+		if outF, err := c.GetOutputField(); err == nil && outF != nil && outF.InternalType() == "DecimalField" {
+			sqlOut = fmt.Sprintf("(CAST(%s AS NUMERIC))", sqlOut)
+		}
+	}
+	return sqlOut, params, nil
 }
 
 func (c *Case) RelabeledClone(changeMap map[string]string) Expression {
@@ -1047,6 +1079,115 @@ func (c *Case) Clone() Expression {
 		cp.Default = c.Default.Clone()
 	}
 	return &cp
+}
+
+func (c *Case) Add(rhs any) *CombinedExpression { return NewCombinedExpression(c, "+", asExpression(rhs)) }
+func (c *Case) Sub(rhs any) *CombinedExpression { return NewCombinedExpression(c, "-", asExpression(rhs)) }
+func (c *Case) Mul(rhs any) *CombinedExpression { return NewCombinedExpression(c, "*", asExpression(rhs)) }
+func (c *Case) Div(rhs any) *CombinedExpression { return NewCombinedExpression(c, "/", asExpression(rhs)) }
+func (c *Case) Mod(rhs any) *CombinedExpression { return NewCombinedExpression(c, "%%", asExpression(rhs)) }
+
+func hashQItem(h io.Writer, item QItem) {
+	switch v := item.(type) {
+	case nil:
+		_, _ = fmt.Fprint(h, "nil")
+	case *QNode:
+		if v == nil {
+			_, _ = fmt.Fprint(h, "Q(nil)")
+			return
+		}
+		_, _ = fmt.Fprintf(h, "Q(%s,%v,[", v.Connector, v.Negated)
+		for i, ch := range v.Children {
+			if i > 0 {
+				_, _ = fmt.Fprint(h, ",")
+			}
+			hashQItem(h, ch)
+		}
+		_, _ = fmt.Fprint(h, "])")
+	case KV:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		_, _ = fmt.Fprint(h, "KV{")
+		for i, k := range keys {
+			if i > 0 {
+				_, _ = fmt.Fprint(h, ",")
+			}
+			_, _ = fmt.Fprintf(h, "%s=", k)
+			hashAnyVal(h, v[k])
+		}
+		_, _ = fmt.Fprint(h, "}")
+	case Predicate:
+		_, _ = fmt.Fprintf(h, "Pred(%s=", v.Path)
+		hashAnyVal(h, v.Value)
+		_, _ = fmt.Fprint(h, ")")
+	default:
+		hashAnyVal(h, v)
+	}
+}
+
+func hashAnyVal(h io.Writer, v any) {
+	switch x := v.(type) {
+	case interface{ Hash() uint64 }:
+		_, _ = fmt.Fprintf(h, "#%d", x.Hash())
+	case []string:
+		_, _ = fmt.Fprint(h, "[")
+		for i, elem := range x {
+			if i > 0 {
+				_, _ = fmt.Fprint(h, ",")
+			}
+			hashAnyVal(h, elem)
+		}
+		_, _ = fmt.Fprint(h, "]")
+	case []any:
+		_, _ = fmt.Fprint(h, "[")
+		for i, elem := range x {
+			if i > 0 {
+				_, _ = fmt.Fprint(h, ",")
+			}
+			hashAnyVal(h, elem)
+		}
+		_, _ = fmt.Fprint(h, "]")
+	default:
+		_, _ = fmt.Fprintf(h, "%T:%v", v, v)
+	}
+}
+
+// Hash returns a structural hash of When for expression identity comparison.
+func (w *When) Hash() uint64 {
+	h := fnv.New64a()
+	_, _ = fmt.Fprint(h, "When(")
+	hashQItem(h, w.Condition)
+	_, _ = fmt.Fprint(h, ",")
+	hashAnyVal(h, w.Then)
+	_, _ = fmt.Fprint(h, ")")
+	return h.Sum64()
+}
+
+// Hash returns a structural hash of Case for expression identity comparison.
+func (c *Case) Hash() uint64 {
+	h := fnv.New64a()
+	_, _ = fmt.Fprint(h, "Case([")
+	for i, w := range c.Cases {
+		if i > 0 {
+			_, _ = fmt.Fprint(h, ",")
+		}
+		if w != nil {
+			_, _ = fmt.Fprintf(h, "%d", w.Hash())
+		}
+	}
+	_, _ = fmt.Fprint(h, "],")
+	hashAnyVal(h, c.Default)
+	_, _ = fmt.Fprint(h, ",")
+	if c.OutputField != nil {
+		_, _ = fmt.Fprint(h, c.OutputField.InternalType())
+	} else {
+		_, _ = fmt.Fprint(h, "nil")
+	}
+	_, _ = fmt.Fprint(h, ")")
+	return h.Sum64()
 }
 
 // --- Subquery & Exists ---

@@ -532,7 +532,13 @@ func (l *BuiltinLookup) processRHS(compiler *SQLCompiler, b backend.Backend) (st
 	if val == nil {
 		return "NULL", nil, nil
 	}
-	return compiler.NextPlaceholder(), []any{val}, nil
+	ph := compiler.NextPlaceholder()
+	if b != nil && b.Vendor() == "sqlite" && l.Lhs != nil && isBinaryComparisonLookup(l.Name) {
+		if outField, err := l.Lhs.GetOutputField(); err == nil && outField != nil && outField.InternalType() == "DecimalField" {
+			ph = fmt.Sprintf("(CAST(%s AS NUMERIC))", ph)
+		}
+	}
+	return ph, []any{val}, nil
 }
 
 func (l *BuiltinLookup) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, error) {

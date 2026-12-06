@@ -245,10 +245,11 @@ func (q *QNode) ResolveExpression(query *Query, allowJoins bool, reuse map[strin
 	if query == nil {
 		return nil, fmt.Errorf("cannot resolve QNode without a Query")
 	}
-	clause, _, err := query.buildFilterQ(q, false, false, reuse, allowJoins, true, true, summarize, true)
+	clause, joins, err := query.buildFilterQ(q, false, false, reuse, allowJoins, false, false, summarize, true)
 	if err != nil {
 		return nil, err
 	}
+	query.PromoteJoins(joins)
 	if clause == nil {
 		clause = NewWhereNode()
 	}
