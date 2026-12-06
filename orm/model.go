@@ -30,6 +30,47 @@ type ModelState struct {
 	FieldsCache            map[string]any
 	PrefetchedObjectsCache map[string]any
 	PendingExprs           map[string]Expression
+	Annotations            map[string]any
+}
+
+// SetAnnotation stores a query annotation value on the instance state.
+func (s *ModelState) SetAnnotation(name string, val any) {
+	if s.Annotations == nil {
+		s.Annotations = make(map[string]any)
+	}
+	s.Annotations[name] = val
+}
+
+// GetAnnotation retrieves a query annotation value from the instance state.
+func (s *ModelState) GetAnnotation(name string) (any, bool) {
+	if s.Annotations == nil {
+		return nil, false
+	}
+	v, ok := s.Annotations[name]
+	return v, ok
+}
+
+// SetPrefetched stores prefetched related model instances for lookup name.
+func (s *ModelState) SetPrefetched(name string, objs []Model) {
+	if s.PrefetchedObjectsCache == nil {
+		s.PrefetchedObjectsCache = make(map[string]any)
+	}
+	s.PrefetchedObjectsCache[name] = objs
+}
+
+// Prefetched retrieves prefetched related model instances for lookup name.
+func (s *ModelState) Prefetched(name string) ([]Model, bool) {
+	if s.PrefetchedObjectsCache == nil {
+		return nil, false
+	}
+	raw, ok := s.PrefetchedObjectsCache[name]
+	if !ok {
+		return nil, false
+	}
+	if list, ok := raw.([]Model); ok {
+		return list, true
+	}
+	return nil, false
 }
 
 // SetPendingExpr stores an Expression (such as F("count").Add(1)) to be evaluated

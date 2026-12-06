@@ -155,6 +155,14 @@ func (l *BuiltinLookup) ResolveExpression(q *Query, allowJoins bool, reuse map[s
 		}
 		cp.Rhs = resRHS
 		cp.RhsIsExpr = true
+	} else if qsProvider, ok := l.Rhs.(interface{ RawQuery() *Query }); ok {
+		sq := NewSubquery(qsProvider.RawQuery())
+		resRHS, err := sq.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+		if err != nil {
+			return nil, err
+		}
+		cp.Rhs = resRHS
+		cp.RhsIsExpr = true
 	}
 	return &cp, nil
 }
@@ -192,14 +200,20 @@ func (l *BuiltinLookup) prepRHSValue(b backend.Backend, val any) (any, error) {
 	if l.Lhs != nil {
 		outField, err := l.Lhs.GetOutputField()
 		if err == nil && outField != nil {
-			if fk, ok := outField.(*ForeignKey); ok && fk.TargetField != nil {
-				return fk.TargetField.GetDBPrepValue(val, b, false)
+			if fk, ok := outField.(*ForeignKey); ok {
+				return fk.GetDBPrepValue(val, b, false)
 			}
-			if o2o, ok := outField.(*OneToOneField); ok && o2o.TargetField != nil {
-				return o2o.TargetField.GetDBPrepValue(val, b, false)
+			if o2o, ok := outField.(*OneToOneField); ok {
+				return o2o.GetDBPrepValue(val, b, false)
+			}
+			if m, ok := val.(Model); ok {
+				val = m.PK()
 			}
 			return outField.GetDBPrepValue(val, b, false)
 		}
+	}
+	if m, ok := val.(Model); ok {
+		return m.PK(), nil
 	}
 	return val, nil
 }

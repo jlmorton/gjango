@@ -388,6 +388,9 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			} else if strings.HasPrefix(fieldPath, "+") {
 				fieldPath = fieldPath[1:]
 			}
+			if q.Reversed {
+				desc = !desc
+			}
 			var resolved Expression
 			if ann, ok := q.Annotations[fieldPath]; ok {
 				resolved = NewRef(fieldPath, ann)
@@ -414,30 +417,35 @@ func (c *SQLCompiler) GetOrderBy() ([]OrderByItem, error) {
 			if err != nil {
 				return nil, err
 			}
-			sqlStr, params, err := c.Compile(res)
+			obRes := res.(*OrderBy)
+			if q.Reversed {
+				obRes = obRes.ReverseOrdering()
+			}
+			sqlStr, params, err := c.Compile(obRes)
 			if err != nil {
 				return nil, err
 			}
 			result = append(result, OrderByItem{
-				Expr:       res,
+				Expr:       obRes,
 				SQL:        sqlStr,
 				Params:     params,
-				Descending: res.(*OrderBy).Descending,
+				Descending: obRes.Descending,
 			})
 		case Expression:
 			res, err := v.ResolveExpression(q, true, nil, false, false)
 			if err != nil {
 				return nil, err
 			}
-			ob := NewOrderBy(res, false)
+			ob := NewOrderBy(res, q.Reversed)
 			sqlStr, params, err := c.Compile(ob)
 			if err != nil {
 				return nil, err
 			}
 			result = append(result, OrderByItem{
-				Expr:   ob,
-				SQL:    sqlStr,
-				Params: params,
+				Expr:       ob,
+				SQL:        sqlStr,
+				Params:     params,
+				Descending: q.Reversed,
 			})
 		default:
 			return nil, dberr.NewFieldError(fmt.Sprintf("unsupported OrderBy item %T", item), nil)
@@ -834,7 +842,11 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 	for i, f := range fields {
 		colNames[i] = qn(f.Column())
 	}
-	header := fmt.Sprintf("INSERT INTO %s (%s)", qn(meta.GetConcreteModel().DBTable), strings.Join(colNames, ", "))
+	insertVerb := "INSERT"
+	if iq.OnConflict == "ignore" && c.Backend != nil && c.Backend.Vendor() == "mysql" {
+		insertVerb = "INSERT IGNORE"
+	}
+	header := fmt.Sprintf("%s INTO %s (%s)", insertVerb, qn(meta.GetConcreteModel().DBTable), strings.Join(colNames, ", "))
 
 	var placeholderRows [][]string
 	var paramRows [][]any
@@ -877,6 +889,38 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 		}
 	}
 
+	var conflictSQL string
+	switch iq.OnConflict {
+	case "ignore":
+		if c.Backend == nil || c.Backend.Vendor() != "mysql" {
+			conflictSQL = " ON CONFLICT DO NOTHING"
+		}
+	case "update":
+		if c.Backend != nil && c.Backend.Vendor() == "mysql" {
+			sets := make([]string, 0, len(iq.UpdateFields))
+			for _, uf := range iq.UpdateFields {
+				col := qn(uf.Column())
+				sets = append(sets, fmt.Sprintf("%s = VALUES(%s)", col, col))
+			}
+			if len(sets) > 0 {
+				conflictSQL = " ON DUPLICATE KEY UPDATE " + strings.Join(sets, ", ")
+			}
+		} else {
+			uniqCols := make([]string, 0, len(iq.UniqueFields))
+			for _, uf := range iq.UniqueFields {
+				uniqCols = append(uniqCols, qn(uf.Column()))
+			}
+			sets := make([]string, 0, len(iq.UpdateFields))
+			for _, uf := range iq.UpdateFields {
+				col := qn(uf.Column())
+				sets = append(sets, fmt.Sprintf("%s = EXCLUDED.%s", col, col))
+			}
+			if len(uniqCols) > 0 && len(sets) > 0 {
+				conflictSQL = fmt.Sprintf(" ON CONFLICT (%s) DO UPDATE SET %s", strings.Join(uniqCols, ", "), strings.Join(sets, ", "))
+			}
+		}
+	}
+
 	var returningSQL string
 	if len(returningFields) > 0 && c.Backend.Features().CanReturnColumnsFromInsert() {
 		retCols := make([]string, len(returningFields))
@@ -896,13 +940,13 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 			valueTuples = append(valueTuples, fmt.Sprintf("(%s)", strings.Join(phRow, ", ")))
 			allParams = append(allParams, paramRows[i]...)
 		}
-		sqlStr := fmt.Sprintf("%s VALUES %s%s", header, strings.Join(valueTuples, ", "), returningSQL)
+		sqlStr := fmt.Sprintf("%s VALUES %s%s%s", header, strings.Join(valueTuples, ", "), conflictSQL, returningSQL)
 		return []backend.SQLFragment{{SQL: sqlStr, Args: allParams}}, nil
 	}
 
 	fragments := make([]backend.SQLFragment, len(placeholderRows))
 	for i, phRow := range placeholderRows {
-		sqlStr := fmt.Sprintf("%s VALUES (%s)%s", header, strings.Join(phRow, ", "), returningSQL)
+		sqlStr := fmt.Sprintf("%s VALUES (%s)%s%s", header, strings.Join(phRow, ", "), conflictSQL, returningSQL)
 		fragments[i] = backend.SQLFragment{SQL: sqlStr, Args: paramRows[i]}
 	}
 	return fragments, nil
