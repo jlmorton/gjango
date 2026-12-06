@@ -879,7 +879,7 @@ func (f *DecimalField) FromDBValue(val any, _ Expression, b backend.Backend) (an
 			if err != nil {
 				return nil, err
 			}
-			if f.DecimalPlaces > 0 {
+			if f.DecimalPlaces > 0 && -dec.Exponent() < int32(f.DecimalPlaces) {
 				return types.ParseDecimal(dec.StringFixed(int32(f.DecimalPlaces)))
 			}
 			return dec, nil
