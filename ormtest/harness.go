@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
+	"github.com/go-django-orm/go-django-orm/db/backends/mysql"
+	"github.com/go-django-orm/go-django-orm/db/backends/postgresql"
 	"github.com/go-django-orm/go-django-orm/db/backends/sqlite3"
 	"github.com/go-django-orm/go-django-orm/db/conn"
 	"github.com/go-django-orm/go-django-orm/db/dberr"
@@ -39,8 +41,11 @@ type BackendFactory func() backend.Backend
 var (
 	backendMu        sync.RWMutex
 	backendFactories = map[string]BackendFactory{
-		"sqlite":  func() backend.Backend { return sqlite3.New() },
-		"sqlite3": func() backend.Backend { return sqlite3.New() },
+		"sqlite":     func() backend.Backend { return sqlite3.New() },
+		"sqlite3":    func() backend.Backend { return sqlite3.New() },
+		"postgresql": func() backend.Backend { return postgresql.New() },
+		"postgres":   func() backend.Backend { return postgresql.New() },
+		"mysql":      func() backend.Backend { return mysql.New() },
 	}
 )
 
