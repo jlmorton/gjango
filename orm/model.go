@@ -31,6 +31,24 @@ type ModelState struct {
 	PrefetchedObjectsCache map[string]any
 	PendingExprs           map[string]Expression
 	Annotations            map[string]any
+	Extra                  map[string]any
+}
+
+// SetExtra stores an extra() select value on the instance state.
+func (s *ModelState) SetExtra(name string, val any) {
+	if s.Extra == nil {
+		s.Extra = make(map[string]any)
+	}
+	s.Extra[name] = val
+}
+
+// GetExtra retrieves an extra() select value from the instance state.
+func (s *ModelState) GetExtra(name string) (any, bool) {
+	if s.Extra == nil {
+		return nil, false
+	}
+	v, ok := s.Extra[name]
+	return v, ok
 }
 
 // SetAnnotation stores a query annotation value on the instance state.
@@ -404,6 +422,7 @@ func SaveBase(ctx context.Context, db *conn.DB, model Model, opts ...SaveOption)
 			cfg.raw,
 			cfg.forceInsert || parentInserted,
 			cfg.forceUpdate,
+			originMeta.SelectOnSave,
 			updateFieldsSet,
 		)
 		return err
@@ -458,7 +477,7 @@ func saveParents(
 			if err != nil {
 				return false, err
 			}
-			updated, err := saveTable(ctx, db, model, parent, false, parentInserted || forceInsert, false, updateFields)
+			updated, err := saveTable(ctx, db, model, parent, false, parentInserted || forceInsert, false, parent.SelectOnSave, updateFields)
 			if err != nil {
 				return false, err
 			}
@@ -492,6 +511,7 @@ func saveTable(
 	raw bool,
 	forceInsert bool,
 	forceUpdate bool,
+	selectOnSave bool,
 	updateFields map[string]struct{},
 ) (bool, error) {
 	pkFields := meta.PKFields()
@@ -566,7 +586,7 @@ func saveTable(
 
 		forcedUpdate := forceUpdate || updateFields != nil
 		var err error
-		updated, err = doUpdate(ctx, db, model, meta, values, updateFields != nil, forcedUpdate)
+		updated, err = doUpdate(ctx, db, model, meta, values, updateFields != nil, forcedUpdate, selectOnSave)
 		if err != nil {
 			return false, err
 		}
@@ -617,6 +637,7 @@ func doUpdate(
 	values []UpdateValue,
 	hasUpdateFields bool,
 	forcedUpdate bool,
+	selectOnSave bool,
 ) (bool, error) {
 	uq := NewUpdateQuery(meta)
 	if err := addPKFilterToQuery(uq.Query, model, meta); err != nil {
@@ -630,7 +651,7 @@ func doUpdate(
 		return queryExists(ctx, db, uq.Query)
 	}
 
-	if meta.SelectOnSave && !forcedUpdate {
+	if selectOnSave && !forcedUpdate {
 		exists, err := queryExists(ctx, db, uq.Query)
 		if err != nil || !exists {
 			return false, err
@@ -768,8 +789,10 @@ func isNullWrapperEmpty(val any) (isEmpty bool, isWrapper bool) {
 // --- RefreshFromDB & Equal ---
 
 type refreshConfig struct {
-	fields []string
-	fromDB string
+	fields       []string
+	hasFields    bool
+	fromDB       string
+	fromQuerySet AnyQuerySet
 }
 
 // RefreshOption configures RefreshFromDB.
@@ -778,6 +801,7 @@ type RefreshOption func(*refreshConfig)
 // WithRefreshFields specifies which fields to reload from the database.
 func WithRefreshFields(fields ...string) RefreshOption {
 	return func(c *refreshConfig) {
+		c.hasFields = true
 		c.fields = append(c.fields, fields...)
 	}
 }
@@ -789,13 +813,18 @@ func WithFromDB(alias string) RefreshOption {
 	}
 }
 
+// WithFromQuerySet specifies a custom QuerySet (e.g. with SelectRelated, SelectForUpdate, Only, Using)
+// used to reload the instance from the database.
+func WithFromQuerySet(qs AnyQuerySet) RefreshOption {
+	return func(c *refreshConfig) {
+		c.fromQuerySet = qs
+	}
+}
+
 // RefreshFromDB reloads field values from db into model, matching Django 5.2 refresh_from_db.
 func RefreshFromDB(ctx context.Context, db *conn.DB, model Model, opts ...RefreshOption) error {
 	if model == nil {
 		return dberr.NewFieldError("cannot refresh nil model", nil)
-	}
-	if db == nil {
-		return dberr.NewInterfaceError("database connection must not be nil", nil)
 	}
 	meta := model.ModelMeta()
 	if meta == nil {
@@ -811,102 +840,122 @@ func RefreshFromDB(ctx context.Context, db *conn.DB, model Model, opts ...Refres
 			opt(&cfg)
 		}
 	}
+	if cfg.fromQuerySet == nil && db == nil {
+		return dberr.NewInterfaceError("database connection must not be nil", nil)
+	}
 
 	state := model.State()
-	var fieldsToLoad []Field
-	if len(cfg.fields) > 0 {
+	var fieldsSet map[string]struct{}
+	var fieldsList []string
+	if !cfg.hasFields {
+		state.PrefetchedObjectsCache = nil
+	} else {
+		fieldsSet = make(map[string]struct{}, len(cfg.fields))
 		for _, fname := range cfg.fields {
 			if strings.Contains(fname, LookupSep) {
 				return dberr.NewFieldError(fmt.Sprintf("Found %q in fields argument. Relations and transforms are not allowed in fields.", LookupSep), nil)
 			}
 			if state.PrefetchedObjectsCache != nil {
-				delete(state.PrefetchedObjectsCache, fname)
+				if _, ok := state.PrefetchedObjectsCache[fname]; ok {
+					delete(state.PrefetchedObjectsCache, fname)
+					continue
+				}
 			}
-			f, err := meta.GetField(fname)
-			if err != nil {
+			if _, err := meta.GetAnyField(fname); err != nil {
 				return err
 			}
-			if f.IsConcrete() {
-				fieldsToLoad = append(fieldsToLoad, f)
+			if _, seen := fieldsSet[fname]; !seen {
+				fieldsSet[fname] = struct{}{}
+				fieldsList = append(fieldsList, fname)
 			}
 		}
-		if len(fieldsToLoad) == 0 {
+		if len(fieldsList) == 0 {
 			return nil
 		}
+	}
+
+	var dbInstanceQS *QuerySet[Model]
+	if cfg.fromQuerySet != nil {
+		dbInstanceQS = cfg.fromQuerySet.CloneAny().toModelQS()
+		if cfg.fromDB != "" {
+			dbInstanceQS = dbInstanceQS.Using(cfg.fromDB)
+		} else if dbInstanceQS.db == nil && db != nil {
+			dbInstanceQS = dbInstanceQS.UsingDB(db)
+		}
 	} else {
-		state.PrefetchedObjectsCache = nil
-		for _, f := range meta.ConcreteFields {
-			if !state.IsDeferred(f.Attname()) {
-				fieldsToLoad = append(fieldsToLoad, f)
-			}
-		}
-		if len(fieldsToLoad) == 0 {
-			fieldsToLoad = append(fieldsToLoad, meta.ConcreteFields...)
+		dbInstanceQS = NewQuerySet[Model](db, meta)
+		if cfg.fromDB != "" {
+			dbInstanceQS = dbInstanceQS.Using(cfg.fromDB)
 		}
 	}
 
-	q := NewQuery(meta)
-	if err := addPKFilterToQuery(q, model, meta); err != nil {
-		return err
-	}
-	q.DefaultCols = false
-	fieldAtts := make([]string, len(fieldsToLoad))
-	for i, f := range fieldsToLoad {
-		fieldAtts[i] = f.Attname()
-	}
-	if err := q.AddFields(fieldAtts, false); err != nil {
-		return err
-	}
-
-	compiler := NewSQLCompiler(q, db.Backend())
-	sqlStr, args, err := compiler.AsSQL(true, false)
-	if err != nil {
-		return err
-	}
-	rows, err := db.QueryContext(ctx, sqlStr, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		return dberr.NewDoesNotExistError(meta.ObjectName, "", nil)
-	}
-
-	dest := make([]any, len(fieldsToLoad))
-	ptrs := make([]any, len(fieldsToLoad))
-	for i := range dest {
-		ptrs[i] = &dest[i]
-	}
-	if err := rows.Scan(ptrs...); err != nil {
-		return db.TranslateError(err)
-	}
-
-	for i, f := range fieldsToLoad {
-		converted, err := f.FromDBValue(dest[i], nil, db.Backend())
+	pkKV := make(KV, len(meta.PKFields()))
+	for _, pf := range meta.PKFields() {
+		v, err := model.GetFieldValue(pf.Attname())
 		if err != nil {
 			return err
 		}
-		if err := model.SetFieldValue(f.Attname(), converted); err != nil {
+		pkKV[pf.Attname()] = v
+	}
+	dbInstanceQS = dbInstanceQS.Filter(pkKV)
+
+	if cfg.hasFields {
+		dbInstanceQS = dbInstanceQS.Only(fieldsList...)
+	} else if len(state.DeferredFields) > 0 {
+		var nonDeferred []string
+		for _, f := range meta.ConcreteFields {
+			if !state.IsDeferred(f.Attname()) {
+				nonDeferred = append(nonDeferred, f.Attname())
+			}
+		}
+		if len(nonDeferred) > 0 {
+			dbInstanceQS = dbInstanceQS.Only(nonDeferred...)
+		}
+	}
+
+	dbInstance, err := dbInstanceQS.Get(ctx)
+	if err != nil {
+		return err
+	}
+
+	dbState := dbInstance.State()
+	for _, f := range meta.ConcreteFields {
+		if dbState.IsDeferred(f.Attname()) {
+			continue
+		}
+		val, err := dbInstance.GetFieldValue(f.Attname())
+		if err != nil {
+			return err
+		}
+		if err := model.SetFieldValue(f.Attname(), val); err != nil {
 			return err
 		}
 		state.ClearDeferred(f.Attname(), f.Name())
 		if f.IsRelation() {
-			state.DeleteCachedField(f.Name())
+			if cached, ok := dbState.GetCachedField(f.Name()); ok {
+				state.SetCachedField(f.Name(), cached)
+			} else {
+				state.DeleteCachedField(f.Name())
+			}
 		}
 	}
 	for _, rel := range meta.RelatedObjects {
-		if len(cfg.fields) == 0 || containsString(cfg.fields, rel.AccessorName()) {
-			state.DeleteCachedField(rel.AccessorName())
+		an := rel.AccessorName()
+		qn := rel.QueryName()
+		if !cfg.hasFields {
+			state.DeleteCachedField(an)
+		} else if _, ok := fieldsSet[an]; ok {
+			state.DeleteCachedField(an)
+		} else if _, ok := fieldsSet[qn]; ok {
+			state.DeleteCachedField(an)
 		}
 	}
 	state.Adding = false
-	if cfg.fromDB != "" {
+	if dbState.DB != "" {
+		state.DB = dbState.DB
+	} else if cfg.fromDB != "" {
 		state.DB = cfg.fromDB
-	} else {
+	} else if db != nil {
 		state.DB = db.Alias()
 	}
 	state.ClearPendingExprs()

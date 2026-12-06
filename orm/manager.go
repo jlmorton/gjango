@@ -103,6 +103,9 @@ func (m *Manager[T]) Annotate(annotations map[string]Expression) *QuerySet[T] {
 func (m *Manager[T]) Alias(aliases map[string]Expression) *QuerySet[T] {
 	return m.GetQuerySet().Alias(aliases)
 }
+func (m *Manager[T]) Extra(selectMap map[string]string, params ...any) *QuerySet[T] {
+	return m.GetQuerySet().Extra(selectMap, params...)
+}
 func (m *Manager[T]) Slice(start, stop int64) *QuerySet[T] { return m.GetQuerySet().Slice(start, stop) }
 func (m *Manager[T]) Limit(n int64) *QuerySet[T]           { return m.GetQuerySet().Limit(n) }
 func (m *Manager[T]) Offset(n int64) *QuerySet[T]          { return m.GetQuerySet().Offset(n) }
@@ -117,6 +120,18 @@ func (m *Manager[T]) ValuesListQuery(fields ...string) *ValuesQuerySet {
 }
 func (m *Manager[T]) Raw(rawSQL string, params ...any) *RawQuerySet[T] {
 	return m.GetQuerySet().Raw(rawSQL, params...)
+}
+func (m *Manager[T]) Union(others ...*QuerySet[T]) *QuerySet[T] {
+	return m.GetQuerySet().Union(others...)
+}
+func (m *Manager[T]) UnionAll(others ...*QuerySet[T]) *QuerySet[T] {
+	return m.GetQuerySet().UnionAll(others...)
+}
+func (m *Manager[T]) Intersection(others ...*QuerySet[T]) *QuerySet[T] {
+	return m.GetQuerySet().Intersection(others...)
+}
+func (m *Manager[T]) Difference(others ...*QuerySet[T]) *QuerySet[T] {
+	return m.GetQuerySet().Difference(others...)
 }
 
 func (m *Manager[T]) Fetch(ctx context.Context) ([]T, error) { return m.GetQuerySet().Fetch(ctx) }

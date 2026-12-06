@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/go-django-orm/go-django-orm/db/backend"
@@ -189,13 +190,15 @@ func (c *SQLCompiler) GetSelect(withColAliases bool) ([]SelectItem, *KlassInfo, 
 		}
 	}
 
-	// Extra select
-	for _, k := range q.ExtraSelectOrder {
-		es := q.ExtraSelect[k]
-		items = append(items, SelectItem{
-			Expr:     NewRawSQL(es.SQL, es.Params),
-			ColAlias: k,
-		})
+	// Extra select (for model queries; ValuesMode selects requested ExtraSelect items via ValuesSelect/Select)
+	if !q.ValuesMode {
+		for _, k := range q.ExtraSelectOrder {
+			es := q.ExtraSelect[k]
+			items = append(items, SelectItem{
+				Expr:     NewRawSQL(es.SQL, es.Params),
+				ColAlias: k,
+			})
+		}
 	}
 
 	// Annotations (excluding already selected in ValuesMode)
@@ -867,6 +870,13 @@ func (c *SQLInsertCompiler) fieldAsSQL(field Field, val any) (string, []any, err
 	return c.NextPlaceholder(), []any{val}, nil
 }
 
+func isGoZeroValue(val any) bool {
+	if val == nil {
+		return true
+	}
+	return reflect.ValueOf(val).IsZero()
+}
+
 // AsSQL builds one or more SQL INSERT statements for InsertQuery.
 func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragment, error) {
 	iq := c.InsertQuery
@@ -910,8 +920,8 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 				if err != nil {
 					return nil, err
 				}
-				// If field has db_default and value is nil (and field is not nullable or no Go default), emit DEFAULT / db_default
-				if f.HasDBDefault() && rawVal == nil && !f.IsNull() {
+				// If field has db_default and value is nil (or unset Go zero value on add), emit DEFAULT / db_default
+				if f.HasDBDefault() && !f.IsNull() && (rawVal == nil || (!f.HasDefault() && obj.State().Adding && isGoZeroValue(rawVal))) {
 					rawVal = NewDatabaseDefault(f)
 				}
 				prepped, err := c.prepareValue(f, rawVal)

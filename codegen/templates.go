@@ -60,6 +60,9 @@ var {{ .MetaVarName }} = &orm.ModelMeta{
 {{- if .DefaultRelatedName }}
 	DefaultRelatedName: {{ printf "%q" .DefaultRelatedName }},
 {{- end }}
+{{- if .SelectOnSave }}
+	SelectOnSave: true,
+{{- end }}
 {{- if .LocalFieldExprs }}
 	LocalFields: []orm.Field{
 	{{- range .LocalFieldExprs }}
