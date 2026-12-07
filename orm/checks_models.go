@@ -920,7 +920,6 @@ func checkCheckConstraint(meta *ModelMeta, c ConstraintDef, b backend.Backend, o
 			}
 		}
 		if c.CheckExpr != nil {
-			refs = append(refs, extractExprReferences(c.CheckExpr)...)
 			if containsRawSQLInExpr(c.CheckExpr) {
 				hasRaw = true
 			}
