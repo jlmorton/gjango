@@ -265,7 +265,7 @@ func TestLayerMap(t *testing.T) {
 		testutil.AssertNoError(t, lmFeat.Save(gis.LayerSaveOptions{Silent: true, Strict: true}))
 	})
 
-	t.Run("LayerMapTest/test_fid_range_step", func(t *testing.T) {
+	t.Run("LayerMapTest/test_test_fid_range_step", func(t *testing.T) {
 		tc, m := setupLayerMapApp(t)
 		falseFlag := false
 		states := orm.Objects[*orm.DynamicModel](tc.DB(), m.State)
