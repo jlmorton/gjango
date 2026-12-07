@@ -1193,7 +1193,10 @@ func (d *DB) OpenServerSideCursor(ctx context.Context, query string, chunkSize i
 
 	// Open named PostgreSQL cursor on pinned connection / active transaction.
 	execTarget := d.executorForContext(ctx)
-	if state := d.activeTxState(ctx); state == nil {
+	d.mu.Lock()
+	isRawPool := d.sqlDB != nil && execTarget == sqlExecutor(d.sqlDB)
+	d.mu.Unlock()
+	if isRawPool {
 		if sqlDB := d.SQLDB(); sqlDB != nil {
 			c, err := sqlDB.Conn(ctx)
 			if err != nil {
@@ -1242,8 +1245,10 @@ func (sc *ServerSideCursor) Next(ctx context.Context) ([]any, bool, error) {
 	if sc.exhausted {
 		return nil, false, nil
 	}
-	execTarget := sqlExecutor(sc.conn)
-	if execTarget == nil {
+	var execTarget sqlExecutor
+	if sc.conn != nil {
+		execTarget = sc.conn
+	} else {
 		execTarget = sc.db.executorForContext(ctx)
 	}
 	qName := sc.db.Operations().QuoteName(sc.name)
@@ -1290,8 +1295,10 @@ func (sc *ServerSideCursor) Close(ctx context.Context) error {
 	sc.closed = true
 	var closeErr error
 	if sc.opened && sc.name != "" {
-		execTarget := sqlExecutor(sc.conn)
-		if execTarget == nil {
+		var execTarget sqlExecutor
+		if sc.conn != nil {
+			execTarget = sc.conn
+		} else {
 			execTarget = sc.db.executorForContext(ctx)
 		}
 		if execTarget != nil {

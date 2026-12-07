@@ -226,6 +226,8 @@ func (PostgresOperations) LookupCast(lookupType, internalType string) string {
 			return "%s"
 		}
 		switch internalType {
+		case "":
+			return "%s::text"
 		case "GenericIPAddressField":
 			return "HOST(%s)"
 		case "AutoField", "BigAutoField", "SmallAutoField",

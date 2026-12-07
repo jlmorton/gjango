@@ -125,6 +125,18 @@ func PrepareJoinOnClause(lhsTable string, lhsField Field, rhsTable string, rhsFi
 	return NewCol(lhsTable, lhsField, lhsField), NewCol(rhsTable, rhsField, rhsField)
 }
 
+// PrepareJoinOnClauseWithBackend builds join ON expressions, applying a PostgreSQL CAST
+// on RHS when lhsField and rhsField have differing DB types.
+func PrepareJoinOnClauseWithBackend(b backend.Backend, lhsTable string, lhsField Field, rhsTable string, rhsField Field) (Expression, Expression) {
+	lhs, rhs := PrepareJoinOnClause(lhsTable, lhsField, rhsTable, rhsField)
+	if b != nil && b.Vendor() == "postgresql" && lhsField != nil && rhsField != nil {
+		if lhsField.DBType(b) != rhsField.DBType(b) {
+			return lhs, Cast(rhs, lhsField)
+		}
+	}
+	return lhs, rhs
+}
+
 // SerializeDBToString serializes all rows of migratable, managed models in reg
 // (optionally filtered by migratedApps) into a JSON string using base managers,
 // matching Django's BaseDatabaseCreation.serialize_db_to_string.
