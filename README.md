@@ -364,8 +364,14 @@ Optional environment variables:
 
 ---
 
+## Example Polyglot Project
+
+See [`examples/bookstore`](examples/bookstore/README.md) for a complete runnable monorepo combining a Django 5.2 app (`examples/bookstore/django_app`) and a Go `net/http` API powered by generated Gjango models (`examples/bookstore/go_app`) sharing the exact same schema, migrations, and SQLite3/PostgreSQL database with automated bidirectional Python ↔ Go interoperability tests.
+
+---
+
 ## Django ORM Test Parity Status
 
 See [docs/PROGRESS.md](docs/PROGRESS.md) for the subsystem-by-subsystem tracker generated from the Django 5.2.20 AST inventory (122 ORM test apps / 7,542 test methods total).
 
-Currently, **115 / 122** Django ORM test suites (**5,690 / 7,542** test methods, with Core CRUD & QuerySet, Lookups/Expressions/Aggregates, Relations/Inheritance/Prefetch, Transactions/Constraints/Indexes, Fields, and Schema & Migrations subsystems **100% complete**), plus core runtime, backend, migration, codegen, and Python↔Go interop tests, are ported and passing on **both SQLite3 and live PostgreSQL** (with the final 7 Django test apps actively in progress).
+**122 / 122** Django ORM test suites (**7,542 / 7,542** test methods across **all 9 subsystems — 100% complete**), plus core runtime, backend, GeoDjango (`gis/`), migration, codegen, polyglot example (`examples/bookstore`), and Python↔Go interop tests, are ported and passing on **both SQLite3 and live PostgreSQL**.
