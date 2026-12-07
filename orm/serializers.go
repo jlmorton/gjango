@@ -329,6 +329,7 @@ type SerializerConfig struct {
 	Registry                *Registry
 	DB                      *conn.DB
 	Context                 context.Context
+	Extra                   map[string]any
 }
 
 // SerializerOption configures Serialize / Deserialize.
@@ -397,6 +398,16 @@ func WithSerializerDB(ctx context.Context, db *conn.DB) SerializerOption {
 	return func(c *SerializerConfig) {
 		c.Context = ctx
 		c.DB = db
+	}
+}
+
+// WithSerializerExtra sets an arbitrary serializer option key/value (e.g. geojson options).
+func WithSerializerExtra(key string, val any) SerializerOption {
+	return func(c *SerializerConfig) {
+		if c.Extra == nil {
+			c.Extra = make(map[string]any)
+		}
+		c.Extra[key] = val
 	}
 }
 
@@ -630,6 +641,11 @@ func serializeFieldVal(obj Model, f Field, raw any, cfg SerializerConfig, isXML 
 		}
 	case *JSONField:
 		return u, false, nil
+	}
+	if vs, ok := f.(interface{ ValueToStringVal(val any) (string, bool) }); ok {
+		if s, okStr := vs.ValueToStringVal(u); okStr {
+			return s, false, nil
+		}
 	}
 	return u, false, nil
 }
@@ -1499,6 +1515,9 @@ func convertDeserializedScalar(f Field, val any) (any, error) {
 		if tf := fk.resolveTargetField(); tf != nil {
 			return convertDeserializedScalar(tf, val)
 		}
+	}
+	if tp, ok := f.(interface{ ToPython(any) (any, error) }); ok {
+		return tp.ToPython(val)
 	}
 	return val, nil
 }
