@@ -801,7 +801,7 @@ func ensurePGExtensions(t *testing.T) {
 		return
 	}
 	ctx := context.Background()
-	for _, ext := range []string{"bloom", "btree_gist", "citext", "hstore", "pg_trgm", "unaccent"} {
+	for _, ext := range []string{"bloom", "btree_gin", "btree_gist", "citext", "hstore", "pg_trgm", "unaccent"} {
 		if _, err := db.ExecContext(ctx, "CREATE EXTENSION IF NOT EXISTS "+db.Backend().Operations().QuoteName(ext)); err != nil {
 			t.Fatalf("CREATE EXTENSION IF NOT EXISTS %s failed: %v", ext, err)
 		}

@@ -339,6 +339,20 @@ func compileDDLExpr(b backend.Backend, meta *ModelMeta, expr Expression) (string
 	return substituteDDLParams(b, sqlStr, params)
 }
 
+type rawIndexSQL struct {
+	BaseExpression
+	sql string
+}
+
+func (r *rawIndexSQL) ResolveExpression(*Query, bool, map[string]struct{}, bool, bool) (Expression, error) {
+	return r, nil
+}
+func (r *rawIndexSQL) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
+	return r.sql, nil, nil
+}
+func (r *rawIndexSQL) RelabeledClone(map[string]string) Expression { return r }
+func (r *rawIndexSQL) Clone() Expression                         { return r }
+
 func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (string, error) {
 	if expr == nil {
 		return "", nil
@@ -391,7 +405,7 @@ func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (stri
 			return "", collateWrapper.Err
 		}
 		cp := *collateWrapper
-		cp.Expressions = []Expression{NewRawSQL(rootSQL, nil)}
+		cp.Expressions = []Expression{&rawIndexSQL{sql: rootSQL}}
 		s, p, cErr := compiler.Compile(&cp)
 		if cErr != nil {
 			return "", cErr
@@ -406,7 +420,7 @@ func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (stri
 	}
 	if orderWrapper != nil {
 		cp := *orderWrapper
-		cp.Expr = NewRawSQL(rootSQL, nil)
+		cp.Expr = &rawIndexSQL{sql: rootSQL}
 		s, p, oErr := compiler.Compile(&cp)
 		if oErr != nil {
 			return "", oErr
