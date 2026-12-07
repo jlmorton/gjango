@@ -133,8 +133,8 @@ def author_summary(request: HttpRequest, author_id: int) -> HttpResponse:
         total_pages=Sum("pages"),
         avg_price=Avg("price"),
         avg_rating=Avg("rating"),
-        review_count=Count("reviews"),
     )
+    review_count = Review.objects.filter(book__author=author).count()
     return JsonResponse(
         {
             "author": {
@@ -149,7 +149,7 @@ def author_summary(request: HttpRequest, author_id: int) -> HttpResponse:
                 "total_pages": agg["total_pages"] or 0,
                 "avg_price": f"{agg['avg_price']:.2f}" if agg["avg_price"] is not None else "0.00",
                 "avg_rating": round(float(agg["avg_rating"] or 0.0), 4),
-                "review_count": agg["review_count"] or 0,
+                "review_count": review_count,
             },
             "books": [_serialize_book(b) for b in books],
         }
