@@ -1,6 +1,9 @@
 package mysql
 
-import "github.com/jlmorton/gjango/db/backend"
+import (
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
+)
 
 // Compile-time interface satisfaction check.
 var _ backend.Features = MySQLFeatures{}
@@ -80,6 +83,8 @@ func NewFeatures() MySQLFeatures {
 	f.HasSupportsExpressionDefaults = true
 	f.HasSupportsColumnCheckConstraints = true
 	f.HasSupportsTableCheckConstraints = true
+	f.ClosedCursorErrKind = dberr.ErrProgramming
+	f.MinDatabaseVersion = []int{8, 0, 11}
 
 	return MySQLFeatures{BaseFeatures: f}
 }

@@ -12,7 +12,10 @@ import (
 )
 
 // Compile-time interface satisfaction check.
-var _ backend.Introspection = (*PostgresIntrospection)(nil)
+var (
+	_ backend.Introspection    = (*PostgresIntrospection)(nil)
+	_ backend.IntrospectionExt = (*PostgresIntrospection)(nil)
+)
 
 // PostgresIntrospection implements backend.Introspection for PostgreSQL via pg_catalog.
 type PostgresIntrospection struct {
@@ -93,6 +96,50 @@ func mapPostgresFieldType(typeOID uint32, typeName string, isIdentity bool, dflt
 		}
 	}
 	return fieldType
+}
+
+// IdentifierConverter returns name unchanged for PostgreSQL (case-sensitive).
+func (i *PostgresIntrospection) IdentifierConverter(name string) string {
+	return name
+}
+
+// TableList returns TableInfo descriptors for user tables, views, materialized views,
+// and partitions visible in the current search_path, matching Django 5.2's get_table_list.
+func (i *PostgresIntrospection) TableList(ctx context.Context) ([]backend.TableInfo, error) {
+	const query = `
+		SELECT
+			c.relname,
+			CASE
+				WHEN c.relispartition THEN 'p'
+				WHEN c.relkind IN ('m', 'v') THEN 'v'
+				ELSE 't'
+			END,
+			COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), '')
+		FROM pg_catalog.pg_class c
+		LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('f', 'm', 'p', 'r', 'v')
+			AND n.nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema')
+			AND pg_catalog.pg_table_is_visible(c.oid)
+		ORDER BY c.relname
+	`
+	rows, err := i.exec.QueryContext(ctx, query)
+	if err != nil {
+		return nil, translatePostgresError(err)
+	}
+	defer rows.Close()
+
+	var list []backend.TableInfo
+	for rows.Next() {
+		var ti backend.TableInfo
+		if err := rows.Scan(&ti.Name, &ti.Type, &ti.Comment); err != nil {
+			return nil, translatePostgresError(err)
+		}
+		list = append(list, ti)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translatePostgresError(err)
+	}
+	return list, nil
 }
 
 // TableNames returns visible user tables (and views if includeViews is true) sorted alphabetically.
@@ -237,17 +284,19 @@ func (i *PostgresIntrospection) TableDescription(ctx context.Context, tableName 
 			dflt = types.Some(colDefault.String)
 		}
 
+		hasAuto := isIdentity || strings.Contains(colDefault.String, "nextval(")
 		cols = append(cols, backend.ColumnInfo{
-			Name:         name,
-			TypeName:     fmtType,
-			FieldType:    mapPostgresFieldType(typeOID, typeName, isIdentity, colDefault.String),
-			DisplaySize:  displaySize,
-			InternalSize: outInternal,
-			Precision:    precision,
-			Scale:        scale,
-			Nullable:     nullable,
-			Default:      dflt,
-			Collation:    collation,
+			Name:             name,
+			TypeName:         fmtType,
+			FieldType:        mapPostgresFieldType(typeOID, typeName, isIdentity, colDefault.String),
+			DisplaySize:      displaySize,
+			InternalSize:     outInternal,
+			Precision:        precision,
+			Scale:            scale,
+			Nullable:         nullable,
+			Default:          dflt,
+			Collation:        collation,
+			HasAutoIncrement: hasAuto,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -255,6 +304,13 @@ func (i *PostgresIntrospection) TableDescription(ctx context.Context, tableName 
 	}
 	if len(cols) == 0 {
 		return nil, dberr.NewDatabaseError(fmt.Sprintf("table %q does not exist", tableName), nil)
+	}
+	if cmts, cerr := i.ColumnComments(ctx, tableName); cerr == nil && len(cmts) > 0 {
+		for idx := range cols {
+			if cmt, ok := cmts[cols[idx].Name]; ok {
+				cols[idx].Comment = cmt
+			}
+		}
 	}
 	return cols, nil
 }
@@ -347,6 +403,10 @@ func (i *PostgresIntrospection) Constraints(ctx context.Context, tableName strin
 		if _, exists := constraints[idxName]; exists {
 			continue
 		}
+		typ := idxInfo.Type
+		if typ == "btree" && !strings.HasSuffix(idxName, "_btree") {
+			typ = "idx"
+		}
 		constraints[idxName] = backend.ConstraintInfo{
 			Name:       idxName,
 			Columns:    idxInfo.Columns,
@@ -354,7 +414,7 @@ func (i *PostgresIntrospection) Constraints(ctx context.Context, tableName strin
 			Unique:     idxInfo.Unique,
 			Index:      true,
 			Orders:     idxInfo.Orders,
-			Type:       idxInfo.Type,
+			Type:       typ,
 		}
 	}
 
@@ -589,16 +649,112 @@ func (i *PostgresIntrospection) ConstraintOpclasses(ctx context.Context, constra
 	return out, translatePostgresError(rows.Err())
 }
 
-// PrimaryKeyColumn returns the first primary key column name for tableName, or "".
-func (i *PostgresIntrospection) PrimaryKeyColumn(ctx context.Context, tableName string) (string, error) {
+// PrimaryKeyColumns returns ordered primary key column names for tableName, or nil if none.
+func (i *PostgresIntrospection) PrimaryKeyColumns(ctx context.Context, tableName string) ([]string, error) {
 	cons, err := i.Constraints(ctx, tableName)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for _, c := range cons {
 		if c.PrimaryKey && len(c.Columns) > 0 {
-			return c.Columns[0], nil
+			return c.Columns, nil
 		}
 	}
-	return "", nil
+	return nil, nil
+}
+
+// PrimaryKeyColumn returns the first primary key column name for tableName, or "".
+func (i *PostgresIntrospection) PrimaryKeyColumn(ctx context.Context, tableName string) (string, error) {
+	cols, err := i.PrimaryKeyColumns(ctx, tableName)
+	if err != nil || len(cols) == 0 {
+		return "", err
+	}
+	return cols[0], nil
+}
+
+// SequenceList returns SequenceInfo descriptors for all sequences owned by tableName.
+func (i *PostgresIntrospection) SequenceList(ctx context.Context, tableName string) ([]backend.SequenceInfo, error) {
+	_, rel := backend.SplitIdentifier(tableName)
+	rows, err := i.exec.QueryContext(ctx, `
+		SELECT s.relname, a.attname
+		FROM pg_catalog.pg_class s
+		JOIN pg_catalog.pg_depend d ON d.objid = s.oid
+			AND d.classid = 'pg_class'::regclass
+			AND d.refclassid = 'pg_class'::regclass
+		JOIN pg_catalog.pg_attribute a ON d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
+		JOIN pg_catalog.pg_class t ON d.refobjid = t.oid
+			AND t.relname = $1
+			AND pg_catalog.pg_table_is_visible(t.oid)
+		WHERE s.relkind = 'S'
+		ORDER BY a.attnum
+	`, rel)
+	if err != nil {
+		return nil, translatePostgresError(err)
+	}
+	defer rows.Close()
+	var out []backend.SequenceInfo
+	for rows.Next() {
+		var seq, col string
+		if err := rows.Scan(&seq, &col); err != nil {
+			return nil, translatePostgresError(err)
+		}
+		out = append(out, backend.SequenceInfo{
+			Name:   seq,
+			Table:  tableName,
+			Column: col,
+		})
+	}
+	return out, translatePostgresError(rows.Err())
+}
+
+// Relations returns {column_name: ForeignKeyTarget{Table, Column}} for all foreign keys in tableName.
+func (i *PostgresIntrospection) Relations(ctx context.Context, tableName string) (map[string]backend.ForeignKeyTarget, error) {
+	schema, rel := backend.SplitIdentifier(tableName)
+	var rows *sql.Rows
+	var err error
+	if schema == "" {
+		rows, err = i.exec.QueryContext(ctx, `
+			SELECT a1.attname, c2.relname, a2.attname
+			FROM pg_catalog.pg_constraint con
+			LEFT JOIN pg_catalog.pg_class c1 ON con.conrelid = c1.oid
+			LEFT JOIN pg_catalog.pg_class c2 ON con.confrelid = c2.oid
+			LEFT JOIN pg_catalog.pg_attribute a1 ON c1.oid = a1.attrelid AND a1.attnum = con.conkey[1]
+			LEFT JOIN pg_catalog.pg_attribute a2 ON c2.oid = a2.attrelid AND a2.attnum = con.confkey[1]
+			WHERE c1.relname = $1
+				AND con.contype = 'f'
+				AND c1.relnamespace = c2.relnamespace
+				AND pg_catalog.pg_table_is_visible(c1.oid)
+		`, rel)
+	} else {
+		rows, err = i.exec.QueryContext(ctx, `
+			SELECT a1.attname, c2.relname, a2.attname
+			FROM pg_catalog.pg_constraint con
+			JOIN pg_catalog.pg_namespace n ON n.nspname = $2
+			LEFT JOIN pg_catalog.pg_class c1 ON con.conrelid = c1.oid
+			LEFT JOIN pg_catalog.pg_class c2 ON con.confrelid = c2.oid
+			LEFT JOIN pg_catalog.pg_attribute a1 ON c1.oid = a1.attrelid AND a1.attnum = con.conkey[1]
+			LEFT JOIN pg_catalog.pg_attribute a2 ON c2.oid = a2.attrelid AND a2.attnum = con.confkey[1]
+			WHERE c1.relname = $1
+				AND c1.relnamespace = n.oid
+				AND con.contype = 'f'
+				AND c1.relnamespace = c2.relnamespace
+		`, rel, schema)
+	}
+	if err != nil {
+		return nil, translatePostgresError(err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]backend.ForeignKeyTarget)
+	for rows.Next() {
+		var col, refTable, refCol string
+		if err := rows.Scan(&col, &refTable, &refCol); err != nil {
+			return nil, translatePostgresError(err)
+		}
+		out[col] = backend.ForeignKeyTarget{
+			Table:  refTable,
+			Column: refCol,
+		}
+	}
+	return out, translatePostgresError(rows.Err())
 }

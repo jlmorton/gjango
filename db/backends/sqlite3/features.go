@@ -1,6 +1,9 @@
 package sqlite3
 
-import "github.com/jlmorton/gjango/db/backend"
+import (
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
+)
 
 // Compile-time interface satisfaction check.
 var _ backend.Features = SQLiteFeatures{}
@@ -71,6 +74,12 @@ func NewFeatures() SQLiteFeatures {
 	f.CaseInsensitiveLike = true
 	f.HasSupportsRegexBackreferencing = false
 	f.MaxQueryParamsLimit = 999
+	f.ClosedCursorErrKind = dberr.ErrProgramming
+	f.MinDatabaseVersion = []int{3, 31}
+	f.IntrospectedFieldTypesMap["BigAutoField"] = "AutoField"
+	f.IntrospectedFieldTypesMap["DurationField"] = "BigIntegerField"
+	f.IntrospectedFieldTypesMap["GenericIPAddressField"] = "CharField"
+	f.IntrospectedFieldTypesMap["SmallAutoField"] = "AutoField"
 
 	return SQLiteFeatures{BaseFeatures: f}
 }
