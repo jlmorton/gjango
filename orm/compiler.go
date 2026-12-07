@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/dberr"
@@ -2859,6 +2860,8 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 
 	var placeholderRows [][]string
 	var paramRows [][]any
+	var preppedRows [][]any
+	hasNonLiteralExpr := false
 
 	if emptyInsert {
 		pkDefault := "NULL"
@@ -2871,30 +2874,30 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 		}
 	} else {
 		for _, obj := range iq.Objs {
-			var rowPH []string
-			var rowParams []any
+			var rowPrepped []any
 			for _, f := range fields {
 				rawVal, err := c.preSaveVal(f, obj)
 				if err != nil {
 					return nil, err
 				}
+				if _, isExpr := rawVal.(Expression); isExpr {
+					hasNonLiteralExpr = true
+				}
 				// If field has db_default and value is nil (or unset Go zero value on add), emit DEFAULT / db_default
 				if f.HasDBDefault() && !f.IsNull() && (rawVal == nil || (!f.HasDefault() && obj.State().Adding && isGoZeroValue(rawVal))) {
 					rawVal = NewDatabaseDefault(f)
+					hasNonLiteralExpr = true
 				}
 				prepped, err := c.prepareValue(f, rawVal)
 				if err != nil {
 					return nil, err
 				}
-				ph, p, err := c.fieldAsSQL(f, prepped)
-				if err != nil {
-					return nil, err
+				if _, isExpr := prepped.(Expression); isExpr {
+					hasNonLiteralExpr = true
 				}
-				rowPH = append(rowPH, ph)
-				rowParams = append(rowParams, p...)
+				rowPrepped = append(rowPrepped, prepped)
 			}
-			placeholderRows = append(placeholderRows, rowPH)
-			paramRows = append(paramRows, rowParams)
+			preppedRows = append(preppedRows, rowPrepped)
 		}
 	}
 
@@ -2942,6 +2945,40 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 	canBulk := c.Backend.Features().HasBulkInsert() &&
 		(len(returningFields) == 0 || c.Backend.Features().CanReturnColumnsFromBulkInsert())
 
+	if c.Backend != nil && c.Backend.Vendor() == "postgresql" && canBulk && !emptyInsert && len(preppedRows) > 1 && !hasNonLiteralExpr {
+		if baseTypes, ok := pgUnnestFieldTypes(fields, c.Backend); ok {
+			unnestExprs := make([]string, len(fields))
+			unnestArgs := make([]any, len(fields))
+			for colIdx := range fields {
+				colVals := make([]any, len(preppedRows))
+				for rowIdx, row := range preppedRows {
+					colVals[rowIdx] = pgNormalizeArrayElem(row[colIdx])
+				}
+				unnestArgs[colIdx] = formatPGArrayLiteral(colVals)
+				unnestExprs[colIdx] = fmt.Sprintf("(%s)::%s[]", c.NextPlaceholder(), baseTypes[colIdx])
+			}
+			sqlStr := fmt.Sprintf("%s SELECT * FROM UNNEST(%s)%s%s", header, strings.Join(unnestExprs, ", "), conflictSQL, returningSQL)
+			return []backend.SQLFragment{{SQL: sqlStr, Args: unnestArgs}}, nil
+		}
+	}
+
+	if !emptyInsert {
+		for _, rowPrepped := range preppedRows {
+			var rowPH []string
+			var rowParams []any
+			for i, prepped := range rowPrepped {
+				ph, p, err := c.fieldAsSQL(fields[i], prepped)
+				if err != nil {
+					return nil, err
+				}
+				rowPH = append(rowPH, ph)
+				rowParams = append(rowParams, p...)
+			}
+			placeholderRows = append(placeholderRows, rowPH)
+			paramRows = append(paramRows, rowParams)
+		}
+	}
+
 	if canBulk && len(placeholderRows) > 0 {
 		var valueTuples []string
 		var allParams []any
@@ -2959,6 +2996,50 @@ func (c *SQLInsertCompiler) AsSQL(returningFields []Field) ([]backend.SQLFragmen
 		fragments[i] = backend.SQLFragment{SQL: sqlStr, Args: paramRows[i]}
 	}
 	return fragments, nil
+}
+
+func pgUnnestFieldTypes(fields []Field, b backend.Backend) ([]string, bool) {
+	if len(fields) == 0 {
+		return nil, false
+	}
+	out := make([]string, len(fields))
+	for i, f := range fields {
+		if f == nil {
+			return nil, false
+		}
+		it := f.InternalType()
+		if fk, ok := f.(*ForeignKey); ok {
+			if tf := fk.resolveLeafTargetField(); tf != nil {
+				it = tf.InternalType()
+			}
+		}
+		switch it {
+		case "ArrayField", "BinaryField", "GeneratedField", "JSONField":
+			return nil, false
+		}
+		dt := f.DBType(b)
+		if dt == "" || strings.Contains(dt, "[]") {
+			return nil, false
+		}
+		if idx := strings.IndexByte(dt, '('); idx >= 0 {
+			dt = dt[:idx]
+		}
+		out[i] = strings.TrimSpace(dt)
+	}
+	return out, true
+}
+
+func pgNormalizeArrayElem(v any) any {
+	switch x := v.(type) {
+	case time.Time:
+		return x.Format("2006-01-02T15:04:05.999999999Z07:00")
+	case *time.Time:
+		if x == nil {
+			return nil
+		}
+		return x.Format("2006-01-02T15:04:05.999999999Z07:00")
+	}
+	return v
 }
 
 // ExecuteSQL executes the INSERT and returns any returned column values (via RETURNING or LastInsertID).
