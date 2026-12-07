@@ -92,7 +92,7 @@ func (f *ArrayField) SetModelMeta(meta *ModelMeta) {
 
 // GetPlaceholder returns the PostgreSQL typed parameter placeholder for ArrayField.
 func (f *ArrayField) GetPlaceholder(val any, b backend.Backend) string {
-	if b != nil && b.Vendor() == "postgresql" && val != nil {
+	if b != nil && b.Vendor() == "postgresql" {
 		if dt := f.DBType(b); dt != "" {
 			return "%s::" + dt
 		}
@@ -429,7 +429,7 @@ func NewHStoreField(name string, opts ...FieldOption) *HStoreField {
 func (f *HStoreField) InternalType() string { return "HStoreField" }
 
 func (f *HStoreField) GetPlaceholder(val any, b backend.Backend) string {
-	if b != nil && b.Vendor() == "postgresql" && val != nil {
+	if b != nil && b.Vendor() == "postgresql" {
 		return "%s::hstore"
 	}
 	return ""
@@ -439,6 +439,9 @@ func (f *HStoreField) GetPrepValue(val any) (any, error) {
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
 		return nil, err
+	}
+	if rv := reflect.ValueOf(u); rv.IsValid() && rv.Kind() == reflect.Map && rv.IsNil() {
+		return nil, nil
 	}
 	switch m := u.(type) {
 	case map[string]any:
@@ -516,6 +519,9 @@ func (f *HStoreField) GetDBPrepValue(val any, b backend.Backend, prepared bool) 
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
 		return nil, err
+	}
+	if rv := reflect.ValueOf(u); rv.IsValid() && rv.Kind() == reflect.Map && rv.IsNil() {
+		return nil, nil
 	}
 	if _, ok := u.(Expression); ok {
 		return u, nil
@@ -1296,7 +1302,7 @@ func (f *RangeField) SetModelMeta(meta *ModelMeta) {
 }
 
 func (f *RangeField) GetPlaceholder(val any, b backend.Backend) string {
-	if b != nil && b.Vendor() == "postgresql" && val != nil {
+	if b != nil && b.Vendor() == "postgresql" {
 		return "%s::" + f.PGType
 	}
 	return ""

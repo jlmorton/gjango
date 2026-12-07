@@ -9,6 +9,7 @@ import (
 	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/db/dberr"
+	"github.com/jlmorton/gjango/db/types"
 	"github.com/jlmorton/gjango/orm"
 )
 
@@ -780,38 +781,37 @@ type rangeSerializer struct {
 	value orm.RangeValue
 }
 
+func serializeRangeBound(v any) (string, map[string]struct{}, error) {
+	if v == nil {
+		return "None", nil, nil
+	}
+	if d, ok := v.(types.Decimal); ok {
+		v = DecimalValue{Value: d.String()}
+	} else if dp, ok := v.(*types.Decimal); ok && dp != nil {
+		v = DecimalValue{Value: dp.String()}
+	}
+	return serializeValue(v)
+}
+
 func (s rangeSerializer) Serialize() (string, []string, error) {
 	r := s.value
 	if r.Empty {
 		return "psycopg.types.range.Range(empty=True)", []string{"import psycopg.types.range"}, nil
 	}
 	imports := []string{"import psycopg.types.range"}
-	var lStr, uStr string
-	if r.Lower == nil {
-		lStr = "None"
-	} else {
-		var lImps map[string]struct{}
-		var err error
-		lStr, lImps, err = serializeValue(r.Lower)
-		if err != nil {
-			return "", nil, err
-		}
-		for imp := range lImps {
-			imports = append(imports, imp)
-		}
+	lStr, lImps, err := serializeRangeBound(r.Lower)
+	if err != nil {
+		return "", nil, err
 	}
-	if r.Upper == nil {
-		uStr = "None"
-	} else {
-		var uImps map[string]struct{}
-		var err error
-		uStr, uImps, err = serializeValue(r.Upper)
-		if err != nil {
-			return "", nil, err
-		}
-		for imp := range uImps {
-			imports = append(imports, imp)
-		}
+	for imp := range lImps {
+		imports = append(imports, imp)
+	}
+	uStr, uImps, err := serializeRangeBound(r.Upper)
+	if err != nil {
+		return "", nil, err
+	}
+	for imp := range uImps {
+		imports = append(imports, imp)
 	}
 	bounds := r.EffectiveBounds()
 	return fmt.Sprintf("psycopg.types.range.Range(%s, %s, %s)", lStr, uStr, pythonReprString(bounds)), imports, nil

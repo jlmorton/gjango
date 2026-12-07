@@ -1082,6 +1082,10 @@ func (l *BuiltinLookup) tryYearLookupSQL(compiler *SQLCompiler, b backend.Backen
 
 func (l *BuiltinLookup) formatOpSQL(b backend.Backend, lhsSQL, rhsSQL string, rhsIsExpr bool) string {
 	ciLike := b.Features().HasCaseInsensitiveLike()
+	escapeClause := " ESCAPE '\\'"
+	if b != nil && b.Vendor() == "postgresql" {
+		escapeClause = ""
+	}
 	switch l.Name {
 	case "exact":
 		if rhsSQL == "NULL" {
@@ -1098,28 +1102,28 @@ func (l *BuiltinLookup) formatOpSQL(b backend.Backend, lhsSQL, rhsSQL string, rh
 		return fmt.Sprintf("%s <= %s", lhsSQL, rhsSQL)
 	case "iexact":
 		if ciLike {
-			return fmt.Sprintf("%s LIKE %s ESCAPE '\\'", lhsSQL, rhsSQL)
+			return fmt.Sprintf("%s LIKE %s%s", lhsSQL, rhsSQL, escapeClause)
 		}
 		return fmt.Sprintf("UPPER(%s) = UPPER(%s)", lhsSQL, rhsSQL)
 	case "contains", "startswith", "endswith":
 		if rhsIsExpr {
 			pattern := patternExprRHS(l.Name, rhsSQL, b.Vendor())
-			return fmt.Sprintf("%s LIKE %s ESCAPE '\\'", lhsSQL, pattern)
+			return fmt.Sprintf("%s LIKE %s%s", lhsSQL, pattern, escapeClause)
 		}
-		return fmt.Sprintf("%s LIKE %s ESCAPE '\\'", lhsSQL, rhsSQL)
+		return fmt.Sprintf("%s LIKE %s%s", lhsSQL, rhsSQL, escapeClause)
 	case "icontains", "istartswith", "iendswith":
 		if ciLike {
 			if rhsIsExpr {
 				pattern := patternExprRHS(l.Name, rhsSQL, b.Vendor())
-				return fmt.Sprintf("%s LIKE %s ESCAPE '\\'", lhsSQL, pattern)
+				return fmt.Sprintf("%s LIKE %s%s", lhsSQL, pattern, escapeClause)
 			}
-			return fmt.Sprintf("%s LIKE %s ESCAPE '\\'", lhsSQL, rhsSQL)
+			return fmt.Sprintf("%s LIKE %s%s", lhsSQL, rhsSQL, escapeClause)
 		}
 		if rhsIsExpr {
 			pattern := patternExprRHS(l.Name, fmt.Sprintf("UPPER(%s)", rhsSQL), b.Vendor())
-			return fmt.Sprintf("UPPER(%s) LIKE %s ESCAPE '\\'", lhsSQL, pattern)
+			return fmt.Sprintf("UPPER(%s) LIKE %s%s", lhsSQL, pattern, escapeClause)
 		}
-		return fmt.Sprintf("UPPER(%s) LIKE UPPER(%s) ESCAPE '\\'", lhsSQL, rhsSQL)
+		return fmt.Sprintf("UPPER(%s) LIKE UPPER(%s)%s", lhsSQL, rhsSQL, escapeClause)
 	default:
 		return fmt.Sprintf("%s = %s", lhsSQL, rhsSQL)
 	}
@@ -1129,6 +1133,8 @@ func patternExprRHS(lookupName, rhsSQL, vendor string) string {
 	escaped := fmt.Sprintf("REPLACE(REPLACE(REPLACE(%s, '\\', '\\\\'), '%%', '\\%%'), '_', '\\_')", rhsSQL)
 	if vendor == "mysql" {
 		escaped = fmt.Sprintf("REPLACE(REPLACE(REPLACE(%s, '\\\\', '\\\\\\\\'), '%%', '\\%%'), '_', '\\_')", rhsSQL)
+	} else if vendor == "postgresql" {
+		escaped = fmt.Sprintf("REPLACE(REPLACE(REPLACE(%s, CHR(92), CHR(92)||CHR(92)), '%%', CHR(92)||'%%'), '_', CHR(92)||'_')", rhsSQL)
 	}
 	switch lookupName {
 	case "contains", "icontains":

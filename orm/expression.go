@@ -282,6 +282,11 @@ func pgNullSQL(f Field, b backend.Backend) string {
 		return "NULL::double precision"
 	case "JSONField":
 		return "NULL::jsonb"
+	case "ArrayField", "HStoreField", "IntegerRangeField", "BigIntegerRangeField",
+		"DecimalRangeField", "DateTimeRangeField", "DateRangeField", "SearchVectorField":
+		if dt := f.DBType(b); dt != "" {
+			return "NULL::" + dt
+		}
 	case "ForeignKey", "OneToOneField":
 		if dbType := f.DBType(b); dbType != "" {
 			if idx := strings.IndexByte(dbType, '('); idx >= 0 {

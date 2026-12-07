@@ -2006,6 +2006,9 @@ func (f *ArrayField) GetPrepValue(val any) (any, error) {
 	if err != nil || isNil {
 		return nil, err
 	}
+	if rv := reflect.ValueOf(u); rv.IsValid() && rv.Kind() == reflect.Slice && rv.IsNil() {
+		return nil, nil
+	}
 	elems, err := f.extractElems(u)
 	if err != nil {
 		return nil, err
@@ -2032,6 +2035,9 @@ func (f *ArrayField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (
 	u, isNil, err := unwrapValue(val)
 	if err != nil || isNil {
 		return nil, err
+	}
+	if rv := reflect.ValueOf(u); rv.IsValid() && rv.Kind() == reflect.Slice && rv.IsNil() {
+		return nil, nil
 	}
 	if _, ok := u.(Expression); ok {
 		return u, nil

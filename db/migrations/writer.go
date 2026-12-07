@@ -541,6 +541,11 @@ func serializeValue(v any) (string, map[string]struct{}, error) {
 	case Deconstructible:
 		path, args, kwargs := val.Deconstruct()
 		return serializeDeconstructed(path, args, kwargs)
+	case interface {
+		Deconstruct() (string, string, []any, map[string]any)
+	}:
+		_, path, args, kwargs := val.Deconstruct()
+		return serializeDeconstructed(path, args, kwargs)
 	}
 
 	// Generic slice/map handling.

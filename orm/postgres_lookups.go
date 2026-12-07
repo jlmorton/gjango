@@ -18,13 +18,13 @@ func init() {
 	}
 	for _, cls := range []string{"CharField", "TextField"} {
 		RegisterFieldClassLookup(cls, "trigram_similar", func(lhs Expression, rhs any) Lookup {
-			return newPGOperatorLookup("trigram_similar", "%%", lhs, rhs)
+			return newPGOperatorLookup("trigram_similar", "%", lhs, rhs)
 		})
 		RegisterFieldClassLookup(cls, "trigram_word_similar", func(lhs Expression, rhs any) Lookup {
-			return newPGOperatorLookup("trigram_word_similar", "%%>", lhs, rhs)
+			return newPGOperatorLookup("trigram_word_similar", "%>", lhs, rhs)
 		})
 		RegisterFieldClassLookup(cls, "trigram_strict_word_similar", func(lhs Expression, rhs any) Lookup {
-			return newPGOperatorLookup("trigram_strict_word_similar", "%%>>", lhs, rhs)
+			return newPGOperatorLookup("trigram_strict_word_similar", "%>>", lhs, rhs)
 		})
 		RegisterFieldClassTransform(cls, "unaccent", func(lhs Expression) *Transform {
 			return NewUnaccentTransform(lhs)
