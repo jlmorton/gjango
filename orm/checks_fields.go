@@ -1004,8 +1004,10 @@ func checkDateTimeFieldFixedDefault(f *DateTimeField) []CheckMessage {
 		}
 	case types.Date:
 		if !v.IsZero() {
-			dt := time.Date(v.Year, time.Month(v.Month), v.Day, 0, 0, 0, 0, time.UTC)
-			if isWithinTenSeconds(now, dt) {
+			lowerDate := now.Add(-10 * time.Second).Format("2006-01-02")
+			upperDate := now.Add(10 * time.Second).Format("2006-01-02")
+			valDate := v.String()
+			if valDate >= lowerDate && valDate <= upperDate {
 				return []CheckMessage{fixedDefaultWarning(f)}
 			}
 		}
