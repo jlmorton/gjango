@@ -1537,6 +1537,8 @@ func (f *RangeField) GetLookup(name string) (LookupConstructor, bool) {
 		return func(lhs Expression, rhs any) Lookup { return newRangeFuncBoolLookup("lower_inf", "lower_inf", lhs, rhs) }, true
 	case "upper_inf":
 		return func(lhs Expression, rhs any) Lookup { return newRangeFuncBoolLookup("upper_inf", "upper_inf", lhs, rhs) }, true
+	case "startswith", "endswith":
+		return nil, false
 	}
 	return f.defaultLookupFor(f.RangeInternalType, name)
 }
@@ -1573,6 +1575,11 @@ func (f *RangeField) Clean(val any, model Model) (any, error) {
 	prepped, err := f.GetPrepValue(u)
 	if err != nil {
 		return nil, err
+	}
+	if rv, ok := prepped.(RangeValue); ok && !rv.Empty && rv.Lower != nil && rv.Upper != nil {
+		if cmp, ok := compareRangeScalars(rv.Lower, rv.Upper); ok && cmp > 0 {
+			return nil, dberr.NewValidationError("The start of the range must not exceed the end of the range.", "bound_ordering", nil)
+		}
 	}
 	if err := ValidateField(f, prepped, model); err != nil {
 		return nil, applyFieldErrorMessage(f, err)

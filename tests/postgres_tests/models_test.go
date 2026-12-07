@@ -2339,6 +2339,20 @@ func toRangePtr(val any) *orm.RangeValue {
 		return r
 	case orm.RangeValue:
 		return &r
+	case [2]any:
+		rv := orm.RangeValue{Lower: r[0], Upper: r[1]}
+		return &rv
+	case []any:
+		if len(r) == 2 {
+			rv := orm.RangeValue{Lower: r[0], Upper: r[1]}
+			return &rv
+		}
+	default:
+		rv := reflect.ValueOf(val)
+		if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == 2 {
+			out := orm.RangeValue{Lower: rv.Index(0).Interface(), Upper: rv.Index(1).Interface()}
+			return &out
+		}
 	}
 	return nil
 }
