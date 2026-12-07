@@ -13,7 +13,10 @@ import (
 )
 
 // Compile-time interface satisfaction check.
-var _ backend.Introspection = (*MySQLIntrospection)(nil)
+var (
+	_ backend.Introspection    = (*MySQLIntrospection)(nil)
+	_ backend.IntrospectionExt = (*MySQLIntrospection)(nil)
+)
 
 // MySQLIntrospection implements backend.Introspection for MySQL 8.0+
 // using information_schema views.
@@ -94,6 +97,42 @@ func mapMySQLFieldType(dataType, columnType, extra string) string {
 	}
 
 	return fieldType
+}
+
+// IdentifierConverter returns name unchanged (or lowercased when IgnoresTableNameCase).
+func (i *MySQLIntrospection) IdentifierConverter(name string) string {
+	return name
+}
+
+// TableList returns TableInfo descriptors from information_schema.tables.
+func (i *MySQLIntrospection) TableList(ctx context.Context) ([]backend.TableInfo, error) {
+	const query = `
+		SELECT table_name,
+			CASE WHEN table_type = 'VIEW' THEN 'v' ELSE 't' END,
+			COALESCE(table_comment, '')
+		FROM information_schema.tables
+		WHERE table_schema = DATABASE()
+			AND table_type IN ('BASE TABLE', 'VIEW')
+		ORDER BY table_name
+	`
+	rows, err := i.exec.QueryContext(ctx, query)
+	if err != nil {
+		return nil, translateMySQLError(err)
+	}
+	defer rows.Close()
+
+	var list []backend.TableInfo
+	for rows.Next() {
+		var ti backend.TableInfo
+		if err := rows.Scan(&ti.Name, &ti.Type, &ti.Comment); err != nil {
+			return nil, translateMySQLError(err)
+		}
+		list = append(list, ti)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translateMySQLError(err)
+	}
+	return list, nil
 }
 
 // TableNames returns table (and optionally view) names in the current database
@@ -458,6 +497,88 @@ func parseCheckColumns(clause string) []string {
 		cols = appendUniqueString(cols, m[1])
 	}
 	return cols
+}
+
+// ParseConstraintColumns extracts backtick-quoted column names referenced in checkClause
+// that belong to tableColumns, matching Django's MySQL _parse_constraint_columns.
+func (i *MySQLIntrospection) ParseConstraintColumns(checkClause string, tableColumns []string) []string {
+	colSet := make(map[string]bool, len(tableColumns))
+	for _, c := range tableColumns {
+		colSet[c] = true
+	}
+	matches := backtickIdentRe.FindAllStringSubmatch(checkClause, -1)
+	var cols []string
+	for _, m := range matches {
+		if colSet[m[1]] {
+			cols = appendUniqueString(cols, m[1])
+		}
+	}
+	return cols
+}
+
+// PrimaryKeyColumns returns ordered primary key column names for tableName, or nil.
+func (i *MySQLIntrospection) PrimaryKeyColumns(ctx context.Context, tableName string) ([]string, error) {
+	cons, err := i.Constraints(ctx, tableName)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range cons {
+		if c.PrimaryKey && len(c.Columns) > 0 {
+			return c.Columns, nil
+		}
+	}
+	return nil, nil
+}
+
+// PrimaryKeyColumn returns the first primary key column name for tableName, or "".
+func (i *MySQLIntrospection) PrimaryKeyColumn(ctx context.Context, tableName string) (string, error) {
+	cols, err := i.PrimaryKeyColumns(ctx, tableName)
+	if err != nil || len(cols) == 0 {
+		return "", err
+	}
+	return cols[0], nil
+}
+
+// Relations returns {column_name: ForeignKeyTarget{Table, Column}} for foreign keys in tableName.
+func (i *MySQLIntrospection) Relations(ctx context.Context, tableName string) (map[string]backend.ForeignKeyTarget, error) {
+	const query = `
+		SELECT column_name, referenced_column_name, referenced_table_name
+		FROM information_schema.key_column_usage
+		WHERE table_name = ?
+			AND table_schema = DATABASE()
+			AND referenced_table_schema = DATABASE()
+			AND referenced_table_name IS NOT NULL
+			AND referenced_column_name IS NOT NULL
+	`
+	rows, err := i.exec.QueryContext(ctx, query, tableName)
+	if err != nil {
+		return nil, translateMySQLError(err)
+	}
+	defer rows.Close()
+	out := make(map[string]backend.ForeignKeyTarget)
+	for rows.Next() {
+		var col, refCol, refTable string
+		if err := rows.Scan(&col, &refCol, &refTable); err != nil {
+			return nil, translateMySQLError(err)
+		}
+		out[col] = backend.ForeignKeyTarget{Table: refTable, Column: refCol}
+	}
+	return out, translateMySQLError(rows.Err())
+}
+
+// SequenceList returns SequenceInfo for tableName's auto-increment column if present.
+func (i *MySQLIntrospection) SequenceList(ctx context.Context, tableName string) ([]backend.SequenceInfo, error) {
+	cols, err := i.TableDescription(ctx, tableName)
+	if err != nil {
+		return nil, err
+	}
+	var out []backend.SequenceInfo
+	for _, c := range cols {
+		if c.FieldType == "AutoField" || c.FieldType == "BigAutoField" || c.FieldType == "SmallAutoField" {
+			out = append(out, backend.SequenceInfo{Table: tableName, Column: c.Name})
+		}
+	}
+	return out, nil
 }
 
 func appendUniqueString(slice []string, item string) []string {

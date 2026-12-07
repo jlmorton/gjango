@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/dberr"
 	"github.com/jlmorton/gjango/db/types"
 )
@@ -737,9 +738,9 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 				pkField = customPK
 			}
 		}
-		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
+		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE), WithDBConstraint(m2m.DBConstraint), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
 		fkFrom.TargetMeta = source
-		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
+		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE), WithDBConstraint(m2m.DBConstraint), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
 		fkTo.TargetMeta = target
 
 		objName := source.ObjectName + "_" + m2m.Name()
@@ -995,4 +996,51 @@ func (r *Registry) CheckModel(m *ModelMeta) []CheckError {
 	}
 
 	return errs
+}
+
+// TruncateDefaultTableNames truncates default and auto-created M2M DBTable names
+// to b.Operations().MaxNameLength() matching Django's Options._prepare and
+// ManyToManyField._get_m2m_db_table.
+func (r *Registry) TruncateDefaultTableNames(b backend.Backend) {
+	if r == nil || b == nil || b.Operations() == nil {
+		return
+	}
+	maxLen := b.Operations().MaxNameLength()
+	if maxLen <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for _, m := range r.models {
+		if m == nil || m.AutoCreated {
+			continue
+		}
+		defaultName := m.AppLabel + "_" + m.ModelName
+		if m.DBTable == defaultName && len(m.DBTable) > maxLen {
+			oldName := m.DBTable
+			newName := b.Operations().TruncateName(oldName, maxLen)
+			if newName != oldName {
+				delete(r.byTable, oldName)
+				m.DBTable = newName
+				r.byTable[newName] = m
+			}
+		}
+	}
+	for _, m := range r.models {
+		if m == nil || m.AutoCreated {
+			continue
+		}
+		for _, m2m := range m.LocalManyToMany {
+			if m2m != nil && m2m.Through != nil && m2m.Through.AutoCreated {
+				base := strings.Trim(m.DBTable, `"`) + "_" + m2m.Name()
+				newName := b.Operations().TruncateName(base, maxLen)
+				if newName != m2m.Through.DBTable {
+					delete(r.byTable, m2m.Through.DBTable)
+					m2m.Through.DBTable = newName
+					r.byTable[newName] = m2m.Through
+				}
+			}
+		}
+	}
 }

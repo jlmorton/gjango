@@ -191,3 +191,129 @@ func (SQLiteOperations) AdaptDatetimeValue(v time.Time) (any, error) {
 func (SQLiteOperations) AdaptUUIDValue(v types.UUID) (any, error) {
 	return types.UUIDCompact(v), nil
 }
+
+// SQLFlush generates SQLite DELETE statements and optional sqlite_sequence resets,
+// matching Django 5.2's sqlite3/operations.py sql_flush().
+func (o SQLiteOperations) SQLFlush(tables []string, resetSequences bool, cascadeTables ...string) []string {
+	if len(tables) == 0 && len(cascadeTables) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var allTables []string
+	for _, t := range tables {
+		if !seen[t] {
+			seen[t] = true
+			allTables = append(allTables, t)
+		}
+	}
+	for _, t := range cascadeTables {
+		if !seen[t] {
+			seen[t] = true
+			allTables = append(allTables, t)
+		}
+	}
+	stmts := make([]string, 0, len(allTables)+1)
+	for _, t := range allTables {
+		stmts = append(stmts, fmt.Sprintf("DELETE FROM %s;", o.QuoteName(t)))
+	}
+	if resetSequences && len(allTables) > 0 {
+		quotedNames := make([]string, len(allTables))
+		for i, t := range allTables {
+			quotedNames[i] = "'" + strings.ReplaceAll(t, "'", "''") + "'"
+		}
+		stmts = append(stmts, fmt.Sprintf(
+			`UPDATE "sqlite_sequence" SET "seq" = 0 WHERE "name" IN (%s);`,
+			strings.Join(quotedNames, ", "),
+		))
+	}
+	return stmts
+}
+
+// LastExecutedQuery interpolates params into sqlStr for debug logging on SQLite,
+// avoiding SQLite's MAX_VARIABLE_NUMBER/MAX_COLUMN limit by formatting client-side.
+func (SQLiteOperations) LastExecutedQuery(sqlStr string, params []any) string {
+	if len(params) == 0 {
+		return sqlStr
+	}
+	var out strings.Builder
+	idx := 0
+	for i := 0; i < len(sqlStr); i++ {
+		if sqlStr[i] == '%' && i+1 < len(sqlStr) {
+			if sqlStr[i+1] == '%' {
+				out.WriteByte('%')
+				i++
+				continue
+			}
+			if sqlStr[i+1] == 's' && idx < len(params) {
+				out.WriteString(formatSQLiteParam(params[idx]))
+				idx++
+				i++
+				continue
+			}
+		}
+		if sqlStr[i] == '?' && idx < len(params) {
+			out.WriteString(formatSQLiteParam(params[idx]))
+			idx++
+			continue
+		}
+		out.WriteByte(sqlStr[i])
+	}
+	return out.String()
+}
+
+func formatSQLiteParam(v any) string {
+	if v == nil {
+		return "NULL"
+	}
+	switch x := v.(type) {
+	case string:
+		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
+	case bool:
+		if x {
+			return "1"
+		}
+		return "0"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return fmt.Sprint(x)
+	default:
+		return "'" + strings.ReplaceAll(fmt.Sprint(x), "'", "''") + "'"
+	}
+}
+
+// BulkBatchSize returns the maximum number of rows per SQLite batch insert,
+// capped at 500 for single-field inserts or MaxQueryParams()/numFields otherwise.
+func (SQLiteOperations) BulkBatchSize(fieldParamCounts []int, numObjects int) int {
+	if len(fieldParamCounts) == 0 {
+		if numObjects == 0 {
+			return 0
+		}
+		return numObjects
+	}
+	totalPerRow := 0
+	for _, c := range fieldParamCounts {
+		if c <= 0 {
+			c = 1
+		}
+		totalPerRow += c
+	}
+	if len(fieldParamCounts) == 1 && totalPerRow == 1 {
+		return 500
+	}
+	const maxQueryParams = 999
+	batch := maxQueryParams / totalPerRow
+	if batch < 1 {
+		return 1
+	}
+	return batch
+}
+
+// CheckDistinctAggregateSupport rejects DISTINCT on multi-argument SQLite aggregates.
+func (SQLiteOperations) CheckDistinctAggregateSupport(numSourceExprs int, distinct bool) error {
+	if distinct && numSourceExprs > 1 {
+		return dberr.NewNotSupportedError(
+			"SQLite doesn't support DISTINCT on aggregate functions accepting multiple arguments.",
+			nil,
+		)
+	}
+	return nil
+}

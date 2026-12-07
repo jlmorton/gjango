@@ -165,6 +165,25 @@ type DB struct {
 	runCommitHooksOnAutocommit bool
 	captures                   []*QueryCapture
 	closed                     bool
+
+	// Wave 13: Django wrapper, debug logging, health checks, thread sharing, and cursor controls.
+	executeWrappers          []ExecuteWrapperFunc
+	debug                    bool
+	queriesLimit             int
+	queriesLog               []DebugQueryEntry
+	debugLogger              func(DebugLogRecord)
+	warningHandler           func(string)
+	ownerGoroutineID         uint64
+	threadSharingCount       int
+	strictThreadSharing      bool
+	connHealthChecks         bool
+	needsHealthCheck         bool
+	errorsOccurred           bool
+	usableCheck              func() bool
+	initConnStateCalls       int
+	beginSQLOverride         string
+	disableServerSideCursors bool
+	connCreatedHooks         []func(*DB)
 }
 
 // Open opens a database connection pool using b.Open(dsn) and wraps it in a *DB.
@@ -191,10 +210,12 @@ func New(alias string, b backend.Backend, sqlDB *sql.DB) *DB {
 		alias = DefaultAlias
 	}
 	return &DB{
-		alias:      alias,
-		backend:    b,
-		sqlDB:      sqlDB,
-		autocommit: true,
+		alias:            alias,
+		backend:          b,
+		sqlDB:            sqlDB,
+		autocommit:       true,
+		queriesLimit:     defaultQueriesLimit,
+		ownerGoroutineID: currentGoroutineID(),
 	}
 }
 
@@ -287,6 +308,14 @@ func (d *DB) TranslateError(err error) error {
 
 // Close closes any pinned/manual/test/active-tx connections and the underlying *sql.DB pool.
 func (d *DB) Close() error {
+	d.mu.Lock()
+	strict := d.strictThreadSharing
+	d.mu.Unlock()
+	if strict {
+		if err := d.ValidateThreadSharing(); err != nil {
+			return err
+		}
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -417,7 +446,10 @@ func (d *DB) Reconnect() error {
 	d.sqlDB = sqlDB
 	d.closed = false
 	d.autocommit = true
+	d.needsHealthCheck = false
+	d.errorsOccurred = false
 	d.mu.Unlock()
+	d.fireConnectionCreated()
 	return nil
 }
 
@@ -520,6 +552,7 @@ func (d *DB) recordQuery(ctx context.Context, query string, args []any, dur time
 			c.append(entry)
 		}
 	}
+	d.recordDebugEntry(query, argsCopy, dur, false, 0)
 }
 
 // PinConn pins an explicit *sql.Conn at the DB level so queries without a
@@ -676,10 +709,23 @@ func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Re
 		return nil, err
 	}
 	start := time.Now()
-	res, err := target.ExecContext(ctx, query, args...)
+	var res sql.Result
+	var err error
+	if wrappers := d.ExecuteWrappers(); len(wrappers) > 0 {
+		err = d.runWithWrappers(query, args, false, nil, func(wSQL string, wParams []any, _ bool, _ ExecuteWrapperContext) error {
+			var execErr error
+			res, execErr = target.ExecContext(ctx, wSQL, wParams...)
+			query = wSQL
+			args = wParams
+			return execErr
+		})
+	} else {
+		res, err = target.ExecContext(ctx, query, args...)
+	}
 	dur := time.Since(start)
 	if err != nil {
 		err = d.TranslateError(err)
+		d.markErrorOccurred()
 	}
 	d.recordQuery(ctx, query, args, dur, err)
 	return res, err
@@ -704,10 +750,23 @@ func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.
 		return nil, err
 	}
 	start := time.Now()
-	rows, err := target.QueryContext(ctx, query, args...)
+	var rows *sql.Rows
+	var err error
+	if wrappers := d.ExecuteWrappers(); len(wrappers) > 0 {
+		err = d.runWithWrappers(query, args, false, nil, func(wSQL string, wParams []any, _ bool, _ ExecuteWrapperContext) error {
+			var qErr error
+			rows, qErr = target.QueryContext(ctx, wSQL, wParams...)
+			query = wSQL
+			args = wParams
+			return qErr
+		})
+	} else {
+		rows, err = target.QueryContext(ctx, query, args...)
+	}
 	dur := time.Since(start)
 	if err != nil {
 		err = d.TranslateError(err)
+		d.markErrorOccurred()
 	}
 	d.recordQuery(ctx, query, args, dur, err)
 	return rows, err
@@ -853,6 +912,12 @@ func (d *DB) canReleaseSavepoints() bool {
 }
 
 func (d *DB) beginSQL() string {
+	d.mu.Lock()
+	ov := d.beginSQLOverride
+	d.mu.Unlock()
+	if ov != "" {
+		return ov
+	}
 	return "BEGIN"
 }
 

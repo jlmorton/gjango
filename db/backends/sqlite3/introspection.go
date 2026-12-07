@@ -15,7 +15,10 @@ import (
 )
 
 // Compile-time interface satisfaction check.
-var _ backend.Introspection = (*SQLiteIntrospection)(nil)
+var (
+	_ backend.Introspection    = (*SQLiteIntrospection)(nil)
+	_ backend.IntrospectionExt = (*SQLiteIntrospection)(nil)
+)
 
 // SQLiteIntrospection implements backend.Introspection for SQLite3.
 type SQLiteIntrospection struct {
@@ -81,29 +84,53 @@ func mapSQLiteFieldType(dataType string, isSinglePK, hasJSONConstraint bool) str
 	return fieldType
 }
 
-// TableNames returns table (and optionally view) names ordered alphabetically,
-// excluding internal SQLite system tables such as sqlite_sequence.
-func (i *SQLiteIntrospection) TableNames(ctx context.Context, includeViews bool) ([]string, error) {
-	query := `SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'sqlite_sequence' AND name NOT LIKE 'sqlite_%' ORDER BY name`
-	if includeViews {
-		query = `SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name != 'sqlite_sequence' AND name NOT LIKE 'sqlite_%' ORDER BY name`
-	}
+// IdentifierConverter returns name unchanged for SQLite.
+func (i *SQLiteIntrospection) IdentifierConverter(name string) string {
+	return name
+}
+
+// TableList returns TableInfo descriptors for tables and views, excluding internal sqlite_* tables.
+func (i *SQLiteIntrospection) TableList(ctx context.Context) ([]backend.TableInfo, error) {
+	const query = `
+		SELECT name, substr(type, 1, 1)
+		FROM sqlite_master
+		WHERE type IN ('table', 'view')
+			AND name != 'sqlite_sequence'
+			AND name NOT LIKE 'sqlite_%'
+		ORDER BY name
+	`
 	rows, err := i.exec.QueryContext(ctx, query)
 	if err != nil {
 		return nil, translateSQLiteError(err)
 	}
 	defer rows.Close()
 
-	var names []string
+	var list []backend.TableInfo
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var ti backend.TableInfo
+		if err := rows.Scan(&ti.Name, &ti.Type); err != nil {
 			return nil, translateSQLiteError(err)
 		}
-		names = append(names, name)
+		list = append(list, ti)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, translateSQLiteError(err)
+	}
+	return list, nil
+}
+
+// TableNames returns table (and optionally view) names ordered alphabetically,
+// excluding internal SQLite system tables such as sqlite_sequence.
+func (i *SQLiteIntrospection) TableNames(ctx context.Context, includeViews bool) ([]string, error) {
+	list, err := i.TableList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, ti := range list {
+		if ti.Type == "t" || (includeViews && ti.Type == "v") {
+			names = append(names, ti.Name)
+		}
 	}
 	return names, nil
 }
@@ -198,16 +225,17 @@ func (i *SQLiteIntrospection) TableDescription(ctx context.Context, tableName st
 		}
 
 		cols = append(cols, backend.ColumnInfo{
-			Name:         r.name,
-			TypeName:     r.typ,
-			FieldType:    fieldType,
-			DisplaySize:  displaySize,
-			InternalSize: internalSize,
-			Precision:    precision,
-			Scale:        scale,
-			Nullable:     r.notnull == 0,
-			Default:      dflt,
-			Collation:    collations[r.name],
+			Name:             r.name,
+			TypeName:         r.typ,
+			FieldType:        fieldType,
+			DisplaySize:      displaySize,
+			InternalSize:     internalSize,
+			Precision:        precision,
+			Scale:            scale,
+			Nullable:         r.notnull == 0,
+			Default:          dflt,
+			Collation:        collations[r.name],
+			HasAutoIncrement: fieldType == "AutoField",
 		})
 	}
 	return cols, nil
@@ -269,7 +297,7 @@ func (i *SQLiteIntrospection) Constraints(ctx context.Context, tableName string)
 			Unique:  idx.unique != 0,
 			Index:   true,
 			Orders:  orders,
-			Type:    "btree",
+			Type:    "idx",
 		}
 	}
 
@@ -401,6 +429,11 @@ func (i *SQLiteIntrospection) indexColumns(ctx context.Context, indexName string
 	return cols, nil
 }
 
+// PrimaryKeyColumns returns ordered primary key column names for tableName, or nil if none.
+func (i *SQLiteIntrospection) PrimaryKeyColumns(ctx context.Context, tableName string) ([]string, error) {
+	return i.primaryKeyColumns(ctx, tableName)
+}
+
 // PrimaryKeyColumn returns the first primary key column name for tableName, or "".
 func (i *SQLiteIntrospection) PrimaryKeyColumn(ctx context.Context, tableName string) (string, error) {
 	cols, err := i.primaryKeyColumns(ctx, tableName)
@@ -408,6 +441,34 @@ func (i *SQLiteIntrospection) PrimaryKeyColumn(ctx context.Context, tableName st
 		return "", err
 	}
 	return cols[0], nil
+}
+
+// Relations returns {column_name: ForeignKeyTarget{Table, Column}} for all foreign keys in tableName.
+func (i *SQLiteIntrospection) Relations(ctx context.Context, tableName string) (map[string]backend.ForeignKeyTarget, error) {
+	fks, err := i.foreignKeysRaw(ctx, tableName)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]backend.ForeignKeyTarget, len(fks))
+	for _, fk := range fks {
+		out[fk.fromCol] = backend.ForeignKeyTarget{
+			Table:  fk.refTable,
+			Column: fk.toCol,
+		}
+	}
+	return out, nil
+}
+
+// SequenceList returns SequenceInfo for tableName's primary key column (SQLite style).
+func (i *SQLiteIntrospection) SequenceList(ctx context.Context, tableName string) ([]backend.SequenceInfo, error) {
+	pkCol, err := i.PrimaryKeyColumn(ctx, tableName)
+	if err != nil {
+		return nil, err
+	}
+	if pkCol == "" {
+		return nil, nil
+	}
+	return []backend.SequenceInfo{{Table: tableName, Column: pkCol}}, nil
 }
 
 func (i *SQLiteIntrospection) primaryKeyColumns(ctx context.Context, tableName string) ([]string, error) {
@@ -799,6 +860,72 @@ func parseCreateTableSQL(sqlText string) parsedCreateTable {
 		})
 	}
 	return res
+}
+
+// ParseColumnOrConstraintDefinition parses a single SQLite column or table constraint
+// definition fragment, matching Django's SQLite DatabaseIntrospection._parse_column_or_constraint_definition.
+func (i *SQLiteIntrospection) ParseColumnOrConstraintDefinition(defSQL string, columns []string) (string, *backend.ConstraintInfo, *backend.ConstraintInfo) {
+	colSet := make(map[string]bool, len(columns))
+	for _, c := range columns {
+		colSet[c] = true
+	}
+	trimmed := strings.TrimSpace(defSQL)
+	trimmed = strings.TrimRight(trimmed, ",;")
+	toks := tokenizeSQL(trimmed)
+	if len(toks) == 0 {
+		return "", nil, nil
+	}
+	isTableConstraint := isTableConstraintStart(toks)
+	var fieldName, constraintName string
+	if isTableConstraint {
+		if strings.EqualFold(toks[0].val, "CONSTRAINT") && len(toks) >= 2 {
+			constraintName = toks[1].val
+		}
+	} else {
+		fieldName = toks[0].val
+	}
+	var uniqueCols []string
+	var checkCols []string
+	for j := 0; j < len(toks); j++ {
+		t := toks[j]
+		if t.kind != tokWord {
+			continue
+		}
+		upper := strings.ToUpper(t.val)
+		if upper == "UNIQUE" {
+			if isTableConstraint {
+				colsInParens, nextIdx := extractParenIdentList(toks, j+1)
+				uniqueCols = append(uniqueCols, colsInParens...)
+				j = nextIdx
+			} else if fieldName != "" {
+				uniqueCols = []string{fieldName}
+			}
+		} else if upper == "CHECK" {
+			exprToks, nextIdx := extractParenTokens(toks, j+1)
+			seen := make(map[string]bool)
+			for _, et := range exprToks {
+				if (et.kind == tokWord || et.kind == tokIdent) && colSet[et.val] && !seen[et.val] {
+					seen[et.val] = true
+					checkCols = append(checkCols, et.val)
+				}
+			}
+			j = nextIdx
+		}
+	}
+	var uniqueCI, checkCI *backend.ConstraintInfo
+	if len(uniqueCols) > 0 {
+		uniqueCI = &backend.ConstraintInfo{
+			Columns: uniqueCols,
+			Unique:  true,
+		}
+	}
+	if len(checkCols) > 0 {
+		checkCI = &backend.ConstraintInfo{
+			Columns: checkCols,
+			Check:   true,
+		}
+	}
+	return constraintName, uniqueCI, checkCI
 }
 
 func parseTableConstraints(sqlText string, cols map[string]bool) map[string]backend.ConstraintInfo {

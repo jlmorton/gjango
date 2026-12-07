@@ -499,6 +499,9 @@ func SetAutocommit(ctx context.Context, db *DB, autocommit bool) error {
 	db.mu.Unlock()
 
 	if !autocommit {
+		if err := db.EnsureConnection(ctx); err != nil {
+			return err
+		}
 		if db.sqlDB == nil {
 			return dberr.NewInterfaceError("database connection is not initialized", nil)
 		}

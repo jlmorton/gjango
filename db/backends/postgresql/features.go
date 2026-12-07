@@ -1,6 +1,9 @@
 package postgresql
 
-import "github.com/jlmorton/gjango/db/backend"
+import (
+	"github.com/jlmorton/gjango/db/backend"
+	"github.com/jlmorton/gjango/db/dberr"
+)
 
 // Compile-time interface satisfaction check.
 var _ backend.Features = PostgresFeatures{}
@@ -87,6 +90,30 @@ func NewFeatures() PostgresFeatures {
 		"swedish_ci":    "sv-x-icu",
 		"virtual":       "sv-x-icu",
 	}
+	f.IntrospectedFieldTypesMap["PositiveBigIntegerField"] = "BigIntegerField"
+	f.IntrospectedFieldTypesMap["PositiveIntegerField"] = "IntegerField"
+	f.IntrospectedFieldTypesMap["PositiveSmallIntegerField"] = "SmallIntegerField"
+	f.HasCanIntrospectMaterializedViews = true
+	f.HasHasRealDatatype = true
+	f.HasSupportsParamstylePyformat = true
+	f.ClosedCursorErrKind = dberr.ErrInterface
+	f.MinDatabaseVersion = []int{14}
+	f.CreateTestProcWithoutParamsSQL = `
+		CREATE FUNCTION test_procedure () RETURNS void AS $$
+		DECLARE
+			V_I INTEGER;
+		BEGIN
+			V_I := 1;
+		END;
+	$$ LANGUAGE plpgsql;`
+	f.CreateTestProcWithIntParamSQL = `
+		CREATE FUNCTION test_procedure (P_I INTEGER) RETURNS void AS $$
+		DECLARE
+			V_I INTEGER;
+		BEGIN
+			V_I := P_I;
+		END;
+	$$ LANGUAGE plpgsql;`
 
 	return PostgresFeatures{BaseFeatures: f}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jlmorton/gjango/db/backend"
@@ -225,6 +226,8 @@ func (PostgresOperations) LookupCast(lookupType, internalType string) string {
 			return "%s"
 		}
 		switch internalType {
+		case "":
+			return "%s::text"
 		case "GenericIPAddressField":
 			return "HOST(%s)"
 		case "AutoField", "BigAutoField", "SmallAutoField",
@@ -260,4 +263,103 @@ func formatPGInterval(v types.Duration) string {
 		return fmt.Sprintf("%s%02d:%02d:%02d", sign, hours, mins, secs)
 	}
 	return fmt.Sprintf("%s%02d:%02d:%02d.%06d", sign, hours, mins, secs, frac)
+}
+
+// SQLFlush generates PostgreSQL TRUNCATE statements matching Django 5.2's postgresql/operations.py sql_flush().
+func (o PostgresOperations) SQLFlush(tables []string, resetSequences, allowCascade bool) []string {
+	if len(tables) == 0 {
+		return nil
+	}
+	quoted := make([]string, len(tables))
+	for i, t := range tables {
+		quoted[i] = o.QuoteName(t)
+	}
+	stmt := "TRUNCATE " + strings.Join(quoted, ", ")
+	if resetSequences {
+		stmt += " RESTART IDENTITY"
+	}
+	if allowCascade {
+		stmt += " CASCADE"
+	}
+	stmt += ";"
+	return []string{stmt}
+}
+
+// ComposeSQL renders sqlStr with bound parameters escaped as PostgreSQL literals,
+// matching Django 5.2's postgresql/operations.py compose_sql().
+func (PostgresOperations) ComposeSQL(sqlStr string, params []any) string {
+	if len(params) == 0 {
+		return sqlStr
+	}
+	var out strings.Builder
+	idx := 0
+	for i := 0; i < len(sqlStr); i++ {
+		if sqlStr[i] == '%' && i+1 < len(sqlStr) {
+			if sqlStr[i+1] == '%' {
+				out.WriteByte('%')
+				i++
+				continue
+			}
+			if sqlStr[i+1] == 's' && idx < len(params) {
+				out.WriteString(formatPGLiteral(params[idx]))
+				idx++
+				i++
+				continue
+			}
+		}
+		if sqlStr[i] == '?' && idx < len(params) {
+			out.WriteString(formatPGLiteral(params[idx]))
+			idx++
+			continue
+		}
+		out.WriteByte(sqlStr[i])
+	}
+	return out.String()
+}
+
+// LastExecutedQuery returns ComposeSQL(sqlStr, params).
+func (o PostgresOperations) LastExecutedQuery(sqlStr string, params []any) string {
+	return o.ComposeSQL(sqlStr, params)
+}
+
+func formatPGLiteral(v any) string {
+	if v == nil {
+		return "NULL"
+	}
+	switch x := v.(type) {
+	case string:
+		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return fmt.Sprint(x)
+	default:
+		return "'" + strings.ReplaceAll(fmt.Sprint(x), "'", "''") + "'"
+	}
+}
+
+var psycopgVerRe = regexp.MustCompile(`^(\d+)\.(\d+)(?:\.(\d+))?`)
+
+// PsycopgVersion parses a psycopg version string into integer tuple components,
+// matching django.db.backends.postgresql.base.psycopg_version().
+func PsycopgVersion(versionStr string) []int {
+	m := psycopgVerRe.FindStringSubmatch(strings.TrimSpace(versionStr))
+	if len(m) < 3 {
+		return nil
+	}
+	var out []int
+	for _, part := range m[1:] {
+		if part == "" {
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			break
+		}
+		out = append(out, n)
+	}
+	return out
 }

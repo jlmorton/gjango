@@ -446,6 +446,19 @@ type Features interface {
 	TestCollations() map[string]string
 	MaxQueryParams() int
 	MaxInListSize() int
+	IntrospectedFieldTypes() map[string]string
+	BareSelectSuffix() string
+	SupportsSequenceReset() bool
+	CanIntrospectMaterializedViews() bool
+	CanIntrospectJSONField() bool
+	HasRealDatatype() bool
+	SupportsIndexColumnOrdering() bool
+	SupportsParamstylePyformat() bool
+	SupportsCallprocKwargs() bool
+	CreateTestProcedureWithoutParamsSQL() string
+	CreateTestProcedureWithIntParamSQL() string
+	ClosedCursorErrorKind() error
+	MinimumDatabaseVersion() []int
 }
 
 // BaseFeatures is a struct-backed implementation of Features matching Django 5.2's
@@ -551,6 +564,19 @@ type BaseFeatures struct {
 	TestCollationsMap                          map[string]string
 	MaxQueryParamsLimit                        int
 	MaxInListLimit                             int
+	IntrospectedFieldTypesMap                  map[string]string
+	BareSelectSuffixStr                        string
+	HasSupportsSequenceReset                   bool
+	HasCanIntrospectMaterializedViews          bool
+	HasCanIntrospectJSONField                  bool
+	HasHasRealDatatype                         bool
+	HasSupportsIndexColumnOrdering             bool
+	HasSupportsParamstylePyformat              bool
+	HasSupportsCallprocKwargs                  bool
+	CreateTestProcWithoutParamsSQL             string
+	CreateTestProcWithIntParamSQL              string
+	ClosedCursorErrKind                        error
+	MinDatabaseVersion                         []int
 }
 
 // DefaultBaseFeatures returns a BaseFeatures populated with Django 5.2
@@ -600,6 +626,27 @@ func DefaultBaseFeatures() BaseFeatures {
 		HasSupportsCollationOnTextField:          true,
 		HasSupportsNonDeterministicCollations:    true,
 		HasSupportsIndexOnTextField:              true,
+		HasSupportsSequenceReset:                 true,
+		HasSupportsIndexColumnOrdering:           true,
+		HasCanIntrospectJSONField:                true,
+		ClosedCursorErrKind:                      dberr.ErrProgramming,
+		IntrospectedFieldTypesMap: map[string]string{
+			"AutoField":                 "AutoField",
+			"BigAutoField":              "BigAutoField",
+			"BigIntegerField":           "BigIntegerField",
+			"BinaryField":               "BinaryField",
+			"BooleanField":              "BooleanField",
+			"CharField":                 "CharField",
+			"DurationField":             "DurationField",
+			"GenericIPAddressField":     "GenericIPAddressField",
+			"IntegerField":              "IntegerField",
+			"PositiveBigIntegerField":   "PositiveBigIntegerField",
+			"PositiveIntegerField":      "PositiveIntegerField",
+			"PositiveSmallIntegerField": "PositiveSmallIntegerField",
+			"SmallAutoField":            "SmallAutoField",
+			"SmallIntegerField":         "SmallIntegerField",
+			"TimeField":                 "TimeField",
+		},
 	}
 }
 
@@ -710,6 +757,25 @@ func (f BaseFeatures) SchemaEditorUsesClientsideParamBinding() bool {
 func (f BaseFeatures) TestCollations() map[string]string { return f.TestCollationsMap }
 func (f BaseFeatures) MaxQueryParams() int               { return f.MaxQueryParamsLimit }
 func (f BaseFeatures) MaxInListSize() int                { return f.MaxInListLimit }
+func (f BaseFeatures) IntrospectedFieldTypes() map[string]string {
+	return f.IntrospectedFieldTypesMap
+}
+func (f BaseFeatures) BareSelectSuffix() string                { return f.BareSelectSuffixStr }
+func (f BaseFeatures) SupportsSequenceReset() bool           { return f.HasSupportsSequenceReset }
+func (f BaseFeatures) CanIntrospectMaterializedViews() bool  { return f.HasCanIntrospectMaterializedViews }
+func (f BaseFeatures) CanIntrospectJSONField() bool          { return f.HasCanIntrospectJSONField }
+func (f BaseFeatures) HasRealDatatype() bool                 { return f.HasHasRealDatatype }
+func (f BaseFeatures) SupportsIndexColumnOrdering() bool     { return f.HasSupportsIndexColumnOrdering }
+func (f BaseFeatures) SupportsParamstylePyformat() bool      { return f.HasSupportsParamstylePyformat }
+func (f BaseFeatures) SupportsCallprocKwargs() bool          { return f.HasSupportsCallprocKwargs }
+func (f BaseFeatures) CreateTestProcedureWithoutParamsSQL() string {
+	return f.CreateTestProcWithoutParamsSQL
+}
+func (f BaseFeatures) CreateTestProcedureWithIntParamSQL() string {
+	return f.CreateTestProcWithIntParamSQL
+}
+func (f BaseFeatures) ClosedCursorErrorKind() error  { return f.ClosedCursorErrKind }
+func (f BaseFeatures) MinimumDatabaseVersion() []int { return f.MinDatabaseVersion }
 
 // DeferrableMode specifies constraint deferrability.
 type DeferrableMode string
@@ -836,17 +902,25 @@ type TableInfo struct {
 
 // ColumnInfo describes a table column returned by Introspection.TableDescription.
 type ColumnInfo struct {
-	Name         string
-	TypeName     string
-	FieldType    string
-	DisplaySize  int
-	InternalSize int
-	Precision    int
-	Scale        int
-	Nullable     bool
-	Default      types.Null[string]
-	Collation    string
-	Comment      string
+	Name             string
+	TypeName         string
+	FieldType        string
+	DisplaySize      int
+	InternalSize     int
+	Precision        int
+	Scale            int
+	Nullable         bool
+	Default          types.Null[string]
+	Collation        string
+	Comment          string
+	HasAutoIncrement bool
+}
+
+// SequenceInfo describes an auto-increment/serial sequence owned by a table column.
+type SequenceInfo struct {
+	Name   string
+	Table  string
+	Column string
 }
 
 // ForeignKeyTarget describes the referenced table and column of a foreign key constraint.
