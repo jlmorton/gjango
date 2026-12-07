@@ -1670,17 +1670,21 @@ func (g *GEOSGeometry) GML(version ...int) string {
 }
 
 func (g *GEOSGeometry) gml2() string {
+	srsAttr := ""
+	if g.hasSRID && g.srid > 0 {
+		srsAttr = fmt.Sprintf(` srsName="EPSG:%d"`, g.srid)
+	}
 	switch g.typeID {
 	case GeomTypePoint:
-		return "<gml:Point><gml:coordinates>" + gmlCoords(g.coords) + "</gml:coordinates></gml:Point>"
+		return "<gml:Point" + srsAttr + "><gml:coordinates>" + gmlCoords(g.coords) + "</gml:coordinates></gml:Point>"
 	case GeomTypeLineString, GeomTypeLinearRing:
-		return "<gml:LineString><gml:coordinates>" + gmlCoords(g.coords) + "</gml:coordinates></gml:LineString>"
+		return "<gml:LineString" + srsAttr + "><gml:coordinates>" + gmlCoords(g.coords) + "</gml:coordinates></gml:LineString>"
 	case GeomTypePolygon:
 		if g.Empty() {
-			return "<gml:Polygon/>"
+			return "<gml:Polygon" + srsAttr + "/>"
 		}
 		var b strings.Builder
-		b.WriteString("<gml:Polygon><gml:outerBoundaryIs><gml:LinearRing><gml:coordinates>")
+		b.WriteString("<gml:Polygon" + srsAttr + "><gml:outerBoundaryIs><gml:LinearRing><gml:coordinates>")
 		b.WriteString(gmlCoords(g.rings[0].coords))
 		b.WriteString("</gml:coordinates></gml:LinearRing></gml:outerBoundaryIs>")
 		for _, h := range g.rings[1:] {
@@ -1745,11 +1749,15 @@ func (g *GEOSGeometry) gml3() string {
 	if g.hasSRID && g.srid > 0 {
 		srsAttr = fmt.Sprintf(` srsName="EPSG:%d"`, g.srid)
 	}
+	dim := 2
+	if g.HasZ() {
+		dim = 3
+	}
 	switch g.typeID {
 	case GeomTypePoint:
-		return fmt.Sprintf("<gml:Point%s><gml:pos>%s</gml:pos></gml:Point>", srsAttr, gml3PosList(g.coords))
+		return fmt.Sprintf(`<gml:Point%s><gml:pos srsDimension="%d">%s</gml:pos></gml:Point>`, srsAttr, dim, gml3PosList(g.coords))
 	case GeomTypeLineString, GeomTypeLinearRing:
-		return fmt.Sprintf("<gml:LineString%s><gml:posList>%s</gml:posList></gml:LineString>", srsAttr, gml3PosList(g.coords))
+		return fmt.Sprintf(`<gml:LineString%s><gml:posList srsDimension="%d">%s</gml:posList></gml:LineString>`, srsAttr, dim, gml3PosList(g.coords))
 	case GeomTypePolygon:
 		if g.Empty() {
 			return fmt.Sprintf("<gml:Polygon%s/>", srsAttr)

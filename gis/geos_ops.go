@@ -878,6 +878,34 @@ func (g *GEOSGeometry) Union(other *GEOSGeometry) *GEOSGeometry {
 	if other == nil || other.Empty() {
 		return g.Clone()
 	}
+	if !g.BBOverlaps(other) {
+		isPolyA := g.typeID == GeomTypePolygon || g.typeID == GeomTypeMultiPolygon
+		isPolyB := other.typeID == GeomTypePolygon || other.typeID == GeomTypeMultiPolygon
+		if isPolyA && isPolyB {
+			var polys []*GEOSGeometry
+			if g.typeID == GeomTypePolygon {
+				polys = append(polys, g.Clone())
+			} else {
+				for _, ch := range g.geoms {
+					polys = append(polys, ch.Clone())
+				}
+			}
+			if other.typeID == GeomTypePolygon {
+				polys = append(polys, other.Clone())
+			} else {
+				for _, ch := range other.geoms {
+					polys = append(polys, ch.Clone())
+				}
+			}
+			mp, err := NewMultiPolygon(polys...)
+			if err == nil {
+				if g.hasSRID {
+					mp.SetSRID(g.srid)
+				}
+				return mp
+			}
+		}
+	}
 	res := booleanOp(g, other, boolUnion)
 	if g.hasSRID {
 		res.SetSRID(g.srid)
@@ -886,7 +914,7 @@ func (g *GEOSGeometry) Union(other *GEOSGeometry) *GEOSGeometry {
 }
 
 func (g *GEOSGeometry) Intersection(other *GEOSGeometry) *GEOSGeometry {
-	if g == nil || other == nil || g.Empty() || other.Empty() {
+	if g == nil || other == nil || g.Empty() || other.Empty() || !g.BBOverlaps(other) {
 		gc, _ := NewGeometryCollection()
 		return gc
 	}
@@ -902,7 +930,7 @@ func (g *GEOSGeometry) Difference(other *GEOSGeometry) *GEOSGeometry {
 		gc, _ := NewGeometryCollection()
 		return gc
 	}
-	if other == nil || other.Empty() {
+	if other == nil || other.Empty() || !g.BBOverlaps(other) {
 		return g.Clone()
 	}
 	res := booleanOp(g, other, boolDifference)
