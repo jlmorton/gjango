@@ -730,7 +730,7 @@ func combineSearchQueries(lhs, rhs SearchQueryCombinable, op string) *CombinedSe
 }
 
 // CombineSearchQueries combines two SearchQuery values, returning a TypeError-wrapped expression if either is invalid.
-func CombineSearchQueries(lhs, op string, rhs any) *CombinedSearchQuery {
+func CombineSearchQueries(lhs any, op string, rhs any) *CombinedSearchQuery {
 	return combineSearchQueriesAny(lhs, op, rhs)
 }
 

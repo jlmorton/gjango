@@ -673,6 +673,9 @@ func ValidateConstraintDef(c ConstraintDef) error {
 				return dberr.NewFieldError("Exclusion constraints only support GiST or SP-GiST indexes.", nil)
 			}
 		}
+		if c.Deferrable != DeferrableNone && c.Deferrable != DeferrableDeferred && c.Deferrable != DeferrableImmediate {
+			return dberr.NewFieldError("ExclusionConstraint.deferrable must be a Deferrable instance.", nil)
+		}
 		if len(c.ExclusionExprs) == 0 && len(c.Expressions) == 0 {
 			return dberr.NewFieldError("At least one expression is required to define an exclusion constraint.", nil)
 		}
@@ -888,6 +891,18 @@ func qNodeRefsExcluded(meta *ModelMeta, qNode *QNode, exclSet map[string]struct{
 	return exprRefsExcluded(meta, q.Where, exclSet)
 }
 
+func fieldDBDefaultSQL(f Field, b backend.Backend) string {
+	if s := f.DBDefaultSQL(); s != "" {
+		return s
+	}
+	if b != nil {
+		if spec, err := f.ColumnSpec(nil, b); err == nil && spec.DBDefaultSQL != "" {
+			return spec.DBDefaultSQL
+		}
+	}
+	return ""
+}
+
 func instanceFieldExprMap(db *conn.DB, meta *ModelMeta, instance Model) map[string]Expression {
 	res := make(map[string]Expression, len(meta.ConcreteFields))
 	var b backend.Backend
@@ -905,10 +920,11 @@ func instanceFieldExprMap(db *conn.DB, meta *ModelMeta, instance Model) map[stri
 			continue
 		}
 		if f.HasDBDefault() && !f.IsNull() && !f.HasDefault() && instance.State().Adding && isGoZeroValue(v) {
-			rawExpr := NewRawSQL(f.DBDefaultSQL(), nil, f)
+			defSQL := fieldDBDefaultSQL(f, b)
+			rawExpr := NewRawSQL(defSQL, nil, f)
 			res[f.Name()] = rawExpr
 			res[f.Attname()] = rawExpr
-			colSubst[f.Column()] = rawColSubst{sql: f.DBDefaultSQL()}
+			colSubst[f.Column()] = rawColSubst{sql: defSQL}
 			continue
 		}
 		prep := v
@@ -1130,7 +1146,7 @@ func validateUniqueConstraint(ctx context.Context, db *conn.DB, meta *ModelMeta,
 				return err
 			}
 			if f.HasDBDefault() && !f.IsNull() && !f.HasDefault() && instance.State().Adding && isGoZeroValue(val) {
-				qs = qs.Filter(Exact(F(f.Name()), NewRawSQL(f.DBDefaultSQL(), nil, f)))
+				qs = qs.Filter(Exact(F(f.Name()), NewRawSQL(fieldDBDefaultSQL(f, db.Backend()), nil, f)))
 				continue
 			}
 			isEmptyNull := val == nil
@@ -1184,6 +1200,9 @@ func validateUniqueConstraint(ctx context.Context, db *conn.DB, meta *ModelMeta,
 			checkExpr := expr
 			if ob, ok := checkExpr.(*OrderBy); ok {
 				checkExpr = ob.Expr
+			}
+			if oc, ok := checkExpr.(*OpClassExpr); ok && oc.Expr != nil {
+				checkExpr = oc.Expr
 			}
 			resolved, err := checkExpr.ResolveExpression(q, false, nil, false, false)
 			if err != nil {
@@ -1371,7 +1390,7 @@ func evaluatePredicateOnInstance(
 			continue
 		}
 		if f.HasDBDefault() && !f.IsNull() && !f.HasDefault() && instance.State().Adding && isGoZeroValue(v) {
-			cols = append(cols, fmt.Sprintf("%s AS %s", f.DBDefaultSQL(), qn(f.Column())))
+			cols = append(cols, fmt.Sprintf("%s AS %s", fieldDBDefaultSQL(f, db.Backend()), qn(f.Column())))
 			continue
 		}
 		prep, err := f.GetDBPrepValue(v, db.Backend(), false)
@@ -2037,4 +2056,94 @@ func humanizeFieldName(name string) string {
 		return string(s[0]-('a'-'A')) + s[1:]
 	}
 	return s
+}
+
+func checkModelConstraints(m *ModelMeta) []CheckError {
+	if m == nil || len(m.Constraints) == 0 {
+		return nil
+	}
+	var errs []CheckError
+	seen := make(map[string]bool)
+	addMissing := func(name string, c ConstraintDef) {
+		if name == "" || name == "pk" {
+			return
+		}
+		if idx := strings.Index(name, LookupSep); idx >= 0 {
+			name = name[:idx]
+		}
+		if name == "" || name == "pk" || seen[name] {
+			return
+		}
+		if _, err := m.GetField(name); err != nil {
+			seen[name] = true
+			errs = append(errs, CheckError{
+				ID:  "models.E012",
+				Msg: fmt.Sprintf("'constraints' refers to the nonexistent field '%s'.", name),
+				Obj: c,
+			})
+		}
+	}
+	var walkExpr func(e Expression, c ConstraintDef)
+	walkExpr = func(e Expression, c ConstraintDef) {
+		if e == nil {
+			return
+		}
+		switch v := e.(type) {
+		case *FExpr:
+			addMissing(v.Name, c)
+		case *Transform:
+			if v.Lhs != nil {
+				walkExpr(v.Lhs, c)
+			}
+		}
+		for _, src := range e.GetSourceExpressions() {
+			walkExpr(src, c)
+		}
+	}
+	var walkQ func(q *QNode, c ConstraintDef)
+	walkQ = func(q *QNode, c ConstraintDef) {
+		if q == nil {
+			return
+		}
+		for _, ch := range q.Children {
+			switch item := ch.(type) {
+			case Predicate:
+				addMissing(item.Path, c)
+			case KV:
+				for k := range item {
+					addMissing(k, c)
+				}
+			case *QNode:
+				walkQ(item, c)
+			case Expression:
+				walkExpr(item, c)
+			}
+		}
+	}
+	for _, c := range m.Constraints {
+		seen = make(map[string]bool)
+		for _, f := range c.Fields {
+			addMissing(f, c)
+		}
+		for _, f := range c.Include {
+			addMissing(f, c)
+		}
+		walkQ(c.Condition, c)
+		walkQ(c.Check, c)
+		if c.CheckExpr != nil {
+			walkExpr(c.CheckExpr, c)
+		}
+		for _, e := range c.Expressions {
+			walkExpr(e, c)
+		}
+		for _, ex := range c.ExclusionExprs {
+			if ex.Field != "" {
+				addMissing(ex.Field, c)
+			}
+			if ex.Expr != nil {
+				walkExpr(ex.Expr, c)
+			}
+		}
+	}
+	return errs
 }

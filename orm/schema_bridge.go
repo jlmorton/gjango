@@ -107,11 +107,14 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 				cs.Include = append(cs.Include, inc)
 			}
 		}
-		if c.Kind == backend.ConstraintUnique && (c.Condition != nil || len(c.Expressions) > 0) {
+		if c.Kind == backend.ConstraintUnique && (c.Condition != nil || len(c.Expressions) > 0 || len(c.OpClasses) > 0) {
 			if c.Condition != nil && b != nil && !b.Features().SupportsPartialIndexes() {
 				continue
 			}
 			if len(c.Expressions) > 0 && b != nil && !b.Features().SupportsExpressionIndexes() {
+				continue
+			}
+			if len(c.OpClasses) > 0 && b != nil && b.Vendor() != "postgresql" {
 				continue
 			}
 			is := backend.IndexSpec{
@@ -130,7 +133,7 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 				is.Where = compiled
 			}
 			for _, expr := range c.Expressions {
-				compiled, err := compileDDLExpr(b, meta, expr)
+				compiled, err := compileIndexExpr(b, meta, expr)
 				if err != nil {
 					return spec, err
 				}

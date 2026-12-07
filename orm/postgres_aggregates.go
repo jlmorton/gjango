@@ -1,8 +1,25 @@
 package orm
 
 import (
+	"github.com/jlmorton/gjango/db/backend"
 	"github.com/jlmorton/gjango/db/dberr"
 )
+
+type qNodeExpr struct {
+	BaseExpression
+	q *QNode
+}
+
+func (e *qNodeExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (Expression, error) {
+	return e.q.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+}
+func (e *qNodeExpr) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
+	return "", nil, dberr.NewFieldError("unresolved QNode expression", nil)
+}
+func (e *qNodeExpr) RelabeledClone(map[string]string) Expression { return e.Clone() }
+func (e *qNodeExpr) Clone() Expression {
+	return &qNodeExpr{BaseExpression: e.BaseExpression, q: e.q.Clone()}
+}
 
 func isTwoArgAggregate(fn string) bool {
 	switch fn {
@@ -39,11 +56,17 @@ func BitXor(expr any, opts ...AggregateOption) *Aggregate {
 
 // BoolAnd returns a BOOL_AND(expr) aggregate (accepts field names, expressions, or *QNode).
 func BoolAnd(expr any, opts ...AggregateOption) *Aggregate {
+	if qn, ok := expr.(*QNode); ok {
+		expr = &qNodeExpr{BaseExpression: BaseExpression{OutputField: NewBooleanField("")}, q: qn}
+	}
 	return newAggregate("BOOL_AND", expr, NewBooleanField(""), false, opts...)
 }
 
 // BoolOr returns a BOOL_OR(expr) aggregate (accepts field names, expressions, or *QNode).
 func BoolOr(expr any, opts ...AggregateOption) *Aggregate {
+	if qn, ok := expr.(*QNode); ok {
+		expr = &qNodeExpr{BaseExpression: BaseExpression{OutputField: NewBooleanField("")}, q: qn}
+	}
 	return newAggregate("BOOL_OR", expr, NewBooleanField(""), false, opts...)
 }
 

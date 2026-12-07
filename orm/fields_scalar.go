@@ -1937,6 +1937,9 @@ func (f *GeneratedField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Col
 	if f.OutputField != nil {
 		spec.Type = f.OutputField.InternalType()
 		if outSpec, err := f.OutputField.ColumnSpec(nil, b); err == nil {
+			if outSpec.Type != "" {
+				spec.Type = outSpec.Type
+			}
 			spec.MaxLength = outSpec.MaxLength
 			spec.MaxDigits = outSpec.MaxDigits
 			spec.DecimalPlaces = outSpec.DecimalPlaces
