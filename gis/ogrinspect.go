@@ -120,11 +120,11 @@ func OGRInspect(dsInput any, modelName string, opts ...OGRInspectOptions) (strin
 	geomType := strings.ToUpper(layer.GeomType.Name)
 	if o.MultiGeom {
 		switch geomType {
-		case "POINT":
+		case "POINT", "POINT25D":
 			geomType = "MULTIPOINT"
-		case "LINESTRING":
+		case "LINESTRING", "LINESTRING25D":
 			geomType = "MULTILINESTRING"
-		case "POLYGON":
+		case "POLYGON", "POLYGON25D":
 			geomType = "MULTIPOLYGON"
 		}
 	}

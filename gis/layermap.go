@@ -2,6 +2,7 @@ package gis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jlmorton/gjango/db/conn"
 	"github.com/jlmorton/gjango/orm"
@@ -237,8 +239,15 @@ func (lm *LayerMapping) validateMapping(layer *Layer, mapping map[string]any) er
 			return fmt.Errorf("%w: mapping value for %q must be a string", ErrLayerMap, modelFieldName)
 		}
 		if sf, isSF := f.(SpatialField); isSF {
+			upperOGR := strings.ToUpper(strings.TrimSpace(ogrStr))
+			switch upperOGR {
+			case "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION", "GEOMETRY",
+				"POINT25D", "LINESTRING25D", "POLYGON25D", "MULTIPOINT25D", "MULTILINESTRING25D", "MULTIPOLYGON25D":
+			default:
+				return fmt.Errorf("%w: invalid OGR geometry type %q", ErrLayerMap, ogrStr)
+			}
 			lm.geomField = sf
-			lm.geomOGRType = strings.ToUpper(ogrStr)
+			lm.geomOGRType = upperOGR
 			continue
 		}
 		if !layerFields[ogrStr] {
@@ -288,6 +297,15 @@ func (lm *LayerMapping) CheckSRS() error {
 	return nil
 }
 
+var errLayerMapRollback = errors.New("layermap atomic rollback")
+
+type layerMapDBErr struct {
+	err error
+}
+
+func (e *layerMapDBErr) Error() string { return e.err.Error() }
+func (e *layerMapDBErr) Unwrap() error { return e.err }
+
 // Save iterates features in the OGR layer and persists model rows.
 func (lm *LayerMapping) Save(opts ...LayerSaveOptions) error {
 	var o LayerSaveOptions
@@ -317,27 +335,54 @@ func (lm *LayerMapping) Save(opts ...LayerSaveOptions) error {
 	qs := orm.NewQuerySet[*orm.DynamicModel](lm.DB, lm.Model)
 	ctx := context.Background()
 
-	stepCount := 0
-	for i := startIdx; i < endIdx; i++ {
-		feat := feats[i]
-		if err := lm.saveFeature(ctx, qs, feat, o.Strict); err != nil {
-			if o.Strict {
-				return err
+	runBatch := func(runCtx context.Context, strict bool, atomicTx bool) error {
+		stepCount := 0
+		dbAborted := false
+		for i := startIdx; i < endIdx; i++ {
+			feat := feats[i]
+			if atomicTx && dbAborted {
+				if !o.Silent {
+					fmt.Fprintf(o.Stream, "Failed feature %d: transaction aborted\n", feat.FID)
+				}
+				continue
 			}
-			if !o.Silent {
-				fmt.Fprintf(o.Stream, "Failed feature %d: %v\n", feat.FID, err)
+			if err := lm.saveFeature(runCtx, qs, feat, strict); err != nil {
+				if strict {
+					return err
+				}
+				var dbErr *layerMapDBErr
+				if atomicTx && errors.As(err, &dbErr) {
+					dbAborted = true
+				}
+				if !o.Silent {
+					fmt.Fprintf(o.Stream, "Failed feature %d: %v\n", feat.FID, err)
+				}
+				continue
 			}
-			continue
+			stepCount++
+			if o.Step > 0 && stepCount%o.Step == 0 && o.Progress && !o.Silent {
+				fmt.Fprintf(o.Stream, "Saved %d features...\n", stepCount)
+			}
 		}
-		stepCount++
-		if o.Step > 0 && stepCount%o.Step == 0 && o.Progress && !o.Silent {
-			fmt.Fprintf(o.Stream, "Saved %d features...\n", stepCount)
+		if atomicTx && dbAborted {
+			return errLayerMapRollback
 		}
+		if !o.Silent {
+			fmt.Fprintf(o.Stream, "Saved %d features.\n", stepCount)
+		}
+		return nil
 	}
-	if !o.Silent {
-		fmt.Fprintf(o.Stream, "Saved %d features.\n", stepCount)
+
+	if lm.TransactionMode == "commit_on_success" && lm.DB != nil {
+		err := conn.Atomic(ctx, lm.DB, conn.AtomicOptions{}, func(txCtx context.Context) error {
+			return runBatch(txCtx, o.Strict, true)
+		})
+		if errors.Is(err, errLayerMapRollback) && !o.Strict {
+			return nil
+		}
+		return err
 	}
-	return nil
+	return runBatch(ctx, o.Strict, false)
 }
 
 func parseFIDRange(r any, n int) ([2]int, error) {
@@ -454,14 +499,20 @@ func (lm *LayerMapping) saveFeature(ctx context.Context, qs *orm.QuerySet[*orm.D
 				}
 				merged := mergeIntoMulti(curGeom, featGeom)
 				_, err := qs.Filter(orm.KV{"pk": existing.PK()}).Update(ctx, orm.KV{lm.geomField.Attname(): merged})
-				return err
+				if err != nil {
+					return &layerMapDBErr{err: err}
+				}
+				return nil
 			}
 			return nil
 		}
 	}
 
 	_, err := qs.Create(ctx, values)
-	return err
+	if err != nil {
+		return &layerMapDBErr{err: err}
+	}
+	return nil
 }
 
 func convertOGRFieldVal(f orm.Field, raw any) (any, error) {
@@ -510,6 +561,23 @@ func convertOGRFieldVal(f orm.Field, raw any) (any, error) {
 			return nil, fmt.Errorf("%w: string length %d exceeds max_length=%d", ErrInvalidString, len(s), ml)
 		}
 		return s, nil
+
+	case "DateTimeField":
+		if s, ok := raw.(string); ok {
+			s = strings.TrimSpace(s)
+			for _, layout := range []string{
+				time.RFC3339Nano,
+				"2006-01-02T15:04:05-0700",
+				"2006-01-02T15:04:05Z07:00",
+				"2006-01-02T15:04:05",
+				"2006-01-02 15:04:05",
+			} {
+				if parsed, err := time.Parse(layout, s); err == nil {
+					return parsed.UTC(), nil
+				}
+			}
+		}
+		return raw, nil
 
 	default:
 		return raw, nil
