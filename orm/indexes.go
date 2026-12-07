@@ -114,7 +114,7 @@ func ValidateIndexDef(idx IndexDef) error {
 	if len(idx.Include) > 0 && idx.Name == "" {
 		return dberr.NewFieldError("A covering index must be named.", nil)
 	}
-	return nil
+	return ValidatePostgresIndex(idx)
 }
 
 // SetIndexName generates a deterministic <= 30-character index name matching Django's Index.set_name_with_model.
@@ -222,10 +222,13 @@ func (idx IndexDef) Equal(other IndexDef) bool {
 		idx.DBTablespace != other.DBTablespace ||
 		idx.Unique != other.Unique ||
 		idx.Type != other.Type ||
+		idx.CustomPath != other.CustomPath ||
 		idx.EffectiveSuffix() != other.EffectiveSuffix() ||
 		!reflect.DeepEqual(idx.Fields, other.Fields) ||
 		!reflect.DeepEqual(idx.Include, other.Include) ||
 		!reflect.DeepEqual(idx.OpClasses, other.OpClasses) ||
+		!reflect.DeepEqual(idx.With, other.With) ||
+		!reflect.DeepEqual(idx.CustomKwargs, other.CustomKwargs) ||
 		!reflect.DeepEqual(idx.Condition, other.Condition) ||
 		len(idx.Expressions) != len(other.Expressions) {
 		return false

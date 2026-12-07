@@ -144,18 +144,46 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 			spec.Indexes = append(spec.Indexes, is)
 			continue
 		}
-		if c.Kind == backend.ConstraintExclusion && cs.CheckSQL == "" && len(c.Expressions) > 0 {
+		if c.Kind == backend.ConstraintExclusion && cs.CheckSQL == "" && (len(c.ExclusionExprs) > 0 || len(c.Expressions) > 0) {
 			if b != nil && b.Vendor() != "postgresql" {
 				continue
 			}
-			terms := make([]string, 0, len(c.Expressions))
-			for _, expr := range c.Expressions {
-				compiled, err := compileIndexExpr(b, meta, expr)
-				if err != nil {
-					return spec, err
-				}
-				if compiled != "" {
+			var terms []string
+			if len(c.ExclusionExprs) > 0 {
+				terms = make([]string, 0, len(c.ExclusionExprs))
+				for _, ex := range c.ExclusionExprs {
+					inner := ex.Expr
+					if inner == nil && ex.Field != "" {
+						inner = F(ex.Field)
+					}
+					if inner == nil {
+						continue
+					}
+					if ex.OpClass != "" {
+						inner = OpClass(inner, ex.OpClass)
+					}
+					compiled, err := compileIndexExpr(b, meta, inner)
+					if err != nil {
+						return spec, err
+					}
+					if compiled == "" {
+						continue
+					}
+					if ex.Op != "" {
+						compiled = compiled + " WITH " + ex.Op
+					}
 					terms = append(terms, compiled)
+				}
+			} else {
+				terms = make([]string, 0, len(c.Expressions))
+				for _, expr := range c.Expressions {
+					compiled, err := compileIndexExpr(b, meta, expr)
+					if err != nil {
+						return spec, err
+					}
+					if compiled != "" {
+						terms = append(terms, compiled)
+					}
 				}
 			}
 			idxType := c.IndexType
@@ -317,12 +345,18 @@ func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (stri
 	}
 	collateAsExpr := b != nil && b.Features() != nil && b.Features().CollateAsIndexExpression()
 	var orderWrapper *OrderBy
+	var opClassWrapper *OpClassExpr
 	var collateWrapper *Func
 	cur := expr
 	for cur != nil {
 		if ob, ok := cur.(*OrderBy); ok && orderWrapper == nil {
 			orderWrapper = ob
 			cur = ob.Expr
+			continue
+		}
+		if oc, ok := cur.(*OpClassExpr); ok && opClassWrapper == nil {
+			opClassWrapper = oc
+			cur = oc.Expr
 			continue
 		}
 		if !collateAsExpr {
@@ -366,6 +400,9 @@ func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (stri
 		if cErr != nil {
 			return "", cErr
 		}
+	}
+	if opClassWrapper != nil && opClassWrapper.Name != "" {
+		rootSQL = rootSQL + " " + opClassWrapper.Name
 	}
 	if orderWrapper != nil {
 		cp := *orderWrapper

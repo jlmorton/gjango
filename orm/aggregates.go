@@ -159,6 +159,9 @@ func (a *Aggregate) GetOutputField() (Field, error) {
 	if len(a.Expressions) > 0 && a.Expressions[0] != nil {
 		srcF, err := a.Expressions[0].GetOutputField()
 		if err == nil && srcF != nil {
+			if a.Function == "ARRAY_AGG" {
+				return NewArrayField("", srcF), nil
+			}
 			if a.Function == "AVG" {
 				t := srcF.InternalType()
 				if t == "DurationField" || t == "DecimalField" {
@@ -168,6 +171,9 @@ func (a *Aggregate) GetOutputField() (Field, error) {
 			}
 			return srcF, nil
 		}
+	}
+	if a.Function == "ARRAY_AGG" {
+		return NewArrayField("", NewTextField("")), nil
 	}
 	if a.Function == "AVG" {
 		return NewFloatField(""), nil
@@ -252,8 +258,11 @@ func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 			return nil, dberr.NewFieldError("Star cannot be used with filter. Please specify a field.", nil)
 		}
 	}
-	if a.CustomSQL == nil && a.Function != "STRING_AGG" && len(a.Expressions) != 1 {
+	if a.CustomSQL == nil && a.Function != "STRING_AGG" && !isTwoArgAggregate(a.Function) && len(a.Expressions) != 1 {
 		return nil, dberr.NewFieldError(fmt.Sprintf("%s takes exactly 1 argument (%d given)", aggFuncTitle(a.Function), len(a.Expressions)), nil)
+	}
+	if isTwoArgAggregate(a.Function) && len(a.Expressions) != 2 {
+		return nil, dberr.NewFieldError(fmt.Sprintf("%s requires 2 arguments (y, x)", aggFuncTitle(a.Function)), nil)
 	}
 	cp := *a
 	cp.Expressions = make([]Expression, len(a.Expressions))
@@ -302,6 +311,21 @@ func (a *Aggregate) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 		resDef, err := a.Default.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
 		if err != nil {
 			return nil, err
+		}
+		if a.Function == "ARRAY_AGG" {
+			if v, ok := resDef.(*Value); ok && v.OutputField == nil {
+				if outF, err := cp.GetOutputField(); err == nil && outF != nil {
+					vCopy := *v
+					vCopy.OutputField = outF
+					resDef = &vCopy
+				}
+			}
+		} else if a.Function == "JSONB_AGG" {
+			if v, ok := resDef.(*Value); ok && v.OutputField == nil {
+				vCopy := *v
+				vCopy.OutputField = NewJSONField("")
+				resDef = &vCopy
+			}
 		}
 		cp.Default = resDef
 	}
@@ -496,6 +520,14 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 			return "", nil, err
 		}
 		params = append(params, innerParams...)
+		if isTwoArgAggregate(a.Function) && len(a.Expressions) >= 2 {
+			arg2SQL, arg2Params, err := compiler.Compile(a.Expressions[1])
+			if err != nil {
+				return "", nil, err
+			}
+			innerSQL = innerSQL + ", " + arg2SQL
+			params = append(params, arg2Params...)
+		}
 		obSQL, obParams, err := compileOrderBy()
 		if err != nil {
 			return "", nil, err
