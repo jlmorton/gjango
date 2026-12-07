@@ -50,6 +50,9 @@ func parseWKT1(input string) (*wktNode, error) {
 	}
 	switch strings.ToUpper(n.Tag) {
 	case "GEOGCS", "PROJCS", "LOCAL_CS", "GEOCCS", "VERT_CS", "COMPD_CS", "FITTED_CS":
+		if len(n.Items) == 0 && len(n.Children) == 0 {
+			return nil, newSRSException(fmt.Sprintf("empty WKT node %q", n.Tag))
+		}
 		return n, nil
 	default:
 		return nil, newSRSException(fmt.Sprintf("invalid WKT root tag %q", n.Tag))
@@ -422,6 +425,9 @@ func NewSpatialReference(srsInput any, axisOrder ...AxisOrder) (*SpatialReferenc
 	ao := AxisOrderTraditional
 	if len(axisOrder) > 0 {
 		ao = axisOrder[0]
+		if ao != AxisOrderTraditional && ao != AxisOrderAuthority {
+			return nil, newSRSException(fmt.Sprintf("invalid axis_order %d", ao))
+		}
 	}
 	srs := &SpatialReference{axisOrder: ao}
 	switch v := srsInput.(type) {
@@ -467,11 +473,11 @@ func (s *SpatialReference) ImportUserInput(input string) error {
 	}
 	// Reject URLs (network access disabled)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "ftp://") {
-		return newGDALException("network access disallowed due to ALLOW_NETWORK_ACCESS=NO")
+		return newSRSException("network access disallowed due to ALLOW_NETWORK_ACCESS=NO")
 	}
 	// Reject file paths (e.g. .prj / existing file paths)
 	if strings.HasSuffix(lower, ".prj") || strings.HasSuffix(lower, ".wkt") || (strings.Contains(trimmed, "/") && !strings.Contains(trimmed, "[") && !strings.HasPrefix(trimmed, "+")) {
-		return newGDALException("file access disallowed due to ALLOW_FILE_ACCESS=NO")
+		return newSRSException("file access disallowed due to ALLOW_FILE_ACCESS=NO")
 	}
 	// Strip ESRI:: prefix
 	esriPrefixed := false

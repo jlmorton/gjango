@@ -459,6 +459,9 @@ func ogrFromString(s string) (*OGRGeometry, error) {
 	if trim == "" {
 		return nil, newGDALException("empty OGRGeometry input")
 	}
+	if trim[0] == '<' {
+		return OGRFromGML(trim)
+	}
 	if trim[0] == '{' || trim[0] == '[' || trim == "null" || trim == "false" || trim == "true" {
 		return OGRFromJSON(trim)
 	}
@@ -1249,6 +1252,26 @@ func (g *OGRGeometry) GetLinearGeometry() *OGRGeometry {
 		}
 		ls, _ := NewLineString(pts)
 		return ls.OGR()
+	}
+	if g.curveType == "CurvePolygon" && len(g.curveKids) > 0 {
+		var rings []*GEOSGeometry
+		for _, kid := range g.curveKids {
+			lin := kid.GetLinearGeometry()
+			if lin != nil && lin.geom != nil && lin.geom.coords != nil {
+				lr, err := NewLinearRing(lin.geom.coords.Coords())
+				if err == nil {
+					rings = append(rings, lr)
+				}
+			}
+		}
+		if len(rings) > 0 {
+			poly, err := NewPolygon(rings...)
+			if err == nil {
+				out := poly.OGR()
+				out.SetSRS(g.srs)
+				return out
+			}
+		}
 	}
 	return g.Clone()
 }

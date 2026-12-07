@@ -1069,14 +1069,14 @@ func (st *wkbReaderState) readGeom() (*GEOSGeometry, error) {
 	readCoord := func() Coord {
 		x := readFloat()
 		y := readFloat()
-		var z float64
+		var z, m float64
 		if hasZ {
 			z = readFloat()
 		}
 		if hasM {
-			_ = readFloat()
+			m = readFloat()
 		}
-		return Coord{X: x, Y: y, Z: z, HasZ: hasZ}
+		return Coord{X: x, Y: y, Z: z, M: m, HasZ: hasZ, HasM: hasM}
 	}
 
 	var g *GEOSGeometry
@@ -1085,9 +1085,13 @@ func (st *wkbReaderState) readGeom() (*GEOSGeometry, error) {
 	case 1:
 		c := readCoord()
 		if math.IsNaN(c.X) && math.IsNaN(c.Y) {
-			g = &GEOSGeometry{typeID: GeomTypePoint, coords: NewCoordSeq(nil, hasZ)}
+			seq := NewCoordSeq(nil, hasZ)
+			seq.hasM = hasM
+			g = &GEOSGeometry{typeID: GeomTypePoint, coords: seq}
 		} else {
-			g = &GEOSGeometry{typeID: GeomTypePoint, coords: NewCoordSeq([]Coord{c}, hasZ)}
+			seq := NewCoordSeq([]Coord{c}, hasZ)
+			seq.hasM = hasM
+			g = &GEOSGeometry{typeID: GeomTypePoint, coords: seq}
 		}
 	case 2:
 		n := int(order.Uint32(st.data[st.pos : st.pos+4]))
