@@ -203,6 +203,9 @@ func (f *ArrayField) Clean(val any, model Model) (any, error) {
 			cleanedElems[i] = elem
 		}
 	}
+	if !f.IsBlank() && len(cleanedElems) == 0 {
+		return nil, applyFieldErrorMessage(f, dberr.NewValidationError("This field cannot be blank.", "blank", nil))
+	}
 	if err := ValidateField(f, cleanedElems, model); err != nil {
 		return nil, applyFieldErrorMessage(f, err)
 	}

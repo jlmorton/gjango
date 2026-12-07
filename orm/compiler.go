@@ -1923,6 +1923,25 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		obSQLs := make([]string, 0, len(orderBy))
 		for _, ob := range orderBy {
 			if ob.Expr != nil {
+				if len(groupBy) > 0 && c.Backend != nil && c.Backend.Vendor() == "postgresql" {
+					if obWrap, isOB := ob.Expr.(*OrderBy); isOB && obWrap.Expr != nil {
+						if fp, ok := c.exprFingerprint(obWrap.Expr); ok {
+							if pos, found := selectedExprPos[fp]; found {
+								ordStr := fmt.Sprintf("%d", pos)
+								if obWrap.Descending {
+									ordStr += " DESC"
+								}
+								if obWrap.NullsFirst {
+									ordStr += " NULLS FIRST"
+								} else if obWrap.NullsLast {
+									ordStr += " NULLS LAST"
+								}
+								obSQLs = append(obSQLs, ordStr)
+								continue
+							}
+						}
+					}
+				}
 				s, p, err := c.Compile(ob.Expr)
 				if err != nil {
 					return "", nil, err

@@ -319,6 +319,16 @@ func (f FieldState) ColumnSpec(state *ProjectState, model *ModelState, b backend
 	if !f.IsConcrete() {
 		return backend.ColumnSpec{}, dberr.NewFieldError(fmt.Sprintf("non-concrete field %q has no ColumnSpec", f.Name), nil)
 	}
+	if f.ORMField == nil && f.DBType == "" {
+		switch f.Type {
+		case "ArrayField", "HStoreField",
+			"IntegerRangeField", "BigIntegerRangeField", "DecimalRangeField", "DateTimeRangeField", "DateRangeField",
+			"CICharField", "CIEmailField", "CITextField", "SearchVectorField":
+			if ormF, err := f.ToORMField(); err == nil {
+				return ormF.ColumnSpec(nil, b)
+			}
+		}
+	}
 	colName := f.EffectiveColumn()
 	spec := backend.ColumnSpec{
 		Name:               colName,

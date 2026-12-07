@@ -78,6 +78,21 @@ func (f *TagField) GetPrepValue(val any) (any, error) {
 	return f.SmallIntegerField.GetPrepValue(val)
 }
 
+func (f *TagField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if !prepared {
+		p, err := f.GetPrepValue(val)
+		if err != nil {
+			return nil, err
+		}
+		val = p
+	}
+	return f.SmallIntegerField.GetDBPrepValue(val, b, true)
+}
+
+func (f *TagField) GetDBPrepSave(val any, b backend.Backend) (any, error) {
+	return f.GetDBPrepValue(val, b, false)
+}
+
 // TestEnum mirrors postgres_tests.test_array enum.Enum.
 type TestEnum string
 
@@ -115,7 +130,9 @@ func (f *OffByOneField) GetPlaceholder(val any, b backend.Backend) string {
 
 // ArrayFieldSubclass mirrors postgres_tests.models.ArrayFieldSubclass.
 func NewArrayFieldSubclass(name string) *orm.ArrayField {
-	return orm.NewArrayField(name, orm.NewIntegerField(""))
+	f := orm.NewArrayField(name, orm.NewIntegerField(""))
+	f.Extra = map[string]any{"deconstruct_path": "postgres_tests.models.ArrayFieldSubclass"}
+	return f
 }
 
 // --- Models ---
@@ -2012,6 +2029,21 @@ func toTime(val any) time.Time {
 	case *time.Time:
 		if v != nil {
 			return *v
+		}
+	case types.Date:
+		if v.Year == 0 && v.Month == 0 && v.Day == 0 {
+			return time.Time{}
+		}
+		return time.Date(v.Year, v.Month, v.Day, 0, 0, 0, 0, time.UTC)
+	case *types.Date:
+		if v != nil {
+			return toTime(*v)
+		}
+	case types.Time:
+		return time.Date(2000, 1, 1, v.Hour, v.Minute, v.Second, v.Microsecond*1000, time.UTC)
+	case *types.Time:
+		if v != nil {
+			return toTime(*v)
 		}
 	case string:
 		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {

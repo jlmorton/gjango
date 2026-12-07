@@ -453,6 +453,21 @@ func choicesEqual(a, b any) bool {
 	if reflect.DeepEqual(a, b) {
 		return true
 	}
+	ra := reflect.ValueOf(a)
+	rb := reflect.ValueOf(b)
+	if ra.IsValid() && rb.IsValid() &&
+		(ra.Kind() == reflect.Slice || ra.Kind() == reflect.Array) &&
+		(rb.Kind() == reflect.Slice || rb.Kind() == reflect.Array) {
+		if ra.Len() != rb.Len() {
+			return false
+		}
+		for i := 0; i < ra.Len(); i++ {
+			if !choicesEqual(ra.Index(i).Interface(), rb.Index(i).Interface()) {
+				return false
+			}
+		}
+		return true
+	}
 	na, aIsInt := normalizeIntChoice(a)
 	nb, bIsInt := normalizeIntChoice(b)
 	if aIsInt && bIsInt {

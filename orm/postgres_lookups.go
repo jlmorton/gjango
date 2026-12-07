@@ -167,11 +167,18 @@ func (f *ArrayField) pgArrayGetTransform(name string) (TransformConstructor, boo
 func newArrayOverlapLookup(lhs Expression, rhs any) Lookup {
 	if q, ok := rhs.(*Query); ok {
 		rhs = NewArraySubquery(q)
+	} else if qp, ok := rhs.(interface{ RawQuery() *Query }); ok {
+		rhs = NewArraySubquery(qp.RawQuery())
 	}
 	return newArrayOperatorLookup("overlap", "&&", lhs, rhs)
 }
 
 func newArrayOperatorLookup(lookupName, op string, lhs Expression, rhs any) Lookup {
+	if q, ok := rhs.(*Query); ok {
+		rhs = NewSubquery(q)
+	} else if qp, ok := rhs.(interface{ RawQuery() *Query }); ok {
+		rhs = NewSubquery(qp.RawQuery())
+	}
 	l := newBuiltinLookup(lookupName, lhs, rhs)
 	l.CustomSQL = func(bl *BuiltinLookup, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
 		lhsSQL, lhsParams, err := compiler.Compile(bl.Lhs)
@@ -326,6 +333,9 @@ func sliceToElems(v any) ([]any, bool) {
 		return s, true
 	}
 	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Array && rv.Type().Elem().Kind() == reflect.Uint8 {
+		return nil, false
+	}
 	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
 		out := make([]any, rv.Len())
 		for i := 0; i < rv.Len(); i++ {
@@ -417,15 +427,18 @@ func NewArrayLenTransform(lhs Expression) *Transform {
 		LookupName:     "len",
 		Lhs:            lhs,
 		CustomSQL: func(t *Transform, compiler *SQLCompiler, b backend.Backend) (string, []any, error) {
-			lhsSQL, params, err := compiler.Compile(t.Lhs)
+			lhsSQL1, params1, err := compiler.Compile(t.Lhs)
 			if err != nil {
 				return "", nil, err
 			}
-			// Duplicate params because lhsSQL appears twice in CASE WHEN lhs IS NULL THEN NULL ELSE coalesce(array_length(lhs, 1), 0) END
-			dupParams := make([]any, 0, len(params)*2)
-			dupParams = append(dupParams, params...)
-			dupParams = append(dupParams, params...)
-			return fmt.Sprintf("CASE WHEN %s IS NULL THEN NULL ELSE coalesce(array_length(%s, 1), 0) END", lhsSQL, lhsSQL), dupParams, nil
+			lhsSQL2, params2, err := compiler.Compile(t.Lhs)
+			if err != nil {
+				return "", nil, err
+			}
+			params := make([]any, 0, len(params1)+len(params2))
+			params = append(params, params1...)
+			params = append(params, params2...)
+			return fmt.Sprintf("CASE WHEN %s IS NULL THEN NULL ELSE coalesce(array_length(%s, 1), 0) END", lhsSQL1, lhsSQL2), params, nil
 		},
 	}
 }
@@ -441,7 +454,7 @@ func NewArrayIndexTransform(index int, baseField Field, lhs Expression) *Transfo
 			if err != nil {
 				return "", nil, err
 			}
-			if !strings.HasSuffix(lhsSQL, "]") {
+			if !strings.HasSuffix(lhsSQL, "]") || strings.Contains(lhsSQL, ":") {
 				lhsSQL = "(" + lhsSQL + ")"
 			}
 			ph := compiler.NextPlaceholder()
@@ -465,7 +478,7 @@ func NewArraySliceTransform(start int, end *int, lhs Expression, outputField Fie
 			if err != nil {
 				return "", nil, err
 			}
-			if !strings.HasSuffix(lhsSQL, "]") {
+			if !strings.HasSuffix(lhsSQL, "]") || strings.Contains(lhsSQL, ":") {
 				lhsSQL = "(" + lhsSQL + ")"
 			}
 			startPH := compiler.NextPlaceholder()
