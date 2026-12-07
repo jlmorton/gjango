@@ -3,6 +3,7 @@ package sqlite3
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
@@ -90,6 +91,71 @@ func (*SQLiteBackend) SchemaEditor(exec backend.Executor) backend.SchemaEditor {
 // Introspection constructs a SQLite3 Introspection helper bound to exec.
 func (*SQLiteBackend) Introspection(exec backend.Executor) backend.Introspection {
 	return NewIntrospection(exec)
+}
+
+// OpenWithOptions opens a SQLite3 *sql.DB pool and applies Django OPTIONS
+// (init_command and transaction_mode validation).
+func (b *SQLiteBackend) OpenWithOptions(dsn string, options map[string]any) (*sql.DB, string, error) {
+	beginSQL := "BEGIN"
+	if options != nil {
+		if rawMode, ok := options["transaction_mode"]; ok && rawMode != nil {
+			mode, _ := rawMode.(string)
+			upper := strings.ToUpper(strings.TrimSpace(mode))
+			switch upper {
+			case "":
+				beginSQL = "BEGIN"
+			case "DEFERRED", "IMMEDIATE", "EXCLUSIVE":
+				beginSQL = "BEGIN " + upper
+			default:
+				return nil, "", dberr.NewImproperlyConfiguredError(
+					fmt.Sprintf("settings.DATABASES['default']['OPTIONS']['transaction_mode'] is improperly configured to '%s'. Use one of 'DEFERRED', 'EXCLUSIVE', 'IMMEDIATE', or None.", mode),
+					nil,
+				)
+			}
+		}
+	}
+	db, err := b.Open(dsn)
+	if err != nil {
+		return nil, "", err
+	}
+	if options != nil {
+		if initCmd, _ := options["init_command"].(string); strings.TrimSpace(initCmd) != "" {
+			for _, stmt := range strings.Split(initCmd, ";") {
+				stmt = strings.TrimSpace(stmt)
+				if stmt == "" {
+					continue
+				}
+				if _, err := db.Exec(stmt); err != nil {
+					_ = db.Close()
+					return nil, "", b.TranslateError(err)
+				}
+			}
+		}
+	}
+	return db, beginSQL, nil
+}
+
+// CheckDatabaseVersionSupported validates that SQLite version >= (3, 31).
+func CheckDatabaseVersionSupported(version []int) error {
+	if len(version) == 0 {
+		return nil
+	}
+	major := version[0]
+	minor := 0
+	if len(version) > 1 {
+		minor = version[1]
+	}
+	if major < 3 || (major == 3 && minor < 31) {
+		parts := make([]string, len(version))
+		for i, v := range version {
+			parts[i] = fmt.Sprintf("%d", v)
+		}
+		return dberr.NewNotSupportedError(
+			fmt.Sprintf("SQLite 3.31 or later is required (found %s).", strings.Join(parts, ".")),
+			nil,
+		)
+	}
+	return nil
 }
 
 // TranslateError maps a mattn/go-sqlite3 error into the dberr exception hierarchy.

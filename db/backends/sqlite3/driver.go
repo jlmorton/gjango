@@ -690,7 +690,7 @@ func sqliteTimeExtract(lookupArg, dtArg any) (any, error) {
 	case "microsecond":
 		return int64(tm.Microsecond), nil
 	default:
-		return nil, fmt.Errorf("unsupported lookup type: %q", lookupType)
+		return nil, fmt.Errorf("Unsupported lookup type: '%s'", lookupType)
 	}
 }
 
@@ -726,8 +726,13 @@ func sqliteDateTrunc(lookupArg, dtArg, tznameArg, connTznameArg any) (any, error
 	case "day":
 		return fmt.Sprintf("%04d-%02d-%02d", dt.Year(), dt.Month(), dt.Day()), nil
 	default:
-		return nil, fmt.Errorf("unsupported lookup type: %q", lookupType)
+		return nil, fmt.Errorf("Unsupported lookup type: '%s'", lookupType)
 	}
+}
+
+// SQLiteDateTrunc exposes sqliteDateTrunc for direct unit testing.
+func SQLiteDateTrunc(lookupType string, dtArg, tznameArg, connTznameArg any) (any, error) {
+	return sqliteDateTrunc(lookupType, dtArg, tznameArg, connTznameArg)
 }
 
 func sqliteDatetimeTrunc(lookupArg, dtArg, tznameArg, connTznameArg any) (any, error) {
@@ -760,8 +765,13 @@ func sqliteDatetimeTrunc(lookupArg, dtArg, tznameArg, connTznameArg any) (any, e
 	case "second":
 		return fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d", dt.Year(), dt.Month(), dt.Day(), dt.Hour(), dt.Minute(), dt.Second()), nil
 	default:
-		return nil, fmt.Errorf("unsupported lookup type: %q", lookupType)
+		return nil, fmt.Errorf("Unsupported lookup type: '%s'", lookupType)
 	}
+}
+
+// SQLiteDatetimeTrunc exposes sqliteDatetimeTrunc for direct unit testing.
+func SQLiteDatetimeTrunc(lookupType string, dtArg, tznameArg, connTznameArg any) (any, error) {
+	return sqliteDatetimeTrunc(lookupType, dtArg, tznameArg, connTznameArg)
 }
 
 func sqliteTimeTrunc(lookupArg, dtArg, tznameArg, connTznameArg any) (any, error) {
@@ -791,8 +801,13 @@ func sqliteTimeTrunc(lookupArg, dtArg, tznameArg, connTznameArg any) (any, error
 	case "second":
 		return fmt.Sprintf("%02d:%02d:%02d", tm.Hour, tm.Minute, tm.Second), nil
 	default:
-		return nil, fmt.Errorf("unsupported lookup type: %q", lookupType)
+		return nil, fmt.Errorf("Unsupported lookup type: '%s'", lookupType)
 	}
+}
+
+// SQLiteTimeTrunc exposes sqliteTimeTrunc for direct unit testing.
+func SQLiteTimeTrunc(lookupType string, dtArg, tznameArg, connTznameArg any) (any, error) {
+	return sqliteTimeTrunc(lookupType, dtArg, tznameArg, connTznameArg)
 }
 
 func sqliteDatetimeCastDate(dtArg, tznameArg, connTznameArg any) (any, error) {

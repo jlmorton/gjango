@@ -313,3 +313,24 @@ func (MySQLOperations) AdaptTimeValue(v types.Time) (any, error) {
 func (MySQLOperations) AdaptUUIDValue(v types.UUID) (any, error) {
 	return types.UUIDCompact(v), nil
 }
+
+// SQLFlush returns the SQL statements required to truncate the given tables
+// and optionally reset their sequences (AUTO_INCREMENT).
+func (o MySQLOperations) SQLFlush(tables []string, resetSequences bool) []string {
+	if len(tables) == 0 {
+		return nil
+	}
+	stmts := []string{"SET FOREIGN_KEY_CHECKS = 0;"}
+	if resetSequences {
+		for _, t := range tables {
+			stmts = append(stmts, fmt.Sprintf("TRUNCATE %s;", o.QuoteName(t)))
+		}
+	} else {
+		for _, t := range tables {
+			stmts = append(stmts, fmt.Sprintf("DELETE FROM %s;", o.QuoteName(t)))
+		}
+	}
+	stmts = append(stmts, "SET FOREIGN_KEY_CHECKS = 1;")
+	return stmts
+}
+
