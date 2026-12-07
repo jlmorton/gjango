@@ -101,6 +101,9 @@ type IndexDef struct {
 	Unique       bool
 	Type         string
 	Suffix       string
+	With         []string
+	CustomPath   string
+	CustomKwargs map[string]any
 }
 
 // ConstraintDef represents a Django Meta.constraints entry.
@@ -117,6 +120,8 @@ type ConstraintDef struct {
 	OpClasses             []string
 	NullsDistinct         *bool
 	Deferrable            backend.DeferrableMode
+	IndexType             string
+	ExclusionExprs        []ExclusionExpression
 	ViolationErrorCode    string
 	ViolationErrorMessage string
 }

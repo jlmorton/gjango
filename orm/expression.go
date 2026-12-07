@@ -282,6 +282,11 @@ func pgNullSQL(f Field, b backend.Backend) string {
 		return "NULL::double precision"
 	case "JSONField":
 		return "NULL::jsonb"
+	case "ArrayField", "HStoreField", "IntegerRangeField", "BigIntegerRangeField",
+		"DecimalRangeField", "DateTimeRangeField", "DateRangeField", "SearchVectorField":
+		if dt := f.DBType(b); dt != "" {
+			return "NULL::" + dt
+		}
 	case "ForeignKey", "OneToOneField":
 		if dbType := f.DBType(b); dbType != "" {
 			if idx := strings.IndexByte(dbType, '('); idx >= 0 {
@@ -348,6 +353,11 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 				castSuffix = "::uuid"
 			case "GenericIPAddressField", "IPAddressField":
 				castSuffix = "::inet"
+			case "ArrayField", "HStoreField", "IntegerRangeField", "BigIntegerRangeField",
+				"DecimalRangeField", "DateTimeRangeField", "DateRangeField", "SearchVectorField":
+				if dt := v.OutputField.DBType(b); dt != "" {
+					castSuffix = "::" + dt
+				}
 			}
 		}
 		if castSuffix == "" {
@@ -397,6 +407,11 @@ func (v *Value) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []any, 
 						castSuffix = "::inet"
 					case "JSONField":
 						castSuffix = "::jsonb"
+					case "ArrayField", "HStoreField", "IntegerRangeField", "BigIntegerRangeField",
+						"DecimalRangeField", "DateTimeRangeField", "DateRangeField", "SearchVectorField":
+						if dt := outField.DBType(b); dt != "" {
+							castSuffix = "::" + dt
+						}
 					}
 				}
 			}
@@ -754,6 +769,19 @@ func (s *SliceExpr) ResolveExpression(q *Query, allowJoins bool, reuse map[strin
 		return nil, err
 	}
 	if outF != nil {
+		if slicer, ok := outF.(interface {
+			SliceExpression(Expression, int, *int) Expression
+		}); ok {
+			var length *int
+			if s.HasStop {
+				l := s.Stop - s.Start
+				length = &l
+			}
+			sliced := slicer.SliceExpression(res, s.Start+1, length)
+			if sliced != nil {
+				return sliced.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+			}
+		}
 		switch outF.InternalType() {
 		case "CharField", "TextField", "SlugField", "EmailField", "URLField":
 		default:

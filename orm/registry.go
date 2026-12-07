@@ -995,6 +995,7 @@ func (r *Registry) CheckModel(m *ModelMeta) []CheckError {
 		}
 	}
 
+	errs = append(errs, checkModelConstraints(m)...)
 	return errs
 }
 

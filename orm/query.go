@@ -1714,7 +1714,7 @@ func extractBaseField(f Field) *BaseField {
 	case *ManyToManyField:
 		return &v.BaseField
 	}
-	return nil
+	return fieldBase(f)
 }
 
 func unsupportedLookupError(lhs Expression, field Field, rest []string, badToken string, isReverseRel bool) error {

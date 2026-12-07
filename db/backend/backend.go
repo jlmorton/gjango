@@ -850,7 +850,9 @@ type IndexSpec struct {
 	Include       []string // Covering index INCLUDE columns
 	Type          string   // e.g. "btree", "hash", "gin"
 	OpClasses     []string
+	With          []string // Storage parameters (e.g. "fastupdate = off")
 	Tablespace    string
+	Concurrently  bool
 }
 
 // ConstraintSpec is a database-neutral table constraint definition for SchemaEditor DDL.
@@ -859,10 +861,12 @@ type ConstraintSpec struct {
 	Type                  ConstraintType
 	Columns               []string
 	CheckSQL              string
+	Where                 string // Optional WHERE predicate (e.g. for exclusion constraints)
 	Deferrable            DeferrableMode
 	NullsDistinct         *bool
 	Include               []string
 	ForeignKey            *ForeignKeySpec
+	NotValid              bool
 	ViolationErrorMessage string
 }
 
@@ -938,8 +942,10 @@ type ConstraintInfo struct {
 	ForeignKey *ForeignKeyTarget
 	Check      bool
 	Index      bool
+	Exclusion  bool
 	Orders     []string
 	Type       string
+	Options    []string
 }
 
 // IndexInfo describes an index returned by Introspection.Indexes.
@@ -950,6 +956,7 @@ type IndexInfo struct {
 	PrimaryKey bool
 	Orders     []string
 	Type       string
+	Options    []string
 }
 
 // Introspection inspects existing database tables, columns, constraints, and indexes.

@@ -114,7 +114,7 @@ func ValidateIndexDef(idx IndexDef) error {
 	if len(idx.Include) > 0 && idx.Name == "" {
 		return dberr.NewFieldError("A covering index must be named.", nil)
 	}
-	return nil
+	return ValidatePostgresIndex(idx)
 }
 
 // SetIndexName generates a deterministic <= 30-character index name matching Django's Index.set_name_with_model.
@@ -163,6 +163,9 @@ func SetIndexName(meta *ModelMeta, idx *IndexDef) error {
 		name = "D" + name[1:]
 	}
 	maxLen := 30
+	if idx.CustomPath != "" || idx.Type != "" {
+		maxLen = maxLen - len(DefaultIndexSuffix) + len(suffix)
+	}
 	if len(name) > maxLen {
 		return dberr.NewFieldError("Index too long for multiple database support. Is self.suffix longer than 3 characters?", nil)
 	}
@@ -190,6 +193,15 @@ func (idx IndexDef) Clone() IndexDef {
 	if idx.OpClasses != nil {
 		cp.OpClasses = append([]string(nil), idx.OpClasses...)
 	}
+	if idx.With != nil {
+		cp.With = append([]string(nil), idx.With...)
+	}
+	if idx.CustomKwargs != nil {
+		cp.CustomKwargs = make(map[string]any, len(idx.CustomKwargs))
+		for k, v := range idx.CustomKwargs {
+			cp.CustomKwargs[k] = v
+		}
+	}
 	if idx.Expressions != nil {
 		cp.Expressions = make([]Expression, len(idx.Expressions))
 		for i, e := range idx.Expressions {
@@ -210,10 +222,13 @@ func (idx IndexDef) Equal(other IndexDef) bool {
 		idx.DBTablespace != other.DBTablespace ||
 		idx.Unique != other.Unique ||
 		idx.Type != other.Type ||
+		idx.CustomPath != other.CustomPath ||
 		idx.EffectiveSuffix() != other.EffectiveSuffix() ||
 		!reflect.DeepEqual(idx.Fields, other.Fields) ||
 		!reflect.DeepEqual(idx.Include, other.Include) ||
 		!reflect.DeepEqual(idx.OpClasses, other.OpClasses) ||
+		!reflect.DeepEqual(idx.With, other.With) ||
+		!reflect.DeepEqual(idx.CustomKwargs, other.CustomKwargs) ||
 		!reflect.DeepEqual(idx.Condition, other.Condition) ||
 		len(idx.Expressions) != len(other.Expressions) {
 		return false
@@ -238,6 +253,9 @@ func (idx IndexDef) Deconstruct() (string, []any, map[string]any) {
 	if idx.DBTablespace != "" {
 		kwargs["db_tablespace"] = idx.DBTablespace
 	}
+	for k, v := range idx.CustomKwargs {
+		kwargs[k] = v
+	}
 	if idx.Condition != nil {
 		kwargs["condition"] = idx.Condition
 	}
@@ -251,7 +269,11 @@ func (idx IndexDef) Deconstruct() (string, []any, map[string]any) {
 	for _, e := range idx.Expressions {
 		args = append(args, e)
 	}
-	return "django.db.models.Index", args, kwargs
+	path := "django.db.models.Index"
+	if idx.CustomPath != "" {
+		path = idx.CustomPath
+	}
+	return path, args, kwargs
 }
 
 // String returns a Django-compatible repr string for idx.

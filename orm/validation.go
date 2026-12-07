@@ -453,6 +453,21 @@ func choicesEqual(a, b any) bool {
 	if reflect.DeepEqual(a, b) {
 		return true
 	}
+	ra := reflect.ValueOf(a)
+	rb := reflect.ValueOf(b)
+	if ra.IsValid() && rb.IsValid() &&
+		(ra.Kind() == reflect.Slice || ra.Kind() == reflect.Array) &&
+		(rb.Kind() == reflect.Slice || rb.Kind() == reflect.Array) {
+		if ra.Len() != rb.Len() {
+			return false
+		}
+		for i := 0; i < ra.Len(); i++ {
+			if !choicesEqual(ra.Index(i).Interface(), rb.Index(i).Interface()) {
+				return false
+			}
+		}
+		return true
+	}
 	na, aIsInt := normalizeIntChoice(a)
 	nb, bIsInt := normalizeIntChoice(b)
 	if aIsInt && bIsInt {
@@ -643,6 +658,11 @@ func RunFieldValidators(f Field, val any, b ...backend.Backend) error {
 func CleanField(f Field, val any, model Model, b ...backend.Backend) (any, error) {
 	if f == nil {
 		return val, nil
+	}
+	if cleaner, ok := f.(interface {
+		Clean(any, Model) (any, error)
+	}); ok {
+		return cleaner.Clean(val, model)
 	}
 	cleaned, err := toPythonField(f, val)
 	if err != nil {

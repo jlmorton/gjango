@@ -107,11 +107,14 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 				cs.Include = append(cs.Include, inc)
 			}
 		}
-		if c.Kind == backend.ConstraintUnique && (c.Condition != nil || len(c.Expressions) > 0) {
+		if c.Kind == backend.ConstraintUnique && (c.Condition != nil || len(c.Expressions) > 0 || len(c.OpClasses) > 0) {
 			if c.Condition != nil && b != nil && !b.Features().SupportsPartialIndexes() {
 				continue
 			}
 			if len(c.Expressions) > 0 && b != nil && !b.Features().SupportsExpressionIndexes() {
+				continue
+			}
+			if len(c.OpClasses) > 0 && b != nil && b.Vendor() != "postgresql" {
 				continue
 			}
 			is := backend.IndexSpec{
@@ -130,7 +133,7 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 				is.Where = compiled
 			}
 			for _, expr := range c.Expressions {
-				compiled, err := compileDDLExpr(b, meta, expr)
+				compiled, err := compileIndexExpr(b, meta, expr)
 				if err != nil {
 					return spec, err
 				}
@@ -143,6 +146,61 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 			}
 			spec.Indexes = append(spec.Indexes, is)
 			continue
+		}
+		if c.Kind == backend.ConstraintExclusion && cs.CheckSQL == "" && (len(c.ExclusionExprs) > 0 || len(c.Expressions) > 0) {
+			if b != nil && b.Vendor() != "postgresql" {
+				continue
+			}
+			var terms []string
+			if len(c.ExclusionExprs) > 0 {
+				terms = make([]string, 0, len(c.ExclusionExprs))
+				for _, ex := range c.ExclusionExprs {
+					inner := ex.Expr
+					if inner == nil && ex.Field != "" {
+						inner = F(ex.Field)
+					}
+					if inner == nil {
+						continue
+					}
+					if ex.OpClass != "" {
+						inner = OpClass(inner, ex.OpClass)
+					}
+					compiled, err := compileIndexExpr(b, meta, inner)
+					if err != nil {
+						return spec, err
+					}
+					if compiled == "" {
+						continue
+					}
+					if ex.Op != "" {
+						compiled = compiled + " WITH " + ex.Op
+					}
+					terms = append(terms, compiled)
+				}
+			} else {
+				terms = make([]string, 0, len(c.Expressions))
+				for _, expr := range c.Expressions {
+					compiled, err := compileIndexExpr(b, meta, expr)
+					if err != nil {
+						return spec, err
+					}
+					if compiled != "" {
+						terms = append(terms, compiled)
+					}
+				}
+			}
+			idxType := c.IndexType
+			if idxType == "" {
+				idxType = "GIST"
+			}
+			cs.CheckSQL = fmt.Sprintf("USING %s (%s)", idxType, strings.Join(terms, ", "))
+			if c.Condition != nil {
+				condSQL, err := compileDDLWhere(b, meta, c.Condition)
+				if err != nil {
+					return spec, err
+				}
+				cs.Where = condSQL
+			}
 		}
 		if cs.CheckSQL == "" && c.Check != nil {
 			compiled, err := compileDDLWhere(b, meta, c.Check)
@@ -187,6 +245,7 @@ func IndexSpecFromDef(b backend.Backend, meta *ModelMeta, idx IndexDef) (backend
 		Unique:     idx.Unique,
 		Type:       idx.Type,
 		OpClasses:  append([]string(nil), idx.OpClasses...),
+		With:       append([]string(nil), idx.With...),
 		Tablespace: idx.DBTablespace,
 	}
 	exprs := append([]Expression(nil), idx.Expressions...)
@@ -283,18 +342,38 @@ func compileDDLExpr(b backend.Backend, meta *ModelMeta, expr Expression) (string
 	return substituteDDLParams(b, sqlStr, params)
 }
 
+type rawIndexSQL struct {
+	BaseExpression
+	sql string
+}
+
+func (r *rawIndexSQL) ResolveExpression(*Query, bool, map[string]struct{}, bool, bool) (Expression, error) {
+	return r, nil
+}
+func (r *rawIndexSQL) AsSQL(*SQLCompiler, backend.Backend) (string, []any, error) {
+	return r.sql, nil, nil
+}
+func (r *rawIndexSQL) RelabeledClone(map[string]string) Expression { return r }
+func (r *rawIndexSQL) Clone() Expression                         { return r }
+
 func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (string, error) {
 	if expr == nil {
 		return "", nil
 	}
 	collateAsExpr := b != nil && b.Features() != nil && b.Features().CollateAsIndexExpression()
 	var orderWrapper *OrderBy
+	var opClassWrapper *OpClassExpr
 	var collateWrapper *Func
 	cur := expr
 	for cur != nil {
 		if ob, ok := cur.(*OrderBy); ok && orderWrapper == nil {
 			orderWrapper = ob
 			cur = ob.Expr
+			continue
+		}
+		if oc, ok := cur.(*OpClassExpr); ok && opClassWrapper == nil {
+			opClassWrapper = oc
+			cur = oc.Expr
 			continue
 		}
 		if !collateAsExpr {
@@ -329,7 +408,7 @@ func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (stri
 			return "", collateWrapper.Err
 		}
 		cp := *collateWrapper
-		cp.Expressions = []Expression{NewRawSQL(rootSQL, nil)}
+		cp.Expressions = []Expression{&rawIndexSQL{sql: rootSQL}}
 		s, p, cErr := compiler.Compile(&cp)
 		if cErr != nil {
 			return "", cErr
@@ -339,9 +418,12 @@ func compileIndexExpr(b backend.Backend, meta *ModelMeta, expr Expression) (stri
 			return "", cErr
 		}
 	}
+	if opClassWrapper != nil && opClassWrapper.Name != "" {
+		rootSQL = rootSQL + " " + opClassWrapper.Name
+	}
 	if orderWrapper != nil {
 		cp := *orderWrapper
-		cp.Expr = NewRawSQL(rootSQL, nil)
+		cp.Expr = &rawIndexSQL{sql: rootSQL}
 		s, p, oErr := compiler.Compile(&cp)
 		if oErr != nil {
 			return "", oErr

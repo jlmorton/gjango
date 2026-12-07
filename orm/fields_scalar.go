@@ -1202,6 +1202,11 @@ func parseDateTimeString(s string) (time.Time, error) {
 		time.RFC3339Nano,
 		time.RFC3339,
 		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999-0700",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05-0700",
+		"2006-01-02 15:04:05-07",
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05.999999999",
@@ -1937,6 +1942,9 @@ func (f *GeneratedField) ColumnSpec(_ *Registry, b backend.Backend) (backend.Col
 	if f.OutputField != nil {
 		spec.Type = f.OutputField.InternalType()
 		if outSpec, err := f.OutputField.ColumnSpec(nil, b); err == nil {
+			if outSpec.Type != "" {
+				spec.Type = outSpec.Type
+			}
 			spec.MaxLength = outSpec.MaxLength
 			spec.MaxDigits = outSpec.MaxDigits
 			spec.DecimalPlaces = outSpec.DecimalPlaces
@@ -2006,6 +2014,9 @@ func (f *ArrayField) GetPrepValue(val any) (any, error) {
 	if err != nil || isNil {
 		return nil, err
 	}
+	if rv := reflect.ValueOf(u); rv.IsValid() && rv.Kind() == reflect.Slice && rv.IsNil() {
+		return nil, nil
+	}
 	elems, err := f.extractElems(u)
 	if err != nil {
 		return nil, err
@@ -2033,6 +2044,9 @@ func (f *ArrayField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (
 	if err != nil || isNil {
 		return nil, err
 	}
+	if rv := reflect.ValueOf(u); rv.IsValid() && rv.Kind() == reflect.Slice && rv.IsNil() {
+		return nil, nil
+	}
 	if _, ok := u.(Expression); ok {
 		return u, nil
 	}
@@ -2057,7 +2071,7 @@ func (f *ArrayField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (
 		}
 	}
 	if b != nil && b.Vendor() == "postgresql" {
-		return formatPGArrayLiteral(prepped), nil
+		return formatPGArrayLiteralWithBase(prepped, f.BaseFieldElem), nil
 	}
 	raw, err := json.Marshal(prepped)
 	if err != nil {
@@ -2126,8 +2140,8 @@ func (f *ArrayField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnS
 }
 
 func (f *ArrayField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *ArrayField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("ArrayField", name) }
-func (f *ArrayField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("ArrayField", name) }
+func (f *ArrayField) GetLookup(name string) (LookupConstructor, bool)   { return f.pgArrayGetLookup(name) }
+func (f *ArrayField) GetTransform(name string) (TransformConstructor, bool) { return f.pgArrayGetTransform(name) }
 func (f *ArrayField) Clone() Field                                      { cp := *f; return &cp }
 
 func (f *ArrayField) extractElems(val any) ([]any, error) {

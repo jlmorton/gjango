@@ -51,6 +51,12 @@ var oidToFieldType = map[uint32]string{
 	1700: "DecimalField",
 	2950: "UUIDField",
 	3802: "JSONField",
+	3904: "IntegerRangeField",
+	3906: "DecimalRangeField",
+	3908: "DateTimeRangeField",
+	3910: "DateTimeRangeField",
+	3912: "DateRangeField",
+	3926: "BigIntegerRangeField",
 }
 
 var typeNameToFieldType = map[string]string{
@@ -75,6 +81,15 @@ var typeNameToFieldType = map[string]string{
 	"timetz":      "TimeField",
 	"numeric":     "DecimalField",
 	"uuid":        "UUIDField",
+	"int4range":   "IntegerRangeField",
+	"int8range":   "BigIntegerRangeField",
+	"numrange":    "DecimalRangeField",
+	"tsrange":     "DateTimeRangeField",
+	"tstzrange":   "DateTimeRangeField",
+	"daterange":   "DateRangeField",
+	"hstore":      "HStoreField",
+	"citext":      "CITextField",
+	"tsvector":    "SearchVectorField",
 }
 
 func mapPostgresFieldType(typeOID uint32, typeName string, isIdentity bool, dflt string) string {
@@ -378,6 +393,7 @@ func (i *PostgresIntrospection) Constraints(ctx context.Context, tableName strin
 				PrimaryKey: kind == "p",
 				Unique:     kind == "p" || kind == "u",
 				Check:      kind == "c",
+				Exclusion:  kind == "x",
 			}
 			if kind == "f" && fkTable != "" {
 				ci.ForeignKey = &backend.ForeignKeyTarget{
@@ -415,6 +431,7 @@ func (i *PostgresIntrospection) Constraints(ctx context.Context, tableName strin
 			Index:      true,
 			Orders:     idxInfo.Orders,
 			Type:       typ,
+			Options:    idxInfo.Options,
 		}
 	}
 
@@ -480,12 +497,12 @@ func (i *PostgresIntrospection) Indexes(ctx context.Context, tableName string) (
 	result := make(map[string]backend.IndexInfo)
 	for rows.Next() {
 		var (
-			idxName   string
-			unique    bool
-			primary   bool
-			amName    string
-			colName   string
-			ordering  string
+			idxName  string
+			unique   bool
+			primary  bool
+			amName   string
+			colName  string
+			ordering string
 		)
 		if err := rows.Scan(&idxName, &unique, &primary, &amName, &colName, &ordering); err != nil {
 			return nil, translatePostgresError(err)
@@ -511,6 +528,46 @@ func (i *PostgresIntrospection) Indexes(ctx context.Context, tableName string) (
 		return nil, translatePostgresError(err)
 	}
 	return result, nil
+}
+
+// IndexOptions returns reloptions (e.g. ["fastupdate=off"]) keyed by index name for tableName.
+func (i *PostgresIntrospection) IndexOptions(ctx context.Context, tableName string) (map[string][]string, error) {
+	schema, rel := backend.SplitIdentifier(tableName)
+	var rows *sql.Rows
+	var err error
+	if schema == "" {
+		rows, err = i.exec.QueryContext(ctx, `
+			SELECT c2.relname, COALESCE(pg_catalog.array_to_string(c2.reloptions, ','), '')
+			FROM pg_catalog.pg_index i
+			JOIN pg_catalog.pg_class c ON i.indrelid = c.oid
+			JOIN pg_catalog.pg_class c2 ON i.indexrelid = c2.oid
+			WHERE c.relname = $1 AND pg_catalog.pg_table_is_visible(c.oid)
+		`, rel)
+	} else {
+		rows, err = i.exec.QueryContext(ctx, `
+			SELECT c2.relname, COALESCE(pg_catalog.array_to_string(c2.reloptions, ','), '')
+			FROM pg_catalog.pg_index i
+			JOIN pg_catalog.pg_class c ON i.indrelid = c.oid
+			JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+			JOIN pg_catalog.pg_class c2 ON i.indexrelid = c2.oid
+			WHERE c.relname = $1 AND n.nspname = $2
+		`, rel, schema)
+	}
+	if err != nil {
+		return nil, translatePostgresError(err)
+	}
+	defer rows.Close()
+	out := make(map[string][]string)
+	for rows.Next() {
+		var name, relOpts string
+		if err := rows.Scan(&name, &relOpts); err != nil {
+			return nil, translatePostgresError(err)
+		}
+		if relOpts != "" {
+			out[name] = strings.Split(relOpts, ",")
+		}
+	}
+	return out, translatePostgresError(rows.Err())
 }
 
 // TableComment returns the PostgreSQL COMMENT ON TABLE for tableName, or "".

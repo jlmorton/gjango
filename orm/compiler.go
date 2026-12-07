@@ -1924,6 +1924,25 @@ func (c *SQLCompiler) AsSQL(withLimits bool, withColAliases bool) (string, []any
 		obSQLs := make([]string, 0, len(orderBy))
 		for _, ob := range orderBy {
 			if ob.Expr != nil {
+				if len(groupBy) > 0 && c.Backend != nil && c.Backend.Vendor() == "postgresql" {
+					if obWrap, isOB := ob.Expr.(*OrderBy); isOB && obWrap.Expr != nil {
+						if fp, ok := c.exprFingerprint(obWrap.Expr); ok {
+							if pos, found := selectedExprPos[fp]; found {
+								ordStr := fmt.Sprintf("%d", pos)
+								if obWrap.Descending {
+									ordStr += " DESC"
+								}
+								if obWrap.NullsFirst {
+									ordStr += " NULLS FIRST"
+								} else if obWrap.NullsLast {
+									ordStr += " NULLS LAST"
+								}
+								obSQLs = append(obSQLs, ordStr)
+								continue
+							}
+						}
+					}
+				}
 				s, p, err := c.Compile(ob.Expr)
 				if err != nil {
 					return "", nil, err
@@ -2826,7 +2845,15 @@ func (c *SQLInsertCompiler) fieldAsSQL(field Field, val any) (string, []any, err
 	if val == nil {
 		return "NULL", nil, nil
 	}
-	return c.NextPlaceholder(), []any{val}, nil
+	ph := c.NextPlaceholder()
+	if pf, ok := field.(interface {
+		GetPlaceholder(any, backend.Backend) string
+	}); ok {
+		if tmpl := pf.GetPlaceholder(val, c.Backend); tmpl != "" {
+			ph = strings.ReplaceAll(tmpl, "%s", ph)
+		}
+	}
+	return ph, []any{val}, nil
 }
 
 func isGoZeroValue(val any) bool {
@@ -3014,8 +3041,18 @@ func pgUnnestFieldTypes(fields []Field, b backend.Backend) ([]string, bool) {
 			}
 		}
 		switch it {
-		case "ArrayField", "BinaryField", "GeneratedField", "JSONField":
+		case "ArrayField", "BinaryField", "GeneratedField", "JSONField",
+			"HStoreField", "SearchVectorField",
+			"IntegerRangeField", "BigIntegerRangeField", "DecimalRangeField",
+			"DateTimeRangeField", "DateRangeField":
 			return nil, false
+		}
+		if pf, ok := f.(interface {
+			GetPlaceholder(any, backend.Backend) string
+		}); ok {
+			if tmpl := pf.GetPlaceholder(nil, b); tmpl != "" && tmpl != "%s" {
+				return nil, false
+			}
 		}
 		dt := f.DBType(b)
 		if dt == "" || strings.Contains(dt, "[]") {
@@ -3268,7 +3305,15 @@ func (c *SQLUpdateCompiler) AsSQL() (string, []any, error) {
 		} else if prepped == nil {
 			setClauses = append(setClauses, fmt.Sprintf("%s = NULL", colQuoted))
 		} else {
-			setClauses = append(setClauses, fmt.Sprintf("%s = %s", colQuoted, c.NextPlaceholder()))
+			ph := c.NextPlaceholder()
+			if pf, ok := field.(interface {
+				GetPlaceholder(any, backend.Backend) string
+			}); ok {
+				if tmpl := pf.GetPlaceholder(prepped, c.Backend); tmpl != "" {
+					ph = strings.ReplaceAll(tmpl, "%s", ph)
+				}
+			}
+			setClauses = append(setClauses, fmt.Sprintf("%s = %s", colQuoted, ph))
 			params = append(params, prepped)
 		}
 	}

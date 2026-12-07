@@ -319,6 +319,16 @@ func (f FieldState) ColumnSpec(state *ProjectState, model *ModelState, b backend
 	if !f.IsConcrete() {
 		return backend.ColumnSpec{}, dberr.NewFieldError(fmt.Sprintf("non-concrete field %q has no ColumnSpec", f.Name), nil)
 	}
+	if f.ORMField == nil && f.DBType == "" {
+		switch f.Type {
+		case "ArrayField", "HStoreField",
+			"IntegerRangeField", "BigIntegerRangeField", "DecimalRangeField", "DateTimeRangeField", "DateRangeField",
+			"CICharField", "CIEmailField", "CITextField", "SearchVectorField":
+			if ormF, err := f.ToORMField(); err == nil {
+				return ormF.ColumnSpec(nil, b)
+			}
+		}
+	}
 	colName := f.EffectiveColumn()
 	spec := backend.ColumnSpec{
 		Name:               colName,
@@ -1204,6 +1214,7 @@ type IndexState struct {
 	Include      []string
 	Type         string
 	OpClasses    []string
+	With         []string
 	Tablespace   string
 }
 
@@ -1216,6 +1227,7 @@ func (idx IndexState) Clone() IndexState {
 	cp.Expressions = append([]string(nil), idx.Expressions...)
 	cp.Include = append([]string(nil), idx.Include...)
 	cp.OpClasses = append([]string(nil), idx.OpClasses...)
+	cp.With = append([]string(nil), idx.With...)
 	return cp
 }
 
@@ -1231,6 +1243,7 @@ func (idx IndexState) Equal(other IndexState) bool {
 		reflect.DeepEqual(idx.Include, other.Include) &&
 		idx.Type == other.Type &&
 		reflect.DeepEqual(idx.OpClasses, other.OpClasses) &&
+		reflect.DeepEqual(idx.With, other.With) &&
 		idx.Tablespace == other.Tablespace
 }
 
@@ -1259,6 +1272,7 @@ func (idx IndexState) ToIndexSpec(model *ModelState, b backend.Backend) (backend
 		Expressions: append([]string(nil), idx.Expressions...),
 		Type:        idx.Type,
 		OpClasses:   append([]string(nil), idx.OpClasses...),
+		With:        append([]string(nil), idx.With...),
 		Tablespace:  idx.Tablespace,
 	}
 
@@ -1367,6 +1381,7 @@ func IndexStateFromORM(idx orm.IndexDef) IndexState {
 		Include:     append([]string(nil), idx.Include...),
 		Type:        idx.Type,
 		OpClasses:   append([]string(nil), idx.OpClasses...),
+		With:        append([]string(nil), idx.With...),
 		Tablespace:  idx.DBTablespace,
 	}
 }

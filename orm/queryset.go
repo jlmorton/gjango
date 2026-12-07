@@ -1725,7 +1725,7 @@ func aggEmptyResultSetValue(expr Expression) (any, bool) {
 		if e.HasAggDefault && e.Default != nil {
 			return aggEmptyResultSetValue(e.Default)
 		}
-		if e.Function == "COUNT" {
+		if e.Function == "COUNT" || e.Function == "REGR_COUNT" {
 			return int64(0), true
 		}
 		return nil, true

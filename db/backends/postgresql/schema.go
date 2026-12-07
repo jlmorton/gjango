@@ -111,6 +111,8 @@ func (s *PostgresSchemaEditor) QuoteValue(val any) (string, error) {
 			return "", err
 		}
 		return s.QuoteValue(adapted)
+	case interface{ PGQuoteLiteral() string }:
+		return v.PGQuoteLiteral(), nil
 	case driver.Valuer:
 		dv, err := v.Value()
 		if err != nil {
@@ -365,6 +367,9 @@ func (s *PostgresSchemaEditor) constraintDefinitionSQL(c backend.ConstraintSpec)
 		if len(c.Include) > 0 && !strings.Contains(strings.ToUpper(body), "INCLUDE") {
 			body += fmt.Sprintf(" INCLUDE (%s)", s.joinQuotedNames(c.Include))
 		}
+		if c.Where != "" && !strings.Contains(strings.ToUpper(body), " WHERE ") {
+			body += fmt.Sprintf(" WHERE (%s)", c.Where)
+		}
 		body += deferrableClause(c.Deferrable, backend.DeferrableNone)
 	default:
 		return "", dberr.NewNotSupportedError(fmt.Sprintf("unsupported PostgreSQL constraint type %q", c.Type), nil)
@@ -375,7 +380,10 @@ func (s *PostgresSchemaEditor) constraintDefinitionSQL(c backend.ConstraintSpec)
 		if maxLen := s.ops.MaxNameLength(); maxLen > 0 {
 			cName = s.ops.TruncateName(cName, maxLen)
 		}
-		return fmt.Sprintf("CONSTRAINT %s %s", s.ops.QuoteName(cName), body), nil
+		body = fmt.Sprintf("CONSTRAINT %s %s", s.ops.QuoteName(cName), body)
+	}
+	if c.NotValid {
+		body += " NOT VALID"
 	}
 	return body, nil
 }
@@ -709,6 +717,9 @@ func (s *PostgresSchemaEditor) CreateIndexSQL(tableName string, idx backend.Inde
 	if idx.Unique {
 		kw = "CREATE UNIQUE INDEX"
 	}
+	if idx.Concurrently {
+		kw += " CONCURRENTLY"
+	}
 	usingClause := ""
 	if idx.Type != "" {
 		usingClause = " USING " + idx.Type
@@ -728,6 +739,9 @@ func (s *PostgresSchemaEditor) CreateIndexSQL(tableName string, idx backend.Inde
 	if len(idx.Include) > 0 {
 		query += fmt.Sprintf(" INCLUDE (%s)", s.joinQuotedNames(idx.Include))
 	}
+	if len(idx.With) > 0 {
+		query += fmt.Sprintf(" WITH (%s)", strings.Join(idx.With, ", "))
+	}
 	if idx.Tablespace != "" {
 		query += " TABLESPACE " + s.ops.QuoteName(idx.Tablespace)
 	}
@@ -738,7 +752,7 @@ func (s *PostgresSchemaEditor) CreateIndexSQL(tableName string, idx backend.Inde
 }
 
 // CreateIndex creates an index on tableName, supporting USING, expressions,
-// INCLUDE covering columns, TABLESPACE, and partial WHERE predicates.
+// INCLUDE covering columns, WITH storage options, TABLESPACE, and partial WHERE predicates.
 func (s *PostgresSchemaEditor) CreateIndex(ctx context.Context, tableName string, idx backend.IndexSpec) error {
 	return s.execSQL(ctx, s.CreateIndexSQL(tableName, idx))
 }
@@ -746,6 +760,11 @@ func (s *PostgresSchemaEditor) CreateIndex(ctx context.Context, tableName string
 // DropIndex drops indexName if it exists.
 func (s *PostgresSchemaEditor) DropIndex(ctx context.Context, _ string, indexName string) error {
 	return s.execSQL(ctx, fmt.Sprintf("DROP INDEX IF EXISTS %s", s.ops.QuoteName(indexName)))
+}
+
+// DropIndexConcurrently drops indexName using DROP INDEX CONCURRENTLY IF EXISTS.
+func (s *PostgresSchemaEditor) DropIndexConcurrently(ctx context.Context, _ string, indexName string) error {
+	return s.execSQL(ctx, fmt.Sprintf("DROP INDEX CONCURRENTLY IF EXISTS %s", s.ops.QuoteName(indexName)))
 }
 
 // AddConstraint adds constraint c to tableName via ALTER TABLE ... ADD.
