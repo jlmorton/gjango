@@ -125,7 +125,7 @@ go run ./examples/bookstore/go_app/cmd/bookstore-api \
 ### 2. Shared PostgreSQL Database
 
 ```bash
-export DATABASE_URL="postgres://postgres:canary@localhost:5433/bookstore?sslmode=disable"
+export DATABASE_URL="postgres://postgres:password@localhost:5432/bookstore?sslmode=disable"
 export BOOKSTORE_PG_DSN="$DATABASE_URL"
 
 # Run Django migrations (requires psycopg/psycopg2 in your Python environment)
@@ -159,7 +159,7 @@ Run against live PostgreSQL:
 
 ```bash
 ORMTEST_BACKEND=postgresql \
-ORMTEST_DSN="postgres://postgres:canary@localhost:5433/gjango_test_w5?sslmode=disable" \
+ORMTEST_DSN="postgres://postgres:password@localhost:5432/gjango_test?sslmode=disable" \
   go test -v -count=1 ./examples/...
 ```
 
