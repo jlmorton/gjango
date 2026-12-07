@@ -237,3 +237,12 @@ func (e *Expressions) String() string {
 	}
 	return out
 }
+
+// EffectiveDefault preserves callable defaults without invoking them, matching
+// Django's BaseDatabaseSchemaEditor._effective_default.
+func EffectiveDefault(hasDefault bool, defaultVal any) any {
+	if !hasDefault {
+		return nil
+	}
+	return defaultVal
+}

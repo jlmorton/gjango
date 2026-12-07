@@ -296,3 +296,14 @@ func (BaseStrictOperations) DatetimeCastTimeSQL(string, []any, string) (string, 
 func (BaseStrictOperations) DatetimeExtractSQL(string, string, []any, string) (string, []any, error) {
 	return "", nil, baseOpNotImpl("datetime_extract_sql")
 }
+
+// FieldCastSQLDeprecationWarning is the Django deprecation warning for field_cast_sql().
+const FieldCastSQLDeprecationWarning = "DatabaseOperations.field_cast_sql() is deprecated use DatabaseOperations.lookup_cast() instead."
+
+// FieldCastSQLUsageWarning is emitted when custom lookup code calls field_cast_sql().
+const FieldCastSQLUsageWarning = "The usage of DatabaseOperations.field_cast_sql() is deprecated. Implement DatabaseOperations.lookup_cast() instead."
+
+// FieldCastSQL returns "%s" and the deprecation warning message.
+func (BaseOperations) FieldCastSQL(dbType, internalType string) (string, string) {
+	return "%s", FieldCastSQLDeprecationWarning
+}

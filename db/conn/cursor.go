@@ -166,7 +166,13 @@ func (d *DB) recordDebugEntry(sqlStr string, params any, dur time.Duration, many
 	d.mu.Unlock()
 
 	if logger != nil {
-		msg := fmt.Sprintf("(%.3f) %s; args=%v; alias=%s", secs, sqlStr, params, alias)
+		var argsVal any = params
+		if params == nil {
+			argsVal = "None"
+		} else if s, ok := params.([]any); ok && len(s) == 0 {
+			argsVal = "None"
+		}
+		msg := fmt.Sprintf("(%.3f) %s; args=%v; alias=%s", secs, sqlStr, argsVal, alias)
 		logger(DebugLogRecord{
 			Duration: secs,
 			SQL:      sqlStr,
@@ -329,7 +335,15 @@ func (d *DB) markErrorOccurred() {
 	d.mu.Unlock()
 }
 
-// CloseIfUnusableOrObsolete closes the connection if errors occurred or marks health check pending.
+// SetErrorsOccurred marks whether database errors occurred on this connection.
+func (d *DB) SetErrorsOccurred(v bool) {
+	d.mu.Lock()
+	d.errorsOccurred = v
+	d.mu.Unlock()
+}
+
+// CloseIfUnusableOrObsolete closes the connection if errors occurred (or health check fails)
+// or marks health check pending.
 func (d *DB) CloseIfUnusableOrObsolete() {
 	d.mu.Lock()
 	closed := d.closed
@@ -340,6 +354,13 @@ func (d *DB) CloseIfUnusableOrObsolete() {
 	}
 	d.mu.Unlock()
 	if !closed && errOcc {
+		if hc && d.IsUsable() {
+			d.mu.Lock()
+			d.errorsOccurred = false
+			d.needsHealthCheck = false
+			d.mu.Unlock()
+			return
+		}
 		_ = d.Close()
 	}
 }
@@ -1287,4 +1308,44 @@ func (sc *ServerSideCursor) Close(ctx context.Context) error {
 		}
 	}
 	return closeErr
+}
+
+// BaseDisplayName matches Django's BaseDatabaseWrapper.display_name.
+const BaseDisplayName = "unknown"
+
+// BaseGetDatabaseVersion matches Django's BaseDatabaseWrapper.get_database_version().
+func BaseGetDatabaseVersion() ([]int, error) {
+	return nil, dberr.NewNotSupportedError(
+		"subclasses of BaseDatabaseWrapper may require a get_database_version() method.",
+		nil,
+	)
+}
+
+// Repr returns Django-style DatabaseWrapper representation.
+func (d *DB) Repr() string {
+	vendor := "unknown"
+	alias := ""
+	if d != nil {
+		alias = d.alias
+		if d.backend != nil {
+			vendor = d.backend.Vendor()
+		}
+	}
+	return fmt.Sprintf("<DatabaseWrapper vendor='%s' alias='%s'>", vendor, alias)
+}
+
+// CheckDatabaseVersionSupported validates minimum_database_version if configured on features.
+func (d *DB) CheckDatabaseVersionSupported(ctx context.Context) error {
+	if d == nil || d.backend == nil {
+		return nil
+	}
+	if fp, ok := d.backend.Features().(interface{ MinimumDatabaseVersion() []int }); ok {
+		if len(fp.MinimumDatabaseVersion()) == 0 {
+			return nil
+		}
+	}
+	if checker, ok := d.backend.(interface{ CheckDatabaseVersionSupported(context.Context, any) error }); ok {
+		return checker.CheckDatabaseVersionSupported(ctx, d)
+	}
+	return nil
 }
