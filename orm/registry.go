@@ -738,9 +738,9 @@ func (r *Registry) finalizeManyToMany(source *ModelMeta, m2m *ManyToManyField) (
 				pkField = customPK
 			}
 		}
-		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
+		fkFrom := NewForeignKey(fromFieldName, source.Label(), WithOnDelete(types.CASCADE), WithDBConstraint(m2m.DBConstraint), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
 		fkFrom.TargetMeta = source
-		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
+		fkTo := NewForeignKey(toFieldName, target.Label(), WithOnDelete(types.CASCADE), WithDBConstraint(m2m.DBConstraint), WithRelFieldOption(WithDBTablespace(m2m.DBTablespace)))
 		fkTo.TargetMeta = target
 
 		objName := source.ObjectName + "_" + m2m.Name()

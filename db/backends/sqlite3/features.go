@@ -73,6 +73,7 @@ func NewFeatures() SQLiteFeatures {
 	// Pattern matching & limits
 	f.CaseInsensitiveLike = true
 	f.HasSupportsRegexBackreferencing = false
+	f.HasSupportsSequenceReset = false
 	f.MaxQueryParamsLimit = 999
 	f.ClosedCursorErrKind = dberr.ErrProgramming
 	f.MinDatabaseVersion = []int{3, 31}
