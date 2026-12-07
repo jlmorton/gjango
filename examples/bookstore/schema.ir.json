@@ -1,0 +1,813 @@
+{
+  "apps": [
+    {
+      "label": "catalog",
+      "models": [
+        {
+          "abstract": false,
+          "app_label": "catalog",
+          "auto_created": false,
+          "db_table": "catalog_author",
+          "fields": [
+            {
+              "attname": "id",
+              "auto_created": true,
+              "blank": true,
+              "column": "id",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.BigAutoField",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "BigAutoField",
+              "name": "id",
+              "null": false,
+              "primary_key": true,
+              "unique": true
+            },
+            {
+              "attname": "name",
+              "auto_created": false,
+              "blank": false,
+              "column": "name",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "CharField",
+              "max_length": 120,
+              "name": "name",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "country",
+              "auto_created": false,
+              "blank": false,
+              "column": "country",
+              "db_index": true,
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "CharField",
+              "max_length": 60,
+              "name": "country",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "bio",
+              "auto_created": false,
+              "blank": true,
+              "column": "bio",
+              "db_index": false,
+              "default": {
+                "kind": "string",
+                "value": ""
+              },
+              "editable": true,
+              "field_class": "django.db.models.fields.TextField",
+              "go_type_hint": "string",
+              "has_default": true,
+              "internal_type": "TextField",
+              "name": "bio",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "birth_year",
+              "auto_created": false,
+              "blank": true,
+              "column": "birth_year",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.PositiveIntegerField",
+              "go_type_hint": "int32",
+              "has_default": false,
+              "internal_type": "PositiveIntegerField",
+              "name": "birth_year",
+              "null": true,
+              "primary_key": false,
+              "unique": false
+            }
+          ],
+          "managed": true,
+          "model_name": "author",
+          "object_name": "Author",
+          "ordering": [
+            "name"
+          ],
+          "pk_field": "id",
+          "proxy": false
+        },
+        {
+          "abstract": false,
+          "app_label": "catalog",
+          "auto_created": false,
+          "constraints": [
+            {
+              "condition_sql": "\"price\" >= '0'",
+              "kind": "check",
+              "name": "book_price_non_negative"
+            },
+            {
+              "condition_sql": "\"pages\" > 0",
+              "kind": "check",
+              "name": "book_pages_positive"
+            },
+            {
+              "fields": [
+                "author",
+                "title"
+              ],
+              "kind": "unique",
+              "name": "unique_author_book_title"
+            }
+          ],
+          "db_table": "catalog_book",
+          "fields": [
+            {
+              "attname": "id",
+              "auto_created": true,
+              "blank": true,
+              "column": "id",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.BigAutoField",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "BigAutoField",
+              "name": "id",
+              "null": false,
+              "primary_key": true,
+              "unique": true
+            },
+            {
+              "attname": "title",
+              "auto_created": false,
+              "blank": false,
+              "column": "title",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "CharField",
+              "max_length": 200,
+              "name": "title",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "isbn",
+              "auto_created": false,
+              "blank": false,
+              "column": "isbn",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "CharField",
+              "max_length": 20,
+              "name": "isbn",
+              "null": false,
+              "primary_key": false,
+              "unique": true
+            },
+            {
+              "attname": "author_id",
+              "auto_created": false,
+              "blank": false,
+              "column": "author_id",
+              "db_index": true,
+              "editable": true,
+              "field_class": "django.db.models.fields.related.ForeignKey",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "ForeignKey",
+              "name": "author",
+              "null": false,
+              "primary_key": false,
+              "relation": {
+                "db_constraint": true,
+                "from_fields": [
+                  "author"
+                ],
+                "kind": "fk",
+                "on_delete": "CASCADE",
+                "related_name": "books",
+                "related_query_name": "books",
+                "target_app": "catalog",
+                "target_model": "author",
+                "to_fields": [
+                  "id"
+                ]
+              },
+              "unique": false
+            },
+            {
+              "attname": "publisher_id",
+              "auto_created": false,
+              "blank": false,
+              "column": "publisher_id",
+              "db_index": true,
+              "editable": true,
+              "field_class": "django.db.models.fields.related.ForeignKey",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "ForeignKey",
+              "name": "publisher",
+              "null": false,
+              "primary_key": false,
+              "relation": {
+                "db_constraint": true,
+                "from_fields": [
+                  "publisher"
+                ],
+                "kind": "fk",
+                "on_delete": "PROTECT",
+                "related_name": "books",
+                "related_query_name": "books",
+                "target_app": "catalog",
+                "target_model": "publisher",
+                "to_fields": [
+                  "id"
+                ]
+              },
+              "unique": false
+            },
+            {
+              "attname": "price",
+              "auto_created": false,
+              "blank": false,
+              "column": "price",
+              "db_index": false,
+              "decimal_places": 2,
+              "editable": true,
+              "field_class": "django.db.models.fields.DecimalField",
+              "go_type_hint": "decimal.Decimal",
+              "has_default": false,
+              "internal_type": "DecimalField",
+              "max_digits": 8,
+              "name": "price",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "pages",
+              "auto_created": false,
+              "blank": false,
+              "column": "pages",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.PositiveIntegerField",
+              "go_type_hint": "int32",
+              "has_default": false,
+              "internal_type": "PositiveIntegerField",
+              "name": "pages",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "published_date",
+              "auto_created": false,
+              "blank": false,
+              "column": "published_date",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.DateField",
+              "go_type_hint": "time.Time",
+              "has_default": false,
+              "internal_type": "DateField",
+              "name": "published_date",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "rating",
+              "auto_created": false,
+              "blank": false,
+              "column": "rating",
+              "db_index": false,
+              "default": {
+                "kind": "float",
+                "value": 0.0
+              },
+              "editable": true,
+              "field_class": "django.db.models.fields.FloatField",
+              "go_type_hint": "float64",
+              "has_default": true,
+              "internal_type": "FloatField",
+              "name": "rating",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "status",
+              "auto_created": false,
+              "blank": false,
+              "choices": [
+                {
+                  "label": "Draft",
+                  "value": "draft"
+                },
+                {
+                  "label": "Published",
+                  "value": "published"
+                },
+                {
+                  "label": "Archived",
+                  "value": "archived"
+                }
+              ],
+              "column": "status",
+              "db_index": false,
+              "default": {
+                "kind": "string",
+                "value": "draft"
+              },
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": true,
+              "internal_type": "CharField",
+              "max_length": 16,
+              "name": "status",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "metadata",
+              "auto_created": false,
+              "blank": true,
+              "column": "metadata",
+              "db_index": false,
+              "default_callable_name": "builtins.dict",
+              "default_is_callable": true,
+              "editable": true,
+              "field_class": "django.db.models.fields.json.JSONField",
+              "go_type_hint": "json.RawMessage",
+              "has_default": true,
+              "internal_type": "JSONField",
+              "name": "metadata",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "tags",
+              "auto_created": false,
+              "blank": true,
+              "column": "tags",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.related.ManyToManyField",
+              "go_type_hint": "",
+              "has_default": false,
+              "internal_type": "ManyToManyField",
+              "name": "tags",
+              "null": false,
+              "primary_key": false,
+              "relation": {
+                "db_constraint": true,
+                "kind": "m2m",
+                "related_name": "books",
+                "related_query_name": "books",
+                "target_app": "catalog",
+                "target_model": "tag",
+                "through_app": "catalog",
+                "through_model": "book_tags"
+              },
+              "unique": false
+            }
+          ],
+          "indexes": [
+            {
+              "fields": [
+                "status",
+                "published_date"
+              ],
+              "name": "book_status_pub_idx"
+            }
+          ],
+          "managed": true,
+          "model_name": "book",
+          "object_name": "Book",
+          "ordering": [
+            "-published_date",
+            "title"
+          ],
+          "pk_field": "id",
+          "proxy": false
+        },
+        {
+          "abstract": false,
+          "app_label": "catalog",
+          "auto_created": true,
+          "db_table": "catalog_book_tags",
+          "fields": [
+            {
+              "attname": "id",
+              "auto_created": true,
+              "blank": true,
+              "column": "id",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.BigAutoField",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "BigAutoField",
+              "name": "id",
+              "null": false,
+              "primary_key": true,
+              "unique": true
+            },
+            {
+              "attname": "book_id",
+              "auto_created": false,
+              "blank": false,
+              "column": "book_id",
+              "db_index": true,
+              "editable": true,
+              "field_class": "django.db.models.fields.related.ForeignKey",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "ForeignKey",
+              "name": "book",
+              "null": false,
+              "primary_key": false,
+              "relation": {
+                "db_constraint": true,
+                "from_fields": [
+                  "book"
+                ],
+                "kind": "fk",
+                "on_delete": "CASCADE",
+                "related_name": "Book_tags+",
+                "related_query_name": "Book_tags+",
+                "target_app": "catalog",
+                "target_model": "book",
+                "to_fields": [
+                  "id"
+                ]
+              },
+              "unique": false
+            },
+            {
+              "attname": "tag_id",
+              "auto_created": false,
+              "blank": false,
+              "column": "tag_id",
+              "db_index": true,
+              "editable": true,
+              "field_class": "django.db.models.fields.related.ForeignKey",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "ForeignKey",
+              "name": "tag",
+              "null": false,
+              "primary_key": false,
+              "relation": {
+                "db_constraint": true,
+                "from_fields": [
+                  "tag"
+                ],
+                "kind": "fk",
+                "on_delete": "CASCADE",
+                "related_name": "Book_tags+",
+                "related_query_name": "Book_tags+",
+                "target_app": "catalog",
+                "target_model": "tag",
+                "to_fields": [
+                  "id"
+                ]
+              },
+              "unique": false
+            }
+          ],
+          "managed": true,
+          "model_name": "book_tags",
+          "object_name": "Book_tags",
+          "pk_field": "id",
+          "proxy": false,
+          "unique_together": [
+            [
+              "book",
+              "tag"
+            ]
+          ]
+        },
+        {
+          "abstract": false,
+          "app_label": "catalog",
+          "auto_created": false,
+          "db_table": "catalog_publisher",
+          "fields": [
+            {
+              "attname": "id",
+              "auto_created": true,
+              "blank": true,
+              "column": "id",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.BigAutoField",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "BigAutoField",
+              "name": "id",
+              "null": false,
+              "primary_key": true,
+              "unique": true
+            },
+            {
+              "attname": "name",
+              "auto_created": false,
+              "blank": false,
+              "column": "name",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "CharField",
+              "max_length": 120,
+              "name": "name",
+              "null": false,
+              "primary_key": false,
+              "unique": true
+            },
+            {
+              "attname": "city",
+              "auto_created": false,
+              "blank": false,
+              "column": "city",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "CharField",
+              "max_length": 80,
+              "name": "city",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "website",
+              "auto_created": false,
+              "blank": true,
+              "column": "website",
+              "db_index": false,
+              "default": {
+                "kind": "string",
+                "value": ""
+              },
+              "editable": true,
+              "field_class": "django.db.models.fields.URLField",
+              "go_type_hint": "string",
+              "has_default": true,
+              "internal_type": "CharField",
+              "max_length": 200,
+              "name": "website",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            }
+          ],
+          "managed": true,
+          "model_name": "publisher",
+          "object_name": "Publisher",
+          "ordering": [
+            "name"
+          ],
+          "pk_field": "id",
+          "proxy": false
+        },
+        {
+          "abstract": false,
+          "app_label": "catalog",
+          "auto_created": false,
+          "constraints": [
+            {
+              "condition_sql": "(\"score\" >= 1 AND \"score\" <= 5)",
+              "kind": "check",
+              "name": "review_score_1_to_5"
+            }
+          ],
+          "db_table": "catalog_review",
+          "fields": [
+            {
+              "attname": "id",
+              "auto_created": true,
+              "blank": true,
+              "column": "id",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.BigAutoField",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "BigAutoField",
+              "name": "id",
+              "null": false,
+              "primary_key": true,
+              "unique": true
+            },
+            {
+              "attname": "book_id",
+              "auto_created": false,
+              "blank": false,
+              "column": "book_id",
+              "db_index": true,
+              "editable": true,
+              "field_class": "django.db.models.fields.related.ForeignKey",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "ForeignKey",
+              "name": "book",
+              "null": false,
+              "primary_key": false,
+              "relation": {
+                "db_constraint": true,
+                "from_fields": [
+                  "book"
+                ],
+                "kind": "fk",
+                "on_delete": "CASCADE",
+                "related_name": "reviews",
+                "related_query_name": "reviews",
+                "target_app": "catalog",
+                "target_model": "book",
+                "to_fields": [
+                  "id"
+                ]
+              },
+              "unique": false
+            },
+            {
+              "attname": "reviewer_name",
+              "auto_created": false,
+              "blank": false,
+              "column": "reviewer_name",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "CharField",
+              "max_length": 100,
+              "name": "reviewer_name",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "score",
+              "auto_created": false,
+              "blank": false,
+              "column": "score",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.PositiveSmallIntegerField",
+              "go_type_hint": "int16",
+              "has_default": false,
+              "internal_type": "PositiveSmallIntegerField",
+              "name": "score",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "body",
+              "auto_created": false,
+              "blank": true,
+              "column": "body",
+              "db_index": false,
+              "default": {
+                "kind": "string",
+                "value": ""
+              },
+              "editable": true,
+              "field_class": "django.db.models.fields.TextField",
+              "go_type_hint": "string",
+              "has_default": true,
+              "internal_type": "TextField",
+              "name": "body",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            },
+            {
+              "attname": "created_at",
+              "auto_created": false,
+              "auto_now_add": true,
+              "blank": true,
+              "column": "created_at",
+              "db_index": false,
+              "editable": false,
+              "field_class": "django.db.models.fields.DateTimeField",
+              "go_type_hint": "time.Time",
+              "has_default": false,
+              "internal_type": "DateTimeField",
+              "name": "created_at",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            }
+          ],
+          "managed": true,
+          "model_name": "review",
+          "object_name": "Review",
+          "ordering": [
+            "-created_at",
+            "id"
+          ],
+          "pk_field": "id",
+          "proxy": false
+        },
+        {
+          "abstract": false,
+          "app_label": "catalog",
+          "auto_created": false,
+          "db_table": "catalog_tag",
+          "fields": [
+            {
+              "attname": "id",
+              "auto_created": true,
+              "blank": true,
+              "column": "id",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.BigAutoField",
+              "go_type_hint": "int64",
+              "has_default": false,
+              "internal_type": "BigAutoField",
+              "name": "id",
+              "null": false,
+              "primary_key": true,
+              "unique": true
+            },
+            {
+              "attname": "slug",
+              "auto_created": false,
+              "blank": false,
+              "column": "slug",
+              "db_index": true,
+              "editable": true,
+              "field_class": "django.db.models.fields.SlugField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "SlugField",
+              "max_length": 64,
+              "name": "slug",
+              "null": false,
+              "primary_key": false,
+              "unique": true
+            },
+            {
+              "attname": "label",
+              "auto_created": false,
+              "blank": false,
+              "column": "label",
+              "db_index": false,
+              "editable": true,
+              "field_class": "django.db.models.fields.CharField",
+              "go_type_hint": "string",
+              "has_default": false,
+              "internal_type": "CharField",
+              "max_length": 64,
+              "name": "label",
+              "null": false,
+              "primary_key": false,
+              "unique": false
+            }
+          ],
+          "managed": true,
+          "model_name": "tag",
+          "object_name": "Tag",
+          "ordering": [
+            "slug"
+          ],
+          "pk_field": "id",
+          "proxy": false
+        }
+      ],
+      "name": "catalog"
+    }
+  ],
+  "django_version": "5.2.20",
+  "generated_at": "2026-01-01T00:00:00Z",
+  "version": "1.0"
+}
