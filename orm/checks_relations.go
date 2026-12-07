@@ -230,7 +230,7 @@ func computeRelNames(f Field, bf *BaseField, relatedName, relatedQueryName strin
 		} else {
 			relQueryName = relatedQueryName
 		}
-	} else if relatedName != "" && !strings.HasSuffix(relatedName, "+") {
+	} else if relatedName != "" {
 		if meta != nil {
 			relQueryName = formatRelatedName(relatedName, meta)
 		} else {
@@ -478,7 +478,7 @@ func checkRelatedFieldBase(f Field, bf *BaseField, meta *ModelMeta, reg *Registr
 		}
 
 		for _, clashRel := range collectReverseRelationsForTarget(target, reg) {
-			if clashRel == nil || clashRel.Field() == f {
+			if clashRel == nil || sameRelatedField(clashRel.Field(), f) {
 				continue
 			}
 			clashFieldName := ""
@@ -506,6 +506,29 @@ func checkRelatedFieldBase(f Field, bf *BaseField, meta *ModelMeta, reg *Registr
 	}
 
 	return errors
+}
+
+func sameRelatedField(a, b Field) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	unwrapFK := func(f Field) *ForeignKey {
+		switch v := f.(type) {
+		case *ForeignKey:
+			return v
+		case *OneToOneField:
+			return &v.ForeignKey
+		case *ForeignObject:
+			return &v.ForeignKey
+		default:
+			return nil
+		}
+	}
+	fa, fb := unwrapFK(a), unwrapFK(b)
+	return fa != nil && fa == fb
 }
 
 func checkForeignObject(f Field, meta *ModelMeta, reg *Registry) []CheckMessage {
