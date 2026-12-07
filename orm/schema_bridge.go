@@ -144,6 +144,33 @@ func TableSpecFromModel(reg *Registry, b backend.Backend, meta *ModelMeta) (back
 			spec.Indexes = append(spec.Indexes, is)
 			continue
 		}
+		if c.Kind == backend.ConstraintExclusion && cs.CheckSQL == "" && len(c.Expressions) > 0 {
+			if b != nil && b.Vendor() != "postgresql" {
+				continue
+			}
+			terms := make([]string, 0, len(c.Expressions))
+			for _, expr := range c.Expressions {
+				compiled, err := compileIndexExpr(b, meta, expr)
+				if err != nil {
+					return spec, err
+				}
+				if compiled != "" {
+					terms = append(terms, compiled)
+				}
+			}
+			idxType := c.IndexType
+			if idxType == "" {
+				idxType = "GIST"
+			}
+			cs.CheckSQL = fmt.Sprintf("USING %s (%s)", idxType, strings.Join(terms, ", "))
+			if c.Condition != nil {
+				condSQL, err := compileDDLWhere(b, meta, c.Condition)
+				if err != nil {
+					return spec, err
+				}
+				cs.Where = condSQL
+			}
+		}
 		if cs.CheckSQL == "" && c.Check != nil {
 			compiled, err := compileDDLWhere(b, meta, c.Check)
 			if err != nil {
@@ -187,6 +214,7 @@ func IndexSpecFromDef(b backend.Backend, meta *ModelMeta, idx IndexDef) (backend
 		Unique:     idx.Unique,
 		Type:       idx.Type,
 		OpClasses:  append([]string(nil), idx.OpClasses...),
+		With:       append([]string(nil), idx.With...),
 		Tablespace: idx.DBTablespace,
 	}
 	exprs := append([]Expression(nil), idx.Expressions...)

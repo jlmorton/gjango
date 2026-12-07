@@ -221,7 +221,7 @@ func (PostgresOperations) RegexLookupSQL(lookupType, lhsExpr, rhsExpr string) (s
 func (PostgresOperations) LookupCast(lookupType, internalType string) string {
 	switch lookupType {
 	case "iexact", "contains", "icontains", "startswith", "istartswith", "endswith", "iendswith", "regex", "iregex":
-		if internalType == "JSONField" && lookupType == "contains" {
+		if (internalType == "JSONField" || internalType == "ArrayField" || internalType == "HStoreField" || strings.HasSuffix(internalType, "RangeField")) && lookupType == "contains" {
 			return "%s"
 		}
 		switch internalType {
@@ -231,7 +231,9 @@ func (PostgresOperations) LookupCast(lookupType, internalType string) string {
 			"IntegerField", "BigIntegerField", "SmallIntegerField",
 			"PositiveIntegerField", "PositiveBigIntegerField", "PositiveSmallIntegerField",
 			"FloatField", "DecimalField",
-			"DateField", "DateTimeField", "TimeField", "UUIDField", "JSONField":
+			"DateField", "DateTimeField", "TimeField", "UUIDField", "JSONField",
+			"ArrayField", "HStoreField",
+			"IntegerRangeField", "BigIntegerRangeField", "DecimalRangeField", "DateTimeRangeField", "DateRangeField":
 			return "%s::text"
 		}
 	}

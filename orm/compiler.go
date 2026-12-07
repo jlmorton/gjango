@@ -2825,7 +2825,15 @@ func (c *SQLInsertCompiler) fieldAsSQL(field Field, val any) (string, []any, err
 	if val == nil {
 		return "NULL", nil, nil
 	}
-	return c.NextPlaceholder(), []any{val}, nil
+	ph := c.NextPlaceholder()
+	if pf, ok := field.(interface {
+		GetPlaceholder(any, backend.Backend) string
+	}); ok {
+		if tmpl := pf.GetPlaceholder(val, c.Backend); tmpl != "" {
+			ph = strings.ReplaceAll(tmpl, "%s", ph)
+		}
+	}
+	return ph, []any{val}, nil
 }
 
 func isGoZeroValue(val any) bool {
@@ -3187,7 +3195,15 @@ func (c *SQLUpdateCompiler) AsSQL() (string, []any, error) {
 		} else if prepped == nil {
 			setClauses = append(setClauses, fmt.Sprintf("%s = NULL", colQuoted))
 		} else {
-			setClauses = append(setClauses, fmt.Sprintf("%s = %s", colQuoted, c.NextPlaceholder()))
+			ph := c.NextPlaceholder()
+			if pf, ok := field.(interface {
+				GetPlaceholder(any, backend.Backend) string
+			}); ok {
+				if tmpl := pf.GetPlaceholder(prepped, c.Backend); tmpl != "" {
+					ph = strings.ReplaceAll(tmpl, "%s", ph)
+				}
+			}
+			setClauses = append(setClauses, fmt.Sprintf("%s = %s", colQuoted, ph))
 			params = append(params, prepped)
 		}
 	}

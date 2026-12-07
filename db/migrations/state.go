@@ -1204,6 +1204,7 @@ type IndexState struct {
 	Include      []string
 	Type         string
 	OpClasses    []string
+	With         []string
 	Tablespace   string
 }
 
@@ -1216,6 +1217,7 @@ func (idx IndexState) Clone() IndexState {
 	cp.Expressions = append([]string(nil), idx.Expressions...)
 	cp.Include = append([]string(nil), idx.Include...)
 	cp.OpClasses = append([]string(nil), idx.OpClasses...)
+	cp.With = append([]string(nil), idx.With...)
 	return cp
 }
 
@@ -1231,6 +1233,7 @@ func (idx IndexState) Equal(other IndexState) bool {
 		reflect.DeepEqual(idx.Include, other.Include) &&
 		idx.Type == other.Type &&
 		reflect.DeepEqual(idx.OpClasses, other.OpClasses) &&
+		reflect.DeepEqual(idx.With, other.With) &&
 		idx.Tablespace == other.Tablespace
 }
 
@@ -1259,6 +1262,7 @@ func (idx IndexState) ToIndexSpec(model *ModelState, b backend.Backend) (backend
 		Expressions: append([]string(nil), idx.Expressions...),
 		Type:        idx.Type,
 		OpClasses:   append([]string(nil), idx.OpClasses...),
+		With:        append([]string(nil), idx.With...),
 		Tablespace:  idx.Tablespace,
 	}
 
@@ -1367,6 +1371,7 @@ func IndexStateFromORM(idx orm.IndexDef) IndexState {
 		Include:     append([]string(nil), idx.Include...),
 		Type:        idx.Type,
 		OpClasses:   append([]string(nil), idx.OpClasses...),
+		With:        append([]string(nil), idx.With...),
 		Tablespace:  idx.DBTablespace,
 	}
 }
