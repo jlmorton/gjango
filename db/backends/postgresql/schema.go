@@ -380,7 +380,10 @@ func (s *PostgresSchemaEditor) constraintDefinitionSQL(c backend.ConstraintSpec)
 		if maxLen := s.ops.MaxNameLength(); maxLen > 0 {
 			cName = s.ops.TruncateName(cName, maxLen)
 		}
-		return fmt.Sprintf("CONSTRAINT %s %s", s.ops.QuoteName(cName), body), nil
+		body = fmt.Sprintf("CONSTRAINT %s %s", s.ops.QuoteName(cName), body)
+	}
+	if c.NotValid {
+		body += " NOT VALID"
 	}
 	return body, nil
 }

@@ -270,6 +270,9 @@ const (
 
 // Category returns the Django OperationCategory symbol for op.
 func Category(op Operation) OperationCategory {
+	if c, ok := op.(interface{ Category() OperationCategory }); ok {
+		return c.Category()
+	}
 	switch op.(type) {
 	case *CreateModel, *AddField, *AddIndex, *AddConstraint:
 		return CategoryAddition

@@ -800,6 +800,7 @@ type ConstraintSpec struct {
 	NullsDistinct         *bool
 	Include               []string
 	ForeignKey            *ForeignKeySpec
+	NotValid              bool
 	ViolationErrorMessage string
 }
 
