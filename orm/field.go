@@ -109,6 +109,11 @@ type BaseField struct {
 	Extra            map[string]any
 }
 
+// NewBaseField constructs a BaseField for custom Field implementations outside package orm.
+func NewBaseField(name string, opts ...FieldOption) BaseField {
+	return newBaseField(name, opts...)
+}
+
 func newBaseField(name string, opts ...FieldOption) BaseField {
 	bf := BaseField{
 		FieldName:       name,
@@ -425,6 +430,11 @@ func (f *BaseField) PreSaveValue(model Model, add bool) (any, error) {
 	return model.GetFieldValue(f.Attname())
 }
 
+// BuildColumnSpec constructs a backend.ColumnSpec for self on backend b.
+func (f *BaseField) BuildColumnSpec(self Field, b backend.Backend) backend.ColumnSpec {
+	return f.buildColumnSpec(self, b)
+}
+
 func (f *BaseField) buildColumnSpec(self Field, b backend.Backend) backend.ColumnSpec {
 	spec := backend.ColumnSpec{
 		Name:          f.DBColumn,
@@ -657,6 +667,11 @@ func fieldClassTransformLookup(internalType, name string) (TransformConstructor,
 	return nil, false
 }
 
+// DefaultLookupFor resolves a lookup constructor for internalType and name.
+func (f *BaseField) DefaultLookupFor(internalType, name string) (LookupConstructor, bool) {
+	return f.defaultLookupFor(internalType, name)
+}
+
 func (f *BaseField) defaultLookupFor(internalType, name string) (LookupConstructor, bool) {
 	if f.CustomLookups != nil {
 		if c, ok := f.CustomLookups[name]; ok {
@@ -672,6 +687,11 @@ func (f *BaseField) defaultLookupFor(internalType, name string) (LookupConstruct
 		}
 	}
 	return lookupRegistryLookup(name)
+}
+
+// DefaultTransformFor resolves a transform constructor for internalType and name.
+func (f *BaseField) DefaultTransformFor(internalType, name string) (TransformConstructor, bool) {
+	return f.defaultTransformFor(internalType, name)
 }
 
 func (f *BaseField) defaultTransformFor(internalType, name string) (TransformConstructor, bool) {

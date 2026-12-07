@@ -44,6 +44,38 @@ func init() {
 	EnsureDriverRegistered()
 }
 
+type customFunc struct {
+	name string
+	fn   any
+	pure bool
+}
+
+type customAgg struct {
+	name string
+	ctor any
+	pure bool
+}
+
+var (
+	customMu    sync.RWMutex
+	customFuncs []customFunc
+	customAggs  []customAgg
+)
+
+// RegisterCustomFunc registers a scalar SQL function on all future SQLite3 connections.
+func RegisterCustomFunc(name string, fn any, pure bool) {
+	customMu.Lock()
+	defer customMu.Unlock()
+	customFuncs = append(customFuncs, customFunc{name: name, fn: fn, pure: pure})
+}
+
+// RegisterCustomAggregator registers an aggregate SQL function on all future SQLite3 connections.
+func RegisterCustomAggregator(name string, ctor any, pure bool) {
+	customMu.Lock()
+	defer customMu.Unlock()
+	customAggs = append(customAggs, customAgg{name: name, ctor: ctor, pure: pure})
+}
+
 func configureConnection(conn *sqlite3.SQLiteConn) error {
 	if _, err := conn.Exec("PRAGMA foreign_keys = ON", nil); err != nil {
 		return fmt.Errorf("sqlite3: enable foreign_keys: %w", err)
@@ -54,7 +86,24 @@ func configureConnection(conn *sqlite3.SQLiteConn) error {
 	if err := registerScalarFunctions(conn); err != nil {
 		return err
 	}
-	return registerAggregates(conn)
+	if err := registerAggregates(conn); err != nil {
+		return err
+	}
+	customMu.RLock()
+	cfs := append([]customFunc(nil), customFuncs...)
+	cas := append([]customAgg(nil), customAggs...)
+	customMu.RUnlock()
+	for _, f := range cfs {
+		if err := conn.RegisterFunc(f.name, f.fn, f.pure); err != nil {
+			return fmt.Errorf("sqlite3: register custom function %s: %w", f.name, err)
+		}
+	}
+	for _, a := range cas {
+		if err := conn.RegisterAggregator(a.name, a.ctor, a.pure); err != nil {
+			return fmt.Errorf("sqlite3: register custom aggregate %s: %w", a.name, err)
+		}
+	}
+	return nil
 }
 
 func registerScalarFunctions(conn *sqlite3.SQLiteConn) error {

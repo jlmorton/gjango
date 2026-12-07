@@ -346,6 +346,11 @@ func (f FieldState) ColumnSpec(state *ProjectState, model *ModelState, b backend
 		GeneratedSQL:       f.GeneratedSQL,
 		GeneratedPersisted: f.GeneratedPersist,
 	}
+	if spec.DBType == "" && b != nil && f.ORMField != nil && !f.IsRelation() {
+		if ormSpec, err := f.ORMField.ColumnSpec(nil, b); err == nil && ormSpec.DBType != "" {
+			spec.DBType = ormSpec.DBType
+		}
+	}
 
 	if f.HasDBDefault || f.DBDefaultSQL != "" {
 		spec.DBDefaultSQL = f.DBDefaultSQL
