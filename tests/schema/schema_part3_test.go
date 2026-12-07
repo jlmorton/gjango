@@ -1528,15 +1528,12 @@ func TestSchemaTestsPart3(t *testing.T) {
 		newF := orm.NewCharField("renamed", orm.WithMaxLength(255), orm.WithUnique())
 		foo2 := makeModel("Foo", foo.DBTable, []orm.Field{foo.LocalFields[0], newF})
 		reg2 := makeReg(foo2, bar)
+		ed := env.newEditorCtx(t, ctx, reg2, migrations.WithSchemaAtomic(true))
 		err := conn.Atomic(ctx, env.db, conn.AtomicOptions{}, func(txCtx context.Context) error {
-			ed := env.newEditorCtx(t, txCtx, reg2)
-			if err := ed.AlterField(txCtx, foo2, oldF, newF, false); err != nil {
-				_ = ed.Close(txCtx)
-				return err
-			}
-			return ed.Close(txCtx)
+			return ed.AlterField(txCtx, foo2, oldF, newF, false)
 		})
 		ormtest.AssertNoError(t, err)
+		ormtest.AssertNoError(t, ed.Close(ctx))
 	})
 
 	// 211
@@ -1554,15 +1551,12 @@ func TestSchemaTestsPart3(t *testing.T) {
 			ormtest.AssertNoError(t, ed.CreateModel(ctx, foo))
 			ormtest.AssertNoError(t, ed.CreateModel(ctx, bar))
 		})
+		ed := env.newEditorCtx(t, ctx, reg, migrations.WithSchemaAtomic(true))
 		err := conn.Atomic(ctx, env.db, conn.AtomicOptions{}, func(txCtx context.Context) error {
-			ed := env.newEditorCtx(t, txCtx, reg)
-			if err := ed.AlterDBTable(txCtx, foo, foo.DBTable, "renamed_table"); err != nil {
-				_ = ed.Close(txCtx)
-				return err
-			}
-			return ed.Close(txCtx)
+			return ed.AlterDBTable(txCtx, foo, foo.DBTable, "renamed_table")
 		})
 		ormtest.AssertNoError(t, err)
+		ormtest.AssertNoError(t, ed.Close(ctx))
 	})
 
 	// 212
