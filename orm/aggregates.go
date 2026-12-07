@@ -313,7 +313,28 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		return "", nil, a.Err
 	}
 	if a.CustomSQL != nil {
-		return a.CustomSQL(&a.Func, compiler, b)
+		aggSQL, params, err := a.CustomSQL(&a.Func, compiler, b)
+		if err != nil {
+			return "", nil, err
+		}
+		if a.FilterExpr != nil && b != nil && b.Features().SupportsAggregateFilterClause() {
+			fs, fp, fErr := compiler.Compile(a.FilterExpr)
+			if fErr != nil {
+				if fErr == dberr.ErrEmptyResultSet {
+					if a.HasAggDefault && a.Default != nil {
+						return compiler.Compile(a.Default)
+					}
+					return "NULL", nil, nil
+				}
+				if fErr != dberr.ErrFullResultSet {
+					return "", nil, fErr
+				}
+			} else if fs != "" {
+				aggSQL = fmt.Sprintf("%s FILTER (WHERE %s)", aggSQL, fs)
+				params = append(params, fp...)
+			}
+		}
+		return aggSQL, params, nil
 	}
 	if len(a.Expressions) == 0 {
 		return "", nil, dberr.NewFieldError("aggregate has no source expression", nil)

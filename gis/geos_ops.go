@@ -262,11 +262,12 @@ func ringCentroidAndArea(cs []Coord) (cx, cy, area float64) {
 	if len(cs) < 3 {
 		return 0, 0, 0
 	}
+	ox, oy := cs[0].X, cs[0].Y
 	s := 0.0
 	tx, ty := 0.0, 0.0
 	for i := 0; i < len(cs)-1; i++ {
-		x0, y0 := cs[i].X, cs[i].Y
-		x1, y1 := cs[i+1].X, cs[i+1].Y
+		x0, y0 := cs[i].X-ox, cs[i].Y-oy
+		x1, y1 := cs[i+1].X-ox, cs[i+1].Y-oy
 		cross := x0*y1 - x1*y0
 		s += cross
 		tx += (x0 + x1) * cross
@@ -274,9 +275,9 @@ func ringCentroidAndArea(cs []Coord) (cx, cy, area float64) {
 	}
 	area = 0.5 * s
 	if math.Abs(area) < 1e-18 {
-		return 0, 0, 0
+		return ox, oy, 0
 	}
-	return tx / (6 * area), ty / (6 * area), area
+	return ox + tx/(6*area), oy + ty/(6*area), area
 }
 
 // Centroid returns the geometric centroid of g.

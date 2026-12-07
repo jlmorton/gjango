@@ -846,6 +846,12 @@ func sqlRasterLookup(args ...any) (any, error) {
 	if len(args) < 4 || args[0] == nil || args[2] == nil {
 		return nil, nil
 	}
+	if s, ok := args[0].(string); ok && strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	if b, ok := args[0].([]byte); ok && len(b) == 0 {
+		return nil, nil
+	}
 	r, err := NewGDALRaster(args[0])
 	if err != nil || r == nil {
 		return nil, err
@@ -1019,14 +1025,36 @@ func (a *collectAgg) Done() (any, error) {
 	if len(a.geoms) == 0 {
 		return nil, nil
 	}
-	gc, err := NewGeometryCollection(a.geoms...)
-	if err != nil {
-		return nil, err
+	allType := a.geoms[0].typeID
+	sameType := true
+	for _, g := range a.geoms[1:] {
+		if g.typeID != allType {
+			sameType = false
+			break
+		}
+	}
+	var res *GEOSGeometry
+	var err error
+	if sameType {
+		switch allType {
+		case GeomTypePoint:
+			res, err = NewMultiPoint(a.geoms...)
+		case GeomTypeLineString:
+			res, err = NewMultiLineString(a.geoms...)
+		case GeomTypePolygon:
+			res, err = NewMultiPolygon(a.geoms...)
+		}
+	}
+	if res == nil || err != nil {
+		res, err = NewGeometryCollection(a.geoms...)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if a.geoms[0].HasSRID() {
-		gc.SetSRID(a.geoms[0].SRID())
+		res.SetSRID(a.geoms[0].SRID())
 	}
-	return gc.EWKT(), nil
+	return res.EWKT(), nil
 }
 
 type makeLineAgg struct {

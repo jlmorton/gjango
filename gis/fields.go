@@ -329,10 +329,19 @@ func (f *BaseSpatialField) GetPrepValue(val any) (any, error) {
 		switch x := val.(type) {
 		case *GDALRaster:
 			return x, nil
-		default:
-			if err := checkRasterLookupValue(val); err != nil {
+		case map[string]any:
+			if drv, hasDrv := x["driver"].(string); hasDrv && drv != "" && !strings.EqualFold(drv, "MEM") {
+				return nil, fmt.Errorf("%w: Only in-memory (MEM) data definitions can be assigned to RasterField (got: %q). Wrap the definition in GDALRaster() to use another driver.", ErrGDAL, drv)
+			}
+			r, err := NewGDALRaster(val)
+			if err != nil {
 				return nil, err
 			}
+			if r.SRID() <= 0 && f.srid > 0 {
+				_ = r.SetSRID(f.srid)
+			}
+			return r, nil
+		default:
 			r, err := NewGDALRaster(val)
 			if err != nil {
 				return nil, err
@@ -421,6 +430,13 @@ func (f *BaseSpatialField) GetDBPrepValue(val any, b backend.Backend, prepared b
 	}
 	if f.internalType == "RasterField" {
 		if r, ok := val.(*GDALRaster); ok {
+			if f.srid > 0 && r.SRID() > 0 && r.SRID() != f.srid {
+				if transformed, tErr := r.Transform(f.srid, "MEM", ""); tErr == nil {
+					r = transformed
+				}
+			} else if r.SRID() <= 0 && f.srid > 0 {
+				_ = r.SetSRID(f.srid)
+			}
 			return r.HexWKB(), nil
 		}
 		return val, nil
