@@ -14,11 +14,40 @@ type RelateParam struct {
 	Pattern string
 }
 
+func (p RelateParam) ResolveLookupParams(q *orm.Query, allowJoins bool, reuse map[string]struct{}, summarize bool) (any, error) {
+	if e, ok := p.Geom.(orm.Expression); ok {
+		re, err := e.ResolveExpression(q, allowJoins, reuse, summarize, false)
+		if err != nil {
+			return nil, err
+		}
+		p.Geom = re
+	}
+	return p, nil
+}
+
 // DistanceLookupParam holds geometry, distance threshold, and optional spheroid flag.
 type DistanceLookupParam struct {
 	Geom     any
 	Distance any
 	Spheroid string
+}
+
+func (p DistanceLookupParam) ResolveLookupParams(q *orm.Query, allowJoins bool, reuse map[string]struct{}, summarize bool) (any, error) {
+	if e, ok := p.Geom.(orm.Expression); ok {
+		re, err := e.ResolveExpression(q, allowJoins, reuse, summarize, false)
+		if err != nil {
+			return nil, err
+		}
+		p.Geom = re
+	}
+	if e, ok := p.Distance.(orm.Expression); ok {
+		re, err := e.ResolveExpression(q, allowJoins, reuse, summarize, false)
+		if err != nil {
+			return nil, err
+		}
+		p.Distance = re
+	}
+	return p, nil
 }
 
 var spatialLookupNames = []string{
@@ -40,7 +69,7 @@ func init() {
 	for _, name := range spatialLookupNames {
 		n := name
 		ctor := func(lhs orm.Expression, rhs any) orm.Lookup {
-			return newGISLookup(n, lhs, rhs)
+			return &gisLookup{BuiltinLookup: newGISLookup(n, lhs, rhs)}
 		}
 		spatialLookups[n] = ctor
 	}
@@ -70,6 +99,182 @@ func init() {
 	for name, ctor := range rasterLookups {
 		orm.RegisterFieldClassLookup("RasterField", name, ctor)
 	}
+}
+
+type gisLookup struct {
+	*orm.BuiltinLookup
+}
+
+func nestedGISRHSExpr(rhs any) orm.Expression {
+	switch v := rhs.(type) {
+	case DistanceLookupParam:
+		if e, ok := v.Geom.(orm.Expression); ok {
+			return e
+		}
+	case *DistanceLookupParam:
+		if v != nil {
+			if e, ok := v.Geom.(orm.Expression); ok {
+				return e
+			}
+		}
+	case RelateParam:
+		if e, ok := v.Geom.(orm.Expression); ok {
+			return e
+		}
+	case *RelateParam:
+		if v != nil {
+			if e, ok := v.Geom.(orm.Expression); ok {
+				return e
+			}
+		}
+	case []any:
+		if len(v) > 0 {
+			if e, ok := v[0].(orm.Expression); ok {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+func mapNestedGISRHSExpr(rhs any, fn func(orm.Expression) (orm.Expression, error)) (any, error) {
+	switch v := rhs.(type) {
+	case DistanceLookupParam:
+		if e, ok := v.Geom.(orm.Expression); ok {
+			ne, err := fn(e)
+			if err != nil {
+				return nil, err
+			}
+			v.Geom = ne
+			return v, nil
+		}
+	case *DistanceLookupParam:
+		if v != nil {
+			if e, ok := v.Geom.(orm.Expression); ok {
+				ne, err := fn(e)
+				if err != nil {
+					return nil, err
+				}
+				cp := *v
+				cp.Geom = ne
+				return &cp, nil
+			}
+		}
+	case RelateParam:
+		if e, ok := v.Geom.(orm.Expression); ok {
+			ne, err := fn(e)
+			if err != nil {
+				return nil, err
+			}
+			v.Geom = ne
+			return v, nil
+		}
+	case *RelateParam:
+		if v != nil {
+			if e, ok := v.Geom.(orm.Expression); ok {
+				ne, err := fn(e)
+				if err != nil {
+					return nil, err
+				}
+				cp := *v
+				cp.Geom = ne
+				return &cp, nil
+			}
+		}
+	case []any:
+		if len(v) > 0 {
+			if e, ok := v[0].(orm.Expression); ok {
+				ne, err := fn(e)
+				if err != nil {
+					return nil, err
+				}
+				cp := append([]any(nil), v...)
+				cp[0] = ne
+				return cp, nil
+			}
+		}
+	}
+	return rhs, nil
+}
+
+func (g *gisLookup) ResolveExpression(q *orm.Query, allowJoins bool, reuse map[string]struct{}, summarize bool, forSave bool) (orm.Expression, error) {
+	res, err := g.BuiltinLookup.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	if err != nil {
+		return nil, err
+	}
+	bl := res.(*orm.BuiltinLookup)
+	nrhs, err := mapNestedGISRHSExpr(bl.Rhs, func(e orm.Expression) (orm.Expression, error) {
+		return e.ResolveExpression(q, allowJoins, reuse, summarize, forSave)
+	})
+	if err != nil {
+		return nil, err
+	}
+	bl.Rhs = nrhs
+	return &gisLookup{BuiltinLookup: bl}, nil
+}
+
+func (g *gisLookup) RelabeledClone(changeMap map[string]string) orm.Expression {
+	bl := g.BuiltinLookup.RelabeledClone(changeMap).(*orm.BuiltinLookup)
+	nrhs, _ := mapNestedGISRHSExpr(bl.Rhs, func(e orm.Expression) (orm.Expression, error) {
+		return e.RelabeledClone(changeMap), nil
+	})
+	bl.Rhs = nrhs
+	return &gisLookup{BuiltinLookup: bl}
+}
+
+func (g *gisLookup) Clone() orm.Expression {
+	bl := g.BuiltinLookup.Clone().(*orm.BuiltinLookup)
+	nrhs, _ := mapNestedGISRHSExpr(bl.Rhs, func(e orm.Expression) (orm.Expression, error) {
+		return e.Clone(), nil
+	})
+	bl.Rhs = nrhs
+	return &gisLookup{BuiltinLookup: bl}
+}
+
+func (g *gisLookup) GetSourceExpressions() []orm.Expression {
+	srcs := g.BuiltinLookup.GetSourceExpressions()
+	if ne := nestedGISRHSExpr(g.Rhs); ne != nil {
+		srcs = append(srcs, ne)
+	}
+	return srcs
+}
+
+func (g *gisLookup) ContainsAggregate() bool {
+	if g.BuiltinLookup.ContainsAggregate() {
+		return true
+	}
+	if ne := nestedGISRHSExpr(g.Rhs); ne != nil {
+		return ne.ContainsAggregate()
+	}
+	return false
+}
+
+func (g *gisLookup) ContainsOverClause() bool {
+	if g.BuiltinLookup.ContainsOverClause() {
+		return true
+	}
+	if ne := nestedGISRHSExpr(g.Rhs); ne != nil {
+		return ne.ContainsOverClause()
+	}
+	return false
+}
+
+func (g *gisLookup) ContainsColumnReferences() bool {
+	if g.BuiltinLookup.ContainsColumnReferences() {
+		return true
+	}
+	if ne := nestedGISRHSExpr(g.Rhs); ne != nil {
+		return ne.ContainsColumnReferences()
+	}
+	return false
+}
+
+func (g *gisLookup) GetGroupByCols() []*orm.Col {
+	cols := g.BuiltinLookup.GetGroupByCols()
+	if ne := nestedGISRHSExpr(g.Rhs); ne != nil {
+		cols = append(cols, ne.GetGroupByCols()...)
+	}
+	return cols
 }
 
 func newGISLookup(name string, lhs orm.Expression, rhs any) *orm.BuiltinLookup {

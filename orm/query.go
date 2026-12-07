@@ -2013,6 +2013,14 @@ func (q *Query) buildFilterPredicate(
 			}
 			val = resolvedSlice
 		}
+	} else if r, ok := val.(interface {
+		ResolveLookupParams(*Query, bool, map[string]struct{}, bool) (any, error)
+	}); ok {
+		resolvedVal, err := r.ResolveLookupParams(q, allowJoins, canReuse, summarize)
+		if err != nil {
+			return nil, nil, err
+		}
+		val = resolvedVal
 	}
 
 	var usedJoins []string

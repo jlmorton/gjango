@@ -584,6 +584,19 @@ func (d *DistanceField) GetPrepValue(val any) (any, error) {
 	}
 	return d.FloatField.GetPrepValue(val)
 }
+func (d *DistanceField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	if dist, ok := val.(*Distance); ok {
+		att := getDistanceAttForField(d.GeoField, b)
+		if att == "" {
+			att = "m"
+		}
+		return dist.Get(att)
+	}
+	return d.FloatField.GetDBPrepValue(val, b, prepared)
+}
 func (d *DistanceField) FromDBValue(val any, expr orm.Expression, b backend.Backend) (any, error) {
 	if val == nil {
 		return nil, nil
@@ -614,6 +627,19 @@ func NewAreaField(geoField orm.Field) *AreaField {
 func (a *AreaField) InternalType() string { return "AreaField" }
 func (a *AreaField) Clone() orm.Field {
 	return &AreaField{FloatField: a.FloatField.Clone().(*orm.FloatField), GeoField: a.GeoField}
+}
+func (a *AreaField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	if ar, ok := val.(*Area); ok {
+		att := getAreaAttForField(a.GeoField, b)
+		if att == "" {
+			att = "sq_m"
+		}
+		return ar.Get(att)
+	}
+	return a.FloatField.GetDBPrepValue(val, b, prepared)
 }
 func (a *AreaField) FromDBValue(val any, expr orm.Expression, b backend.Backend) (any, error) {
 	if val == nil {
