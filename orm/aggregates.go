@@ -372,7 +372,24 @@ func (a *Aggregate) AsSQL(compiler *SQLCompiler, b backend.Backend) (string, []a
 		if !a.AllowDistinct {
 			return "", nil, dberr.NewFieldError(fmt.Sprintf("%s does not support distinct=True", a.Function), nil)
 		}
+		if b != nil && b.Vendor() == "sqlite" && len(a.Expressions) > 1 {
+			return "", nil, dberr.NewNotSupportedError("SQLite doesn't support DISTINCT on aggregate functions accepting multiple arguments.", nil)
+		}
 		distinctPrefix = "DISTINCT "
+	}
+	if b != nil && b.Vendor() == "sqlite" && len(a.Expressions) > 0 {
+		switch a.Function {
+		case "SUM", "AVG", "STDDEV_POP", "STDDEV_SAMP", "VAR_POP", "VAR_SAMP":
+			if of, err := a.Expressions[0].GetOutputField(); err == nil && of != nil {
+				switch of.InternalType() {
+				case "DateField", "TimeField", "DateTimeField":
+					return "", nil, dberr.NewNotSupportedError(
+						fmt.Sprintf("%s is not supported on %s fields on SQLite.", a.Function, of.InternalType()),
+						nil,
+					)
+				}
+			}
+		}
 	}
 
 	compileOrderBy := func() (string, []any, error) {

@@ -129,8 +129,15 @@ func NewDjangoSchemaEditor(ctx context.Context, db *conn.DB, opts ...SchemaEdito
 		if err := ed.DB.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enabled); err == nil && enabled != 0 {
 			if _, err := ed.DB.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err == nil {
 				var after int
-				if err := ed.DB.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&after); err == nil && after == 0 {
-					ed.sqliteFKDisabled = true
+				if err := ed.DB.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&after); err == nil {
+					if after == 0 {
+						ed.sqliteFKDisabled = true
+					} else {
+						return nil, dberr.NewNotSupportedError(
+							"SQLite schema editor cannot be used while foreign key constraint checks are enabled. Make sure to disable them before entering a transaction.atomic() context because SQLite does not support disabling them in the middle of a multi-statement transaction.",
+							nil,
+						)
+					}
 				}
 			}
 		}
