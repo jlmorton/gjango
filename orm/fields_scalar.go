@@ -2057,7 +2057,7 @@ func (f *ArrayField) GetDBPrepValue(val any, b backend.Backend, prepared bool) (
 		}
 	}
 	if b != nil && b.Vendor() == "postgresql" {
-		return formatPGArrayLiteral(prepped), nil
+		return formatPGArrayLiteralWithBase(prepped, f.BaseFieldElem), nil
 	}
 	raw, err := json.Marshal(prepped)
 	if err != nil {
@@ -2126,8 +2126,8 @@ func (f *ArrayField) ColumnSpec(_ *Registry, b backend.Backend) (backend.ColumnS
 }
 
 func (f *ArrayField) GetCol(alias string) *Col                          { return NewCol(alias, f, f) }
-func (f *ArrayField) GetLookup(name string) (LookupConstructor, bool)   { return f.defaultLookupFor("ArrayField", name) }
-func (f *ArrayField) GetTransform(name string) (TransformConstructor, bool) { return f.defaultTransformFor("ArrayField", name) }
+func (f *ArrayField) GetLookup(name string) (LookupConstructor, bool)   { return f.pgArrayGetLookup(name) }
+func (f *ArrayField) GetTransform(name string) (TransformConstructor, bool) { return f.pgArrayGetTransform(name) }
 func (f *ArrayField) Clone() Field                                      { cp := *f; return &cp }
 
 func (f *ArrayField) extractElems(val any) ([]any, error) {

@@ -631,6 +631,13 @@ func serializeFieldVal(obj Model, f Field, raw any, cfg SerializerConfig, isXML 
 	case *JSONField:
 		return u, false, nil
 	}
+	if ser, ok := f.(interface{ SerializeValue(any) (any, error) }); ok {
+		sv, err := ser.SerializeValue(u)
+		if err != nil {
+			return nil, false, err
+		}
+		return sv, sv == nil, nil
+	}
 	return u, false, nil
 }
 
@@ -1494,6 +1501,9 @@ func convertDeserializedScalar(f Field, val any) (any, error) {
 		if s, ok := val.(string); ok {
 			return strconv.ParseFloat(strings.TrimSpace(s), 64)
 		}
+	}
+	if deser, ok := f.(interface{ DeserializeValue(any) (any, error) }); ok {
+		return deser.DeserializeValue(val)
 	}
 	if fk, isFK := asFK(f); isFK {
 		if tf := fk.resolveTargetField(); tf != nil {

@@ -644,6 +644,11 @@ func CleanField(f Field, val any, model Model, b ...backend.Backend) (any, error
 	if f == nil {
 		return val, nil
 	}
+	if cleaner, ok := f.(interface {
+		Clean(any, Model) (any, error)
+	}); ok {
+		return cleaner.Clean(val, model)
+	}
 	cleaned, err := toPythonField(f, val)
 	if err != nil {
 		return nil, err
