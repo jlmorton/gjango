@@ -1294,10 +1294,11 @@ func hasExternalCRSNode(v any) bool {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, val := range x {
-			if strings.EqualFold(k, "crs") {
+			if strings.EqualFold(strings.ReplaceAll(k, "\x00", ""), "crs") {
 				if crsMap, ok := val.(map[string]any); ok {
 					for ck, cval := range crsMap {
-						if strings.EqualFold(ck, "type") {
+						cleanKey := strings.TrimSpace(strings.ReplaceAll(ck, "\x00", ""))
+						if strings.EqualFold(cleanKey, "type") {
 							if s, ok := cval.(string); ok {
 								clean := strings.TrimSpace(strings.ReplaceAll(s, "\x00", ""))
 								lower := strings.ToLower(clean)
@@ -1306,11 +1307,20 @@ func hasExternalCRSNode(v any) bool {
 								}
 							}
 						}
-						if strings.EqualFold(ck, "properties") {
+						if strings.EqualFold(cleanKey, "properties") {
 							if pm, ok := cval.(map[string]any); ok {
-								for pk := range pm {
-									if strings.EqualFold(pk, "href") || strings.EqualFold(pk, "url") {
+								for pk, pval := range pm {
+									cleanPK := strings.TrimSpace(strings.ReplaceAll(pk, "\x00", ""))
+									if strings.EqualFold(cleanPK, "href") || strings.EqualFold(cleanPK, "url") {
 										return true
+									}
+									if strings.EqualFold(cleanPK, "name") {
+										if ps, ok := pval.(string); ok {
+											lp := strings.ToLower(strings.TrimSpace(ps))
+											if strings.HasPrefix(lp, "http://") || strings.HasPrefix(lp, "https://") {
+												return true
+											}
+										}
 									}
 								}
 							}

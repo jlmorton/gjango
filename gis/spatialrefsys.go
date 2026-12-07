@@ -3,6 +3,7 @@ package gis
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jlmorton/gjango/db/backend"
@@ -85,7 +86,7 @@ func GetSpheroidFromWKT(wkt string, asString bool) string {
 		a, rf := srs.EllipsoidParams()
 		if name != "" {
 			if asString {
-				return fmt.Sprintf(`SPHEROID["%s",%g,%g]`, name, a, rf)
+				return fmt.Sprintf(`SPHEROID["%s",%s,%s]`, name, strconv.FormatFloat(a, 'f', -1, 64), strconv.FormatFloat(rf, 'f', -1, 64))
 			}
 			return name
 		}
@@ -119,7 +120,7 @@ func GetSRIDInfo(srid int, _ backend.Backend) (SRIDInfo, error) {
 	a, rf := srs.EllipsoidParams()
 	sph := ""
 	if sphName != "" {
-		sph = fmt.Sprintf(`SPHEROID["%s",%g,%g]`, sphName, a, rf)
+		sph = fmt.Sprintf(`SPHEROID["%s",%s,%s]`, sphName, strconv.FormatFloat(a, 'f', -1, 64), strconv.FormatFloat(rf, 'f', -1, 64))
 	}
 	return SRIDInfo{
 		Units:     uVal,

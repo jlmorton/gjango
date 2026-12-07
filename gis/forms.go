@@ -174,7 +174,7 @@ func (w *BaseGeometryWidget) Render(name string, val any, attrs map[string]strin
 		html.EscapeString(merged["id"]),
 		html.EscapeString(merged["id"]),
 		html.EscapeString(name),
-		html.EscapeString(w.GeomType),
+		html.EscapeString(merged["geom_type"]),
 		html.EscapeString(merged["map_srid"]),
 		html.EscapeString(merged["default_lon"]),
 		html.EscapeString(merged["default_lat"]),
@@ -327,7 +327,7 @@ func (f *GISFormField) ToPython(val any) (*GEOSGeometry, error) {
 
 	var g *GEOSGeometry
 	var err error
-	if f.Widget != nil {
+	if _, isText := f.Widget.(*TextInputWidget); !isText && f.Widget != nil {
 		g, err = f.Widget.Deserialize(s)
 	} else {
 		g, err = NewGEOSGeometry(s, WithMaxGeomCollections(f.MaxCollections))
