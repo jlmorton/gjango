@@ -656,6 +656,9 @@ func (g *GEOSGeometry) SetZ(z float64) error {
 	if g == nil || g.typeID != GeomTypePoint {
 		return newGEOSException("SetZ() is only valid on Point")
 	}
+	if !g.HasZ() {
+		return newGEOSException("Cannot set Z value on 2D Point")
+	}
 	return g.coords.SetZ(0, z)
 }
 

@@ -493,6 +493,9 @@ func (p *wktParser) parseGeom() (*GEOSGeometry, error) {
 			if err != nil {
 				return nil, err
 			}
+			if len(cs) < 4 || cs[0].X != cs[len(cs)-1].X || cs[0].Y != cs[len(cs)-1].Y {
+				return nil, newGEOSException("WKT Polygon ring is not closed or has fewer than 4 points")
+			}
 			lr, err := NewLinearRing(cs)
 			if err != nil {
 				return nil, err

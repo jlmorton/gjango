@@ -345,8 +345,11 @@ func (g *GEOSGeometry) PointOnSurface() *GEOSGeometry {
 		return MustPoint()
 	}
 	c := g.Centroid()
-	if g.Contains(c) {
-		return c
+	if g.typeID == GeomTypePolygon && c != nil && !c.Empty() {
+		cc := c.coords.coords[0]
+		if pointInPolygon(pt2{cc.X, cc.Y}, g) > 0 {
+			return c
+		}
 	}
 	switch g.typeID {
 	case GeomTypePoint:
@@ -1877,10 +1880,19 @@ func (g *GEOSGeometry) MakeValid() *GEOSGeometry {
 					break
 				}
 				next := -1
+				bestAng := math.Inf(1)
+				inAng := math.Atan2(e.a.y-e.b.y, e.a.x-e.b.x)
 				for _, c := range adj[snapKey(e.b)] {
 					if !edges[c].used {
-						next = c
-						break
+						outAng := math.Atan2(edges[c].b.y-edges[c].a.y, edges[c].b.x-edges[c].a.x)
+						diff := outAng - inAng
+						for diff <= 0 {
+							diff += 2 * math.Pi
+						}
+						if diff < bestAng {
+							bestAng = diff
+							next = c
+						}
 					}
 				}
 				if next < 0 {
@@ -1890,10 +1902,40 @@ func (g *GEOSGeometry) MakeValid() *GEOSGeometry {
 			}
 			if len(ring) >= 4 {
 				ring[len(ring)-1] = ring[0]
-				if math.Abs(ringSignedArea(ring)) > 1e-12 {
-					lr, _ := NewLinearRing(ring)
-					p, _ := NewPolygon(lr)
-					polys = append(polys, p)
+				// Decompose any pinched / figure-8 cycles into simple closed rings
+				work := ring
+				for len(work) >= 4 {
+					seen := map[ptKey]int{}
+					splitI, splitJ := -1, -1
+					for idx := 0; idx < len(work)-1; idx++ {
+						k := snapKey(pt2{work[idx].X, work[idx].Y})
+						if prev, ok := seen[k]; ok {
+							splitI, splitJ = prev, idx
+							break
+						}
+						seen[k] = idx
+					}
+					if splitI >= 0 {
+						sub := make([]Coord, 0, splitJ-splitI+1)
+						sub = append(sub, work[splitI:splitJ]...)
+						sub = append(sub, work[splitI])
+						if len(sub) >= 4 && math.Abs(ringSignedArea(sub)) > 1e-12 {
+							lr, _ := NewLinearRing(sub)
+							p, _ := NewPolygon(lr)
+							polys = append(polys, p)
+						}
+						rem := make([]Coord, 0, len(work)-(splitJ-splitI))
+						rem = append(rem, work[:splitI+1]...)
+						rem = append(rem, work[splitJ+1:]...)
+						work = rem
+						continue
+					}
+					if len(work) >= 4 && math.Abs(ringSignedArea(work)) > 1e-12 {
+						lr, _ := NewLinearRing(work)
+						p, _ := NewPolygon(lr)
+						polys = append(polys, p)
+					}
+					break
 				}
 			}
 		}
